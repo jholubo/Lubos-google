@@ -17,9 +17,19 @@ api.interceptors.response.use(
   (res) => res,
   (err) => {
     if (err.response?.status === 401) {
-      localStorage.removeItem('token');
-      localStorage.removeItem('user');
-      window.location.href = '/login';
+      if (typeof window !== 'undefined') {
+        const currentPath = window.location.pathname;
+        const isExcluded = 
+          currentPath === '/login' ||
+          currentPath.startsWith('/mapaentregas') ||
+          currentPath.startsWith('/mapa-entregas');
+
+        if (!isExcluded) {
+          localStorage.removeItem('token');
+          localStorage.removeItem('user');
+          window.location.href = '/login';
+        }
+      }
     }
     return Promise.reject(err);
   }
@@ -27,5 +37,26 @@ api.interceptors.response.use(
 
 export default api;
 
-export const formatUSD = (amount) => `$${Number(amount || 0).toFixed(2)}`;
-export const formatVES = (amount, rate) => `Bs. ${(Number(amount || 0) * rate).toFixed(2)}`;
+export const formatUSD = (amount) => {
+  const num = Number(amount || 0);
+  const isNegative = num < 0;
+  const absNum = Math.abs(num);
+  const rounded = Math.round(absNum);
+  let formatted = '';
+  if (Math.abs(absNum - rounded) < 0.001) {
+    formatted = `$${rounded}`;
+  } else {
+    const str = absNum.toFixed(2);
+    const trimmed = str.endsWith('.00') ? str.slice(0, -3) : str.endsWith('0') ? str.slice(0, -1) : str;
+    formatted = `$${trimmed}`;
+  }
+  return isNegative ? `-${formatted}` : formatted;
+};
+
+export const formatDeliveryUSD = (amount) => {
+  return formatUSD(amount);
+};
+export const formatVES = (amount, rate) => {
+  const rounded = Math.round(Number(amount || 0) * (Number(rate) || 0));
+  return `Bs. ${rounded.toLocaleString('es-VE')}`;
+};

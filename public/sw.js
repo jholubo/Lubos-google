@@ -1,5 +1,5 @@
 // Service worker: caché básico + Web Push
-const CACHE_NAME = 'lubos-v2';
+const CACHE_NAME = 'lubos-v3';
 
 self.addEventListener('install', (e) => { self.skipWaiting(); });
 self.addEventListener('activate', (e) => { e.waitUntil(clients.claim()); });

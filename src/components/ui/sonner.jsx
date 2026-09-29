@@ -13,14 +13,14 @@ const Toaster = ({
       toastOptions={{
         classNames: {
           toast:
-            "group toast group-[.toaster]:bg-[#501122] group-[.toaster]:text-white group-[.toaster]:border group-[.toaster]:border-white/15 group-[.toaster]:shadow-md group-[.toaster]:rounded-full group-[.toaster]:px-4 group-[.toaster]:py-2 group-[.toaster]:text-xs group-[.toaster]:font-semibold group-[.toaster]:flex group-[.toaster]:items-center group-[.toaster]:gap-2",
-          title: "group-[.toast]:text-xs group-[.toast]:font-medium group-[.toast]:text-white group-[.toast]:leading-snug",
-          description: "group-[.toast]:text-[11px] group-[.toast]:text-white/80 group-[.toast]:leading-tight",
+            "group toast data-[styled=true]:bg-[#4A0E1C] data-[styled=true]:text-white data-[styled=true]:border data-[styled=true]:border-white/20 data-[styled=true]:shadow-xl data-[styled=true]:rounded-xl data-[styled=true]:px-3.5 data-[styled=true]:py-2 data-[styled=true]:text-xs data-[styled=true]:font-medium data-[styled=true]:flex data-[styled=true]:items-center data-[styled=true]:justify-start data-[styled=true]:text-left data-[styled=true]:gap-2 data-[styled=false]:!bg-transparent data-[styled=false]:!border-0 data-[styled=false]:!p-0 data-[styled=false]:!shadow-none data-[styled=false]:!rounded-none",
+          title: "group-[.toast]:text-xs group-[.toast]:font-semibold group-[.toast]:text-white group-[.toast]:leading-snug text-left",
+          description: "group-[.toast]:text-[11px] group-[.toast]:text-white/80 group-[.toast]:leading-tight text-left mt-0.5",
           actionButton:
-            "group-[.toast]:bg-white group-[.toast]:text-[#501122] group-[.toast]:font-bold group-[.toast]:rounded-full group-[.toast]:px-2.5 group-[.toast]:py-0.5 group-[.toast]:text-[10px]",
+            "group-[.toast]:bg-white group-[.toast]:text-[#4A0E1C] group-[.toast]:font-bold group-[.toast]:rounded-xl group-[.toast]:px-3 group-[.toast]:py-1 group-[.toast]:text-xs",
           cancelButton:
-            "group-[.toast]:bg-white/20 group-[.toast]:text-white group-[.toast]:rounded-full group-[.toast]:px-2.5 group-[.toast]:py-0.5 group-[.toast]:text-[10px]",
-          icon: "group-[.toast]:text-amber-300 group-[.toast]:shrink-0 group-[.toast]:w-4 group-[.toast]:h-4",
+            "group-[.toast]:bg-white/20 group-[.toast]:text-white group-[.toast]:rounded-xl group-[.toast]:px-3 group-[.toast]:py-1 group-[.toast]:text-xs",
+          icon: "group-[.toast]:shrink-0",
         },
       }}
       {...props} />

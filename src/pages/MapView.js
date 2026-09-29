@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { SafeMapsLoader } from '@/lib/mapsLoader';
+import { SafeMapsLoader, DEFAULT_CENTER } from '@/lib/mapsLoader';
 import { MapBody, isScheduledForFutureDay } from '@/components/DeliveryMap';
 import api from '@/lib/api';
-import { Loader2, MapPin, Crosshair } from 'lucide-react';
+import { Loader2, MapPin, Crosshair, Tv } from 'lucide-react';
 import { getStoredCentralPoint, syncCentralPointWithBackend } from '@/lib/centralPoint';
 
 function MapViewInner({ isLoaded, loadError }) {
@@ -32,28 +32,86 @@ function MapViewInner({ isLoaded, loadError }) {
     })();
 
     const onLocationUpdate = (e) => {
-      const payload = e.detail;
+      const payload = e?.detail;
       if (!payload || typeof payload.lat !== 'number' || typeof payload.lng !== 'number') return;
       const driverId = String(payload.driver_id || payload.delivery_id);
       setDeliveryLocations(prevLocations => {
         const list = Array.isArray(prevLocations) ? prevLocations : [];
         const existing = list.find(d => String(d.delivery_id) === driverId);
+
+        if (existing && existing.updated_at && payload.updated_at) {
+          const existingTime = new Date(existing.updated_at).getTime();
+          const incomingTime = new Date(payload.updated_at).getTime();
+          if (existingTime > incomingTime) {
+            return prevLocations;
+          }
+        }
+
         const filtered = list.filter(d => String(d.delivery_id) !== driverId);
         return [...filtered, {
           delivery_id: driverId,
-          name: payload.name || 'Repartidor',
+          name: payload.name || payload.driver_name || (existing ? existing.name : 'Repartidor'),
+          username: payload.username || (existing ? existing.username : ''),
           lat: payload.lat,
           lng: payload.lng,
-          color: payload.color !== undefined ? payload.color : (existing ? existing.color : null),
-          photo_url: payload.photo_url !== undefined ? payload.photo_url : (existing ? existing.photo_url : null),
+          speed: typeof payload.speed === 'number' ? payload.speed : (existing ? existing.speed : 0),
+          bearing: typeof payload.bearing === 'number' ? payload.bearing : (existing ? existing.bearing : 0),
+          color: (payload.color !== undefined && payload.color !== null) ? payload.color : (existing ? existing.color : null),
+          photo_url: (payload.photo_url !== undefined && payload.photo_url !== null) ? payload.photo_url : (existing ? existing.photo_url : null),
           updated_at: payload.updated_at || new Date().toISOString(),
         }];
       });
     };
 
+    const refreshData = async () => {
+      try {
+        const [o, dloc] = await Promise.all([
+          scope === 'delivery-available' ? api.get('/orders/available') : api.get('/orders'),
+          api.get('/delivery/locations').catch(() => ({ data: [] })),
+        ]);
+        setOrders(Array.isArray(o.data) ? o.data : []);
+        setDeliveryLocations(Array.isArray(dloc.data) ? dloc.data : []);
+      } catch { /* silence */ }
+    };
+
+    const onOrdersSync = (e) => {
+      const detail = e?.detail;
+      if (detail?.action === 'delete' && detail?.order_id) {
+        setOrders(prev => (Array.isArray(prev) ? prev : []).filter(o => o.id !== detail.order_id));
+      } else if (detail?.action === 'status_change' && detail?.order_id && detail?.status) {
+        setOrders(prev => {
+          const list = Array.isArray(prev) ? prev : [];
+          return list.map(o => (o.id === detail.order_id ? { ...o, status: detail.status } : o));
+        });
+        return;
+      } else if (detail?.action === 'create' && detail?.order) {
+        setOrders(prev => {
+          const list = Array.isArray(prev) ? prev : [];
+          if (list.some(o => o.id === detail.order.id)) return list;
+          return [detail.order, ...list];
+        });
+      }
+      refreshData();
+    };
+
+    const onTabRevisit = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        refreshData();
+      }
+    };
+
     window.addEventListener('lubos:location_update', onLocationUpdate);
+    window.addEventListener('lubos:orders-changed', onOrdersSync);
+    window.addEventListener('lubos:tab_visible', onTabRevisit);
+    window.addEventListener('focus', onTabRevisit);
+    document.addEventListener('visibilitychange', onTabRevisit);
+
     return () => {
       window.removeEventListener('lubos:location_update', onLocationUpdate);
+      window.removeEventListener('lubos:orders-changed', onOrdersSync);
+      window.removeEventListener('lubos:tab_visible', onTabRevisit);
+      window.removeEventListener('focus', onTabRevisit);
+      document.removeEventListener('visibilitychange', onTabRevisit);
     };
   }, [scope]);
 
@@ -61,7 +119,7 @@ function MapViewInner({ isLoaded, loadError }) {
     if (settings.central_point_lat && settings.central_point_lng) {
       return { lat: settings.central_point_lat, lng: settings.central_point_lng };
     }
-    return getStoredCentralPoint();
+    return getStoredCentralPoint() || DEFAULT_CENTER;
   }, [settings]);
 
   const safeOrders = useMemo(() => (Array.isArray(orders) ? orders : []), [orders]);
@@ -80,8 +138,7 @@ function MapViewInner({ isLoaded, loadError }) {
       ? 'Mapa de Mis Pedidos'
       : 'Mapa de Proximas Entregas';
   const validCount = visibleOrders.filter(o => typeof o.lat === 'number' && typeof o.lng === 'number').length;
-  const hasCentral = !!centralPoint;
-  const showMap = validCount > 0 || hasCentral;
+  const hasCentral = true;
 
   return (
     <div className="w-screen h-screen flex flex-col bg-white" data-testid="map-view-page">
@@ -93,12 +150,25 @@ function MapViewInner({ isLoaded, loadError }) {
             {validCount} {validCount === 1 ? 'pedido' : 'pedidos'}
           </span>
         </div>
-        {hasCentral && (
-          <button type="button" onClick={() => setCenterRequestId(id => id + 1)} data-testid="map-view-center-btn"
-            className="flex items-center gap-1.5 px-3 h-9 rounded-full bg-[#F3EBE0] hover:bg-[#E8DCC8] text-[#501122] text-xs font-semibold transition-colors">
-            <Crosshair className="h-3.5 w-3.5" /><span className="hidden sm:inline">Centrar</span>
-          </button>
-        )}
+        <div className="flex items-center gap-2">
+          <a
+            href="/mapaentregas"
+            target="_blank"
+            rel="noopener noreferrer"
+            data-testid="open-delivery-room-btn"
+            className="flex items-center gap-1.5 px-3 h-9 rounded-full bg-[#501122] hover:bg-[#68182D] text-white text-xs font-semibold transition-colors shadow-xs"
+            title="Abrir pantalla para Sala de Entregas (TV / Pantalla Grande)"
+          >
+            <Tv className="h-3.5 w-3.5 text-amber-300" />
+            <span className="hidden sm:inline">Sala de Entregas (TV)</span>
+          </a>
+          {hasCentral && (
+            <button type="button" onClick={() => setCenterRequestId(id => id + 1)} data-testid="map-view-center-btn"
+              className="flex items-center gap-1.5 px-3 h-9 rounded-full bg-[#F3EBE0] hover:bg-[#E8DCC8] text-[#501122] text-xs font-semibold transition-colors">
+              <Crosshair className="h-3.5 w-3.5" /><span className="hidden sm:inline">Centrar</span>
+            </button>
+          )}
+        </div>
       </div>
       <div className="flex-1 min-h-0">
         {(loading || !isLoaded) && !loadError && (
@@ -111,11 +181,15 @@ function MapViewInner({ isLoaded, loadError }) {
               : 'Error cargando Google Maps'}
           </p>
         )}
-        {isLoaded && !loading && !showMap && (
-          <p className="text-center py-16 text-[#78686C] text-sm">No hay pedidos con ubicacion para mostrar</p>
-        )}
-        {isLoaded && !loading && showMap && (
-          <MapBody orders={visibleOrders} height="100%" centralPoint={centralPoint} centerRequestId={centerRequestId} deliveryLocations={deliveryLocations} showRoute={true} />
+        {isLoaded && !loading && (
+          <MapBody
+            orders={visibleOrders}
+            height="100%"
+            centralPoint={centralPoint}
+            centerRequestId={centerRequestId}
+            deliveryLocations={scope?.startsWith('delivery') ? [] : deliveryLocations}
+            showRoute={true}
+          />
         )}
       </div>
     </div>

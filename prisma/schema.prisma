@@ -1,33 +1,40 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
 datasource db {
   provider = "postgresql"
   url      = env("DATABASE_URL")
 }
 
-generator client {
-  provider = "prisma-client-js"
-}
-
 model User {
-  id              String    @id @default(uuid())
-  username        String    @unique
-  password_hash   String
-  name            String
-  role            String    @default("vendedor")
-  photo_data_url  String?
-  location_lat    Float?
-  location_lng    Float?
+  id                  String    @id @default(uuid())
+  username            String    @unique
+  password_hash       String
+  name                String
+  role                String    @default("operador")
+  photo_data_url      String?
+  location_lat        Float?
+  location_lng        Float?
   location_updated_at DateTime?
-  color           String?
-  created_at      DateTime  @default(now())
+  created_at          DateTime  @default(now())
+  color               String?
+  allowed_panels      String?
+  phone               String?
+  rif_ci              String?
+  bank_info           String?
 }
 
 model Customer {
-  id          String   @id @default(uuid())
-  name        String
-  phone       String
-  gender      String?
-  order_count Int      @default(0)
-  created_at  DateTime @default(now())
+  id              String   @id @default(uuid())
+  customer_number Int?     @unique
+  name            String
+  phone           String
+  gender          String?
+  order_count     Int      @default(0)
+  created_at      DateTime @default(now())
+
+  @@index([customer_number])
 }
 
 model Flavor {
@@ -38,6 +45,7 @@ model Flavor {
   stock           Int      @default(0)
   stock_unlimited Boolean  @default(false)
   image           String?
+  description     String?
   sort_order      Int?
   created_at      DateTime @default(now())
 }
@@ -55,53 +63,62 @@ model StockMovement {
 }
 
 model Order {
-  id               String      @id @default(uuid())
-  order_number     String
-  customer_id      String?
-  customer_name    String
-  customer_phone   String?
-  customer_gender  String?
-  order_type       String      @default("delivery")
-  delivery_address String
-  lat              Float?
-  lng              Float?
-  delivery_id      String?
-  delivery_name    String?
-  delivery_fee     Float       @default(0)
-  status           String      @default("pendiente")
-  is_quote         Boolean     @default(false)
+  id                String      @id @default(uuid())
+  order_number      String
+  customer_id       String?
+  customer_name     String
+  customer_phone    String?
+  customer_gender   String?
+  order_type        String      @default("delivery")
+  delivery_address  String
+  lat               Float?
+  lng               Float?
+  delivery_id       String?
+  delivery_name     String?
+  delivery_fee      Float       @default(0)
+  status            String      @default("pendiente")
+  is_quote          Boolean     @default(false)
   quote_description String?
-  scheduled_for    String?
-  wait_for_notice  Boolean     @default(false)
-  total_usd        Float
-  items_total      Float
-  notes            String?
-  velitas          Boolean     @default(false)
-  receiver_name    String?
-  receiver_phone   String?
-  prepared         Boolean     @default(false)
-  prepared_at      DateTime?
-  prepared_by_name String?
-  created_by       String?
-  created_by_name  String?
-  paid_at          DateTime?
-  delivered_at     DateTime?
-  route_polyline   String?
-  route_origin_lat Float?
-  route_origin_lng Float?
-  created_at       DateTime    @default(now())
-  updated_at       DateTime    @updatedAt
-  items            OrderItem[]
+  scheduled_for     String?
+  total_usd         Float
+  items_total       Float
+  notes             String?
+  velitas           Boolean     @default(false)
+  receiver_name     String?
+  receiver_phone    String?
+  prepared          Boolean     @default(false)
+  prepared_at       DateTime?
+  prepared_by_name  String?
+  created_by        String?
+  created_by_name   String?
+  paid_at           DateTime?
+  delivered_at      DateTime?
+  route_polyline    String?
+  route_origin_lat  Float?
+  route_origin_lng  Float?
+  created_at        DateTime    @default(now())
+  updated_at        DateTime    @updatedAt
+  wait_for_notice   Boolean     @default(false)
+  items             OrderItem[]
+
+  @@index([status])
+  @@index([created_at])
+  @@index([is_quote])
+  @@index([customer_id])
+  @@index([delivery_id])
+  @@index([scheduled_for])
 }
 
 model OrderItem {
   id          String @id @default(uuid())
   order_id    String
-  order       Order  @relation(fields: [order_id], references: [id], onDelete: Cascade)
   flavor_id   String
   flavor_name String
   quantity    Int
   price_usd   Float
+  order       Order  @relation(fields: [order_id], references: [id], onDelete: Cascade)
+
+  @@index([order_id])
 }
 
 model Notification {
@@ -115,29 +132,46 @@ model Notification {
 }
 
 model DeliveryZone {
-  id                String   @id @default(uuid())
-  name              String
-  polygon           Json
-  delivery_cost_usd Float
-  color             String   @default("#501122")
-  created_at        DateTime @default(now())
+  id                   String   @id @default(uuid())
+  name                 String
+  polygon              Json
+  delivery_cost_usd    Float    @default(0)
+  color                String   @default("#501122")
+  created_at           DateTime @default(now())
+  days_of_week         String?
+  description          String?
+  end_time             String?
+  fixed_cost_usd       Float?
+  has_time_restriction Boolean  @default(false)
+  is_active            Boolean  @default(true)
+  multiplier           Float    @default(1.0)
+  priority             Int      @default(0)
+  rule_type            String   @default("multiplier")
+  start_time           String?
+  surcharge_usd        Float?
 }
 
 model AppSettings {
   key                 String   @id @default("app_settings")
   exchange_rate_ves   Float?   @default(36.5)
-  delivery_driver_pct Float?   @default(85.0)
   central_point_url   String?
   central_point_lat   Float?
   central_point_lng   Float?
-  logo_url            String?
+  updated_at          DateTime @updatedAt
+  delivery_driver_pct Float?   @default(85.0)
+  app_subtitle        String?  @default("Gestión y Logística")
+  app_title           String?  @default("Lubo's Tiramisú")
   favicon_url         String?
   font_family         String?  @default("Playfair Display")
+  logo_url            String?
   primary_color       String?  @default("#501122")
   secondary_color     String?  @default("#FBF7F0")
-  app_title           String?  @default("Lubo's Tiramisú")
-  app_subtitle        String?  @default("Gestión y Logística")
-  updated_at          DateTime @updatedAt
+  bank_logos          Json?    @default("{}")
+  sales_web_config    Json?    @default("{}")
+  tracking_enabled       Boolean? @default(true)
+  tracking_auto_schedule Boolean? @default(true)
+  tracking_auto_start    String?  @default("13:00")
+  tracking_auto_end      String?  @default("21:15")
 }
 
 model WidgetSettings {
@@ -156,4 +190,199 @@ model PushSubscription {
   user_id      String
   endpoint     String @unique
   subscription Json
+}
+
+model FinancialAccount {
+  id                     String              @id @default(uuid())
+  name                   String
+  type                   String              @default("banco_ves")
+  currency               String              @default("VES")
+  initial_balance        Float               @default(0)
+  account_number         String?
+  bank_name              String?
+  holder_name            String?
+  holder_id              String?
+  color                  String              @default("#501122")
+  is_active              Boolean             @default(true)
+  created_at             DateTime            @default(now())
+  updated_at             DateTime            @updatedAt
+  is_revenue_destination Boolean             @default(false)
+  movements_to           FinancialMovement[] @relation("DestinationAccount")
+  movements_from         FinancialMovement[] @relation("OriginAccount")
+}
+
+model FinancialSupplier {
+  id         String              @id @default(uuid())
+  name       String
+  category   String?             @default("materia_prima")
+  phone      String?
+  rif_ci     String?
+  bank_info  String?
+  notes      String?
+  is_active  Boolean             @default(true)
+  created_at DateTime            @default(now())
+  updated_at DateTime            @updatedAt
+  movements  FinancialMovement[]
+}
+
+model FinancialMovement {
+  id                String             @id @default(uuid())
+  type              String
+  category          String?
+  concept           String
+  amount_usd        Float?             @default(0)
+  amount_ves        Float?             @default(0)
+  exchange_rate     Float?
+  rate_type         String?            @default("manual")
+  origin_account_id String?
+  dest_account_id   String?
+  recipient_name    String?
+  reference         String?
+  notes             String?
+  movement_date     DateTime           @default(now())
+  created_by_id     String?
+  created_by_name   String?
+  created_at        DateTime           @default(now())
+  updated_at        DateTime           @updatedAt
+  supplier_id       String?
+  money_register    String?            @default("negocio")
+  dest_account      FinancialAccount?  @relation("DestinationAccount", fields: [dest_account_id], references: [id])
+  origin_account    FinancialAccount?  @relation("OriginAccount", fields: [origin_account_id], references: [id])
+  supplier          FinancialSupplier? @relation(fields: [supplier_id], references: [id])
+
+  @@index([type])
+  @@index([category])
+  @@index([movement_date])
+  @@index([origin_account_id])
+  @@index([dest_account_id])
+  @@index([supplier_id])
+}
+
+model InventoryItem {
+  id                      String                   @id @default(uuid())
+  name                    String
+  category                String                   @default("materia_prima")
+  unit                    String                   @default("unidades")
+  stock                   Float                    @default(0)
+  min_stock               Float                    @default(0)
+  cost_per_unit           Float                    @default(0)
+  deduction_type          String                   @default("manual")
+  sale_trigger_type       String                   @default("per_portion")
+  sale_qty_deduct         Float                    @default(1)
+  formula_ingredient_name String?
+  conversion_factor       Float                    @default(1)
+  notes                   String?
+  created_at              DateTime                 @default(now())
+  updated_at              DateTime                 @updatedAt
+  rules                   InventoryDeductionRule[]
+  movements               InventoryMovement[]
+  recipe_ingredients      RecipeIngredient[]
+}
+
+model InventoryDeductionRule {
+  id                String        @id @default(uuid())
+  inventory_item_id String
+  trigger_type      String
+  product_size      String        @default("todos")
+  quantity_deduct   Float         @default(1)
+  is_active         Boolean       @default(true)
+  notes             String?
+  created_at        DateTime      @default(now())
+  updated_at        DateTime      @updatedAt
+  inventory_item    InventoryItem @relation(fields: [inventory_item_id], references: [id], onDelete: Cascade)
+}
+
+model InventoryMovement {
+  id                String        @id @default(uuid())
+  inventory_item_id String
+  type              String
+  quantity          Float
+  previous_stock    Float
+  new_stock         Float
+  reason            String?
+  reference_id      String?
+  created_at        DateTime      @default(now())
+  inventory_item    InventoryItem @relation(fields: [inventory_item_id], references: [id], onDelete: Cascade)
+}
+
+model Recipe {
+  id           String             @id @default(uuid())
+  name         String
+  flavor_id    String?
+  flavor_name  String?
+  yield_qty    Float              @default(1)
+  yield_unit   String             @default("porciones")
+  notes        String?
+  instructions String?
+  created_at   DateTime           @default(now())
+  updated_at   DateTime           @updatedAt
+  ingredients  RecipeIngredient[]
+}
+
+model RecipeIngredient {
+  id                String         @id @default(uuid())
+  recipe_id         String
+  inventory_item_id String?
+  quantity          Float
+  unit              String?
+  notes             String?
+  inventory_item    InventoryItem? @relation(fields: [inventory_item_id], references: [id])
+  recipe            Recipe         @relation(fields: [recipe_id], references: [id], onDelete: Cascade)
+
+  @@index([recipe_id])
+  @@index([inventory_item_id])
+}
+
+model ProductionFormula {
+  id          String   @id @default(uuid())
+  name        String
+  flavors     Json     @default("[\"Todos\"]")
+  ingredients Json
+  sort_order  Int?     @default(0)
+  created_at  DateTime @default(now())
+  updated_at  DateTime @updatedAt
+}
+
+model PagoMovilNotification {
+  id          String    @id @default(uuid())
+  bank        String
+  bank_code   String?
+  amount_ves  Float
+  reference   String
+  phone       String?
+  sender_name String?
+  sender_id   String?
+  raw_text    String?
+  verified    Boolean   @default(false)
+  verified_at DateTime?
+  verified_by String?
+  created_at  DateTime  @default(now())
+
+  @@index([created_at])
+  @@index([verified])
+}
+
+model DailyProduction {
+  id                 String   @id @default(uuid())
+  date               String
+  operator_name      String?
+  preparations       Json
+  products_yield     Json
+  deductions_applied Json?
+  notes              String?
+  created_at         DateTime @default(now())
+
+  @@index([date])
+}
+
+model DailySalesClose {
+  id               String   @id @default(uuid())
+  date             String   @unique
+  total_orders     Int      @default(0)
+  total_portions   Int      @default(0)
+  insumos_deducted Json
+  closed_at        DateTime @default(now())
+  closed_by        String?  @default("automático")
+
+  @@index([date])
 }

@@ -1,14 +1,11 @@
 import { useAuth } from '@/contexts/AuthContext';
 import { useNavigate } from 'react-router-dom';
-import { useNotifications } from '@/hooks/useNotifications';
 import { LogOut } from 'lucide-react';
 import Avatar from '@/components/Avatar';
 
 export default function Layout({ children }) {
   const { user, logout } = useAuth();
   const navigate = useNavigate();
-  // Keep the notifications hook subscribed so background sounds still fire on new events.
-  useNotifications();
 
   const handleLogout = () => { logout(); navigate('/login'); };
 

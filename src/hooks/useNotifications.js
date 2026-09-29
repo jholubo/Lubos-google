@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef } from 'react';
+import React, { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
 import { toast } from 'sonner';
 import api from '@/lib/api';
 
@@ -99,6 +99,78 @@ function isSoundEnabled() {
   }
 }
 
+// Detect if user is on public customer-facing routes (/pedir, /ordenar, /lubos)
+export function isCustomerFacingRoute() {
+  if (typeof window === 'undefined') return false;
+  const path = window.location.pathname.toLowerCase();
+  return (
+    path === '/lubos' ||
+    path.startsWith('/lubos/') ||
+    path === '/pedir' ||
+    path.startsWith('/pedir/') ||
+    path === '/ordenar' ||
+    path.startsWith('/ordenar/')
+  );
+}
+
+// Simplify internal notification texts to be concise and minimal
+export function simplifyNotificationText(message, type) {
+  if (!message || typeof message !== 'string') return '';
+  const trimmed = message.trim();
+
+  // "El pedido 1042 (Maria Perez) ha sido entregado por Carlos" -> "Pedido #1042 entregado"
+  const deliveredMatch = trimmed.match(/pedido\s+(\d+|[A-Z0-9-]+).*?ha sido entregado/i);
+  if (deliveredMatch) {
+    return `Pedido #${deliveredMatch[1]} entregado`;
+  }
+  if (/ha sido entregado/i.test(trimmed)) {
+    return 'Pedido entregado';
+  }
+
+  // "Carlos revirtió el pedido 1042..." -> "Pedido #1042 revertido"
+  const revertMatch = trimmed.match(/revirti[oó]\s+el\s+pedido\s+(\d+|[A-Z0-9-]+)/i);
+  if (revertMatch) {
+    return `Pedido #${revertMatch[1]} revertido`;
+  }
+
+  // "Carlos cobro el pedido 1042..." -> "Pedido #1042 pagado"
+  const paidMatch = trimmed.match(/cobro\s+el\s+pedido\s+(\d+|[A-Z0-9-]+)/i);
+  if (paidMatch) {
+    return `Pedido #${paidMatch[1]} pagado`;
+  }
+
+  // "Nuevo pedido disponible 1042..." -> "Pedido #1042 disponible"
+  const availableMatch = trimmed.match(/Nuevo pedido disponible\s+(\d+|[A-Z0-9-]+)/i);
+  if (availableMatch) {
+    return `Pedido #${availableMatch[1]} disponible`;
+  }
+
+  // "Nuevo pedido asignado: 1042..." -> "Pedido #1042 asignado"
+  const assignedMatch = trimmed.match(/Nuevo pedido asignado:\s*(\d+|[A-Z0-9-]+)/i);
+  if (assignedMatch) {
+    return `Pedido #${assignedMatch[1]} asignado`;
+  }
+
+  // "Carlos libero el pedido 1042..." -> "Pedido #1042 liberado"
+  const releasedMatch = trimmed.match(/libero\s+el\s+pedido\s+(\d+|[A-Z0-9-]+)/i);
+  if (releasedMatch) {
+    return `Pedido #${releasedMatch[1]} liberado`;
+  }
+
+  // "Nuevo pedido en línea de Maria (1042) - $15" -> "Nuevo pedido online (#1042)"
+  const onlineMatch = trimmed.match(/Nuevo pedido en l[ií]nea.*?(\d+|[A-Z0-9-]+)/i);
+  if (onlineMatch) {
+    return `Nuevo pedido online #${onlineMatch[1]}`;
+  }
+
+  // If text is still longer than 55 chars, trim smoothly
+  if (trimmed.length > 55) {
+    return trimmed.slice(0, 52) + '…';
+  }
+
+  return trimmed;
+}
+
 // Global guard: prevents the same sound from playing multiple times when the hook
 // is mounted by several components in parallel (Layout + Dashboard) for the same event.
 const recentlyPlayed = { key: null, ts: 0 };
@@ -191,6 +263,7 @@ function getCurrentRole() {
 }
 
 function playSound(type) {
+  if (isCustomerFacingRoute()) return;
   if (!isSoundEnabled()) return;
   let mp3Failed = false;
   try {
@@ -224,69 +297,111 @@ function playSound(type) {
   } catch { /* not supported */ }
 }
 
+// Global set to track already displayed toasts by notification ID
+const displayedToastIds = new Set();
+
 // Public helper for components to trigger sounds on explicit user actions
 // (e.g. cash register when admin clicks "Pagado").
 export function playNotificationSound(type) { playSound(type); }
 
-export function useNotifications() {
+const NotificationContext = createContext({
+  notifications: [],
+  unreadCount: 0,
+  markRead: async () => {},
+  markAllRead: async () => {},
+  refresh: async () => {},
+});
+
+export function NotificationProvider({ children }) {
   const [notifications, setNotifications] = useState([]);
   const [unreadCount, setUnreadCount] = useState(0);
   const knownIdsRef = useRef(null);
 
   const fetchNotifications = useCallback(async () => {
+    if (isCustomerFacingRoute()) {
+      setNotifications([]);
+      setUnreadCount(0);
+      return;
+    }
     try {
+      const token = typeof window !== 'undefined' ? localStorage.getItem('token') : null;
+      if (!token) return;
+
       const { data } = await api.get('/notifications');
       setNotifications(data);
       const newUnreadCount = data.filter(n => !n.read).length;
       setUnreadCount(newUnreadCount);
 
-      // Detect truly new unread notifications by ID (skip first load)
       const currentIds = new Set(data.map(n => n.id));
-      if (knownIdsRef.current !== null) {
-        const newOnes = data.filter(n => !knownIdsRef.current.has(n.id) && !n.read);
-        if (newOnes.length > 0) {
-          // Toast compacto en vivo para notificaciones entrantes
-          newOnes.forEach(n => {
-            if (n.message) {
-              toast(n.message);
-            }
-          });
 
-          const types = new Set(newOnes.map(n => n.type));
-          // Cualquier evento relacionado con pedidos → refrescar pedidos ya (evento global).
-          const ORDER_TYPES = new Set([
-            'order_paid', 'order_delivered', 'order_reverted', 'new_sale',
-            'order_available_for_delivery', 'order_released', 'order_assigned',
-          ]);
-          if ([...types].some(t => ORDER_TYPES.has(t))) {
-            try { window.dispatchEvent(new CustomEvent('lubos:orders-changed')); } catch { /* ignore */ }
+      if (knownIdsRef.current === null) {
+        // On initial load, mark all existing notification IDs as known so they don't trigger toast/audio
+        data.forEach(n => displayedToastIds.add(n.id));
+        knownIdsRef.current = currentIds;
+        return;
+      }
+
+      // Detect truly new unread notifications that haven't been toasted yet
+      const newOnes = data.filter(n => !knownIdsRef.current.has(n.id) && !n.read && !displayedToastIds.has(n.id));
+
+      if (newOnes.length > 0) {
+        // En la pantalla /mapaentregas (sala de entregas / monitor TV), silenciar toasts visuales
+        const isDeliveryRoom = typeof window !== 'undefined' && (
+          window.location.pathname.startsWith('/mapaentregas') ||
+          window.location.pathname.startsWith('/mapa-entregas') ||
+          window.location.pathname.startsWith('/salaentregas')
+        );
+
+        // Toast elegante en vivo con ID único para prevenir duplicados en Sonner (solo si no es /mapaentregas ni página de cliente)
+        newOnes.forEach(n => {
+          displayedToastIds.add(n.id);
+          if (!isDeliveryRoom && !isCustomerFacingRoute() && n.message) {
+            const shortMsg = simplifyNotificationText(n.message, n.type);
+            const opts = { id: `notif-${n.id}` };
+            if (n.type === 'order_delivered' || n.type === 'order_paid' || n.type === 'new_sale') {
+              toast.success(shortMsg, opts);
+            } else if (n.type === 'order_reverted') {
+              toast.error(shortMsg, opts);
+            } else if (n.type === 'order_available_for_delivery' || n.type === 'order_assigned' || n.type === 'order_released') {
+              toast.info(shortMsg, opts);
+            } else {
+              toast(shortMsg, opts);
+            }
           }
-          // Caja registradora (cash sound) cuando otro admin/vendedor marca "Pagado" un pedido.
-          if (types.has('order_paid') && shouldPlay(newOnes.filter(n => n.type === 'order_paid').map(n => n.id), 'order_paid')) {
-            playSound('new_sale');
-          }
-          // Bocina al recibir notificacion de "entrega completada" (para admin/vendor).
-          if (types.has('order_delivered') && shouldPlay(newOnes.filter(n => n.type === 'order_delivered').map(n => n.id), 'order_delivered')) {
-            playSound('order_delivered');
-          }
-          // Campanita (piin) cuando un pedido entra a "Disponibles" — solo para repartidores.
-          const role = getCurrentRole();
-          if (role === 'delivery') {
-            const bellNotifs = newOnes.filter(n => n.type === 'order_available_for_delivery' || n.type === 'order_released');
-            if (bellNotifs.length > 0 && shouldPlay(bellNotifs.map(n => n.id), 'bell')) {
-              // Delivery LIBRE (sin pedidos en "Mis pedidos") -> suena caja registradora
-              // para que sepa que hay un pedido que puede tomar.
-              // Delivery OCUPADO -> piin corto para no distraer del que ya lleva.
-              const freeFlag = typeof window !== 'undefined' && window.__lubosDeliveryFree;
-              if (freeFlag) {
-                playSound('new_sale');
-              } else {
-                playSynthBell();
-              }
+        });
+
+        const types = new Set(newOnes.map(n => n.type));
+        // Cualquier evento relacionado con pedidos → refrescar pedidos ya (evento global).
+        const ORDER_TYPES = new Set([
+          'order_paid', 'order_delivered', 'order_reverted', 'new_sale',
+          'order_available_for_delivery', 'order_released', 'order_assigned',
+        ]);
+        if ([...types].some(t => ORDER_TYPES.has(t))) {
+          try { window.dispatchEvent(new CustomEvent('lubos:orders-changed')); } catch { /* ignore */ }
+        }
+        // Caja registradora (cash sound) cuando otro admin/vendedor marca "Pagado" un pedido.
+        if (types.has('order_paid') && shouldPlay(newOnes.filter(n => n.type === 'order_paid').map(n => n.id), 'order_paid')) {
+          playSound('new_sale');
+        }
+        // Bocina al recibir notificacion de "entrega completada" (para admin/vendor).
+        if (types.has('order_delivered') && shouldPlay(newOnes.filter(n => n.type === 'order_delivered').map(n => n.id), 'order_delivered')) {
+          playSound('order_delivered');
+        }
+        // Campanita (piin) cuando un pedido entra a "Disponibles" — solo para repartidores.
+        const role = getCurrentRole();
+        if (role === 'delivery') {
+          const bellNotifs = newOnes.filter(n => n.type === 'order_available_for_delivery' || n.type === 'order_released');
+          if (bellNotifs.length > 0 && shouldPlay(bellNotifs.map(n => n.id), 'bell')) {
+            const freeFlag = typeof window !== 'undefined' && window.__lubosDeliveryFree;
+            if (freeFlag) {
+              playSound('new_sale');
+            } else {
+              playSynthBell();
             }
           }
         }
       }
+
       knownIdsRef.current = currentIds;
     } catch (e) {
       console.warn('[useNotifications] fetch failed:', e?.message || e);
@@ -295,28 +410,55 @@ export function useNotifications() {
 
   useEffect(() => {
     fetchNotifications();
-    const interval = setInterval(fetchNotifications, 5000);
-    const onVisible = () => { if (document.visibilityState === 'visible') fetchNotifications(); };
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') fetchNotifications();
+    };
     document.addEventListener('visibilitychange', onVisible);
-    window.addEventListener('focus', fetchNotifications);
+    window.addEventListener('focus', onVisible);
+    window.addEventListener('popstate', fetchNotifications);
     window.addEventListener('lubos:notifications-changed', fetchNotifications);
     return () => {
-      clearInterval(interval);
       document.removeEventListener('visibilitychange', onVisible);
-      window.removeEventListener('focus', fetchNotifications);
+      window.removeEventListener('focus', onVisible);
+      window.removeEventListener('popstate', fetchNotifications);
       window.removeEventListener('lubos:notifications-changed', fetchNotifications);
     };
   }, [fetchNotifications]);
 
-  const markRead = async (id) => {
-    await api.patch(`/notifications/${id}/read`);
-    fetchNotifications();
+  const markRead = useCallback(async (id) => {
+    try {
+      await api.patch(`/notifications/${id}/read`);
+      fetchNotifications();
+    } catch (e) {
+      console.warn('[markRead] failed:', e?.message || e);
+    }
+  }, [fetchNotifications]);
+
+  const markAllRead = useCallback(async () => {
+    try {
+      await api.patch('/notifications/read-all');
+      fetchNotifications();
+    } catch (e) {
+      console.warn('[markAllRead] failed:', e?.message || e);
+    }
+  }, [fetchNotifications]);
+
+  const value = {
+    notifications,
+    unreadCount,
+    markRead,
+    markAllRead,
+    refresh: fetchNotifications,
   };
 
-  const markAllRead = async () => {
-    await api.patch('/notifications/read-all');
-    fetchNotifications();
-  };
+  return (
+    <NotificationContext.Provider value={value}>
+      {children}
+    </NotificationContext.Provider>
+  );
+}
 
-  return { notifications, unreadCount, markRead, markAllRead, refresh: fetchNotifications };
+export function useNotifications() {
+  const context = useContext(NotificationContext);
+  return context;
 }

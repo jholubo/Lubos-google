@@ -1,8 +1,48 @@
 import { preloadGoogleMapsScript } from '@/lib/mapsLoader';
+import { setBankLogosFromRemote } from '@/lib/bankLogos';
 
 // Real-time synchronization service via Server-Sent Events (SSE) + BroadcastChannel
 let eventSource = null;
 let broadcastChannel = null;
+let lastActivityTimestamp = Date.now();
+let isWatchdogInitialized = false;
+
+// Event deduplication cache: keeps track of recent event keys to prevent double-firing
+const recentEventsCache = new Map();
+
+function getEventKey(eventType, payload) {
+  if (!payload) return `${eventType}`;
+  if (payload.notification?.id) return `${eventType}:notif:${payload.notification.id}`;
+  if (payload.notification?.reference) {
+    return `${eventType}:ref:${payload.notification.bank || ''}-${payload.notification.reference}-${payload.notification.amount_ves || ''}`;
+  }
+  if (payload.id) return `${eventType}:${payload.id}`;
+  if (payload.order_id) return `${eventType}:order:${payload.order_id}`;
+  return `${eventType}:${JSON.stringify(payload)}`;
+}
+
+function shouldProcessEvent(eventType, payload) {
+  // Always allow health pings/connected
+  if (eventType === 'connected' || eventType === 'ping') return true;
+  
+  const key = getEventKey(eventType, payload);
+  const now = Date.now();
+
+  // Clean old entries (> 12s)
+  for (const [k, ts] of recentEventsCache.entries()) {
+    if (now - ts > 12000) recentEventsCache.delete(k);
+  }
+
+  if (recentEventsCache.has(key)) {
+    const lastTs = recentEventsCache.get(key);
+    if (now - lastTs < 5000) {
+      return false; // Duplicate detected within 5 seconds!
+    }
+  }
+
+  recentEventsCache.set(key, now);
+  return true;
+}
 
 // Initialize BroadcastChannel for sub-millisecond cross-tab communication
 if (typeof window !== 'undefined' && 'BroadcastChannel' in window) {
@@ -10,7 +50,9 @@ if (typeof window !== 'undefined' && 'BroadcastChannel' in window) {
     broadcastChannel = new BroadcastChannel('lubos_app_sync');
     broadcastChannel.onmessage = (msg) => {
       if (msg.data && msg.data.event) {
-        dispatchLocalEvent(msg.data.event, msg.data.payload);
+        if (shouldProcessEvent(msg.data.event, msg.data.payload)) {
+          dispatchLocalEvent(msg.data.event, msg.data.payload);
+        }
       }
     };
   } catch (e) {
@@ -29,6 +71,15 @@ function dispatchLocalEvent(eventType, payload) {
     if (eventType === 'flavors_changed') {
       window.dispatchEvent(new CustomEvent('lubos:flavors-changed', { detail: payload }));
     }
+    if (eventType === 'recipes_changed') {
+      window.dispatchEvent(new CustomEvent('lubos:recipes-changed', { detail: payload }));
+    }
+    if (eventType === 'formulas_changed') {
+      window.dispatchEvent(new CustomEvent('lubos:formulas-changed', { detail: payload }));
+    }
+    if (eventType === 'inventory_changed') {
+      window.dispatchEvent(new CustomEvent('lubos:inventory-changed', { detail: payload }));
+    }
     if (eventType === 'settings_changed') {
       window.dispatchEvent(new CustomEvent('lubos:settings-changed', { detail: payload }));
     }
@@ -37,6 +88,13 @@ function dispatchLocalEvent(eventType, payload) {
     }
     if (eventType === 'location_update' || eventType === 'driver_location_changed') {
       window.dispatchEvent(new CustomEvent('lubos:location_update', { detail: payload }));
+    }
+    if (eventType === 'pagomovil_received' || eventType === 'pagomovil_updated' || eventType === 'pagomovil_cleared' || eventType === 'pagomovil_status_changed') {
+      window.dispatchEvent(new CustomEvent(`lubos:${eventType}`, { detail: payload }));
+    }
+    if (eventType === 'bank_logos_updated') {
+      setBankLogosFromRemote(payload);
+      window.dispatchEvent(new CustomEvent('lubos:bank_logos_updated', { detail: payload }));
     }
     window.dispatchEvent(new CustomEvent('lubos:data-updated', { detail: { event: eventType, payload } }));
   } catch (e) {
@@ -63,7 +121,6 @@ export function notifyLocalChange(eventType, payload = {}) {
 export function initDataSync() {
   if (typeof window === 'undefined') return;
   preloadGoogleMapsScript();
-  if (eventSource) return; // already connected
 
   const backendUrl = (typeof process !== 'undefined' && process.env?.REACT_APP_BACKEND_URL) || 
                      (typeof import.meta !== 'undefined' && import.meta.env?.VITE_BACKEND_URL) || '';
@@ -71,17 +128,32 @@ export function initDataSync() {
 
   function connect() {
     try {
+      if (eventSource) {
+        try { eventSource.close(); } catch (_) {}
+        eventSource = null;
+      }
+
       eventSource = new EventSource(eventsUrl);
 
       eventSource.onopen = () => {
-        // console.log('[dataSync] SSE connection established');
+        lastActivityTimestamp = Date.now();
       };
 
       eventSource.onmessage = (e) => {
         try {
+          lastActivityTimestamp = Date.now();
           const data = JSON.parse(e.data);
           if (data.event && data.event !== 'connected' && data.event !== 'ping') {
-            dispatchLocalEvent(data.event, data.payload);
+            if (shouldProcessEvent(data.event, data.payload)) {
+              dispatchLocalEvent(data.event, data.payload);
+
+              // Cross-tab relay: if this tab is active and got SSE, share with any background tabs immediately
+              if (broadcastChannel) {
+                try {
+                  broadcastChannel.postMessage({ event: data.event, payload: data.payload, timestamp: Date.now() });
+                } catch (_) {}
+              }
+            }
           }
         } catch (err) {
           console.warn('[dataSync] SSE message parse error:', err);
@@ -89,18 +161,51 @@ export function initDataSync() {
       };
 
       eventSource.onerror = () => {
-        // Auto-reconnect managed by EventSource browser standard, but if closed, retry
-        if (eventSource && eventSource.readyState === EventSource.CLOSED) {
-          eventSource.close();
+        // Auto-reconnect managed by EventSource browser standard, but if closed or error, retry
+        if (eventSource && (eventSource.readyState === EventSource.CLOSED || eventSource.readyState === 2)) {
+          try { eventSource.close(); } catch (_) {}
           eventSource = null;
-          setTimeout(connect, 3000);
+          setTimeout(connect, 2000);
         }
       };
     } catch (err) {
       console.warn('[dataSync] SSE initialization failed:', err);
-      setTimeout(connect, 5000);
+      setTimeout(connect, 4000);
     }
   }
 
-  connect();
+  function checkConnectionHealth() {
+    const now = Date.now();
+    // Server sends ping every 20s. If idle > 45s or socket closed/stuck, reconnect immediately!
+    const isStale = (now - lastActivityTimestamp) > 45000;
+    if (!eventSource || eventSource.readyState !== EventSource.OPEN || isStale) {
+      connect();
+    }
+  }
+
+  if (!isWatchdogInitialized && typeof document !== 'undefined') {
+    isWatchdogInitialized = true;
+    // Backup watchdog timer: auto-reconnects if connection is lost without events
+    setInterval(() => {
+      checkConnectionHealth();
+    }, 60000);
+
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') {
+        checkConnectionHealth();
+        window.dispatchEvent(new CustomEvent('lubos:tab_visible', { detail: { timestamp: Date.now() } }));
+      }
+    });
+    window.addEventListener('focus', () => {
+      checkConnectionHealth();
+      window.dispatchEvent(new CustomEvent('lubos:tab_visible', { detail: { timestamp: Date.now() } }));
+    });
+    window.addEventListener('online', () => {
+      checkConnectionHealth();
+    });
+  }
+
+  if (!eventSource) {
+    connect();
+  }
 }

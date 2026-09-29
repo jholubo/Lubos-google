@@ -94,10 +94,186 @@ export async function roadDistanceKm(
 }
 
 export function calcDeliveryCost(distanceKm: number): number {
-  if (distanceKm <= 3) {
+  if (distanceKm <= 2) {
     return 1.5;
   }
-  return Math.round((1.5 + (distanceKm - 3) * 0.5) * 100) / 100;
+  return Math.round((1.5 + (distanceKm - 2) * 0.5) * 10) / 10;
+}
+
+export function parseTimeToMinutes(timeStr?: string | null): number | null {
+  if (!timeStr) return null;
+  const parts = timeStr.trim().split(':');
+  if (parts.length < 2) return null;
+  const hours = parseInt(parts[0], 10);
+  const minutes = parseInt(parts[1], 10);
+  if (isNaN(hours) || isNaN(minutes)) return null;
+  return hours * 60 + minutes;
+}
+
+export function isZoneTimeActive(
+  zone: any,
+  dateInput?: Date | string | null,
+  targetTimeOverride?: string | null
+): boolean {
+  if (!zone.has_time_restriction) return true;
+
+  let currentMins: number | null = null;
+  let dateObj = new Date();
+
+  // 1. Explicit targetTimeOverride passed (e.g. "20:00")
+  if (targetTimeOverride && typeof targetTimeOverride === 'string') {
+    const trimmed = targetTimeOverride.trim();
+    if (trimmed.includes(':')) {
+      currentMins = parseTimeToMinutes(trimmed);
+    }
+  }
+
+  // 2. Pure time string passed as dateInput (e.g. "20:00")
+  if (currentMins == null && typeof dateInput === 'string') {
+    const trimmed = dateInput.trim();
+    if (/^\d{1,2}:\d{2}(:\d{2})?$/.test(trimmed)) {
+      currentMins = parseTimeToMinutes(trimmed);
+    }
+  }
+
+  // 3. Date object or parseable date string
+  if (dateInput) {
+    const d = new Date(dateInput);
+    if (!isNaN(d.getTime())) {
+      dateObj = d;
+    }
+  }
+
+  // 4. If currentMins was not explicitly given, extract it from dateObj in Venezuela timezone (America/Caracas UTC-4)
+  if (currentMins == null) {
+    const timeFormatter = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'America/Caracas',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    });
+
+    const timeStr = timeFormatter.format(dateObj); // "HH:MM"
+    currentMins = parseTimeToMinutes(timeStr);
+  }
+
+  if (currentMins == null) return true;
+
+  // Check days of week if specified (e.g. "0,1,2,3,4,5,6" where 0=Sunday)
+  if (zone.days_of_week) {
+    const daysArr = typeof zone.days_of_week === 'string'
+      ? zone.days_of_week.split(',').map((s: string) => parseInt(s.trim(), 10)).filter((n: number) => !isNaN(n))
+      : Array.isArray(zone.days_of_week) ? zone.days_of_week : [];
+
+    if (daysArr.length > 0) {
+      const dayNameFormatter = new Intl.DateTimeFormat('en-US', { timeZone: 'America/Caracas', weekday: 'short' });
+      const dayShort = dayNameFormatter.format(dateObj).toLowerCase();
+      const dayMap: Record<string, number> = { sun: 0, mon: 1, tue: 2, wed: 3, thu: 4, fri: 5, sat: 6 };
+      const currentDay = dayMap[dayShort] ?? 0;
+      if (!daysArr.includes(currentDay)) {
+        return false;
+      }
+    }
+  }
+
+  const startMins = parseTimeToMinutes(zone.start_time);
+  const endMins = parseTimeToMinutes(zone.end_time);
+
+  if (startMins == null || endMins == null) return true;
+
+  if (startMins <= endMins) {
+    return currentMins >= startMins && currentMins <= endMins;
+  } else {
+    // Overnight window (e.g. 20:00 to 02:00)
+    return currentMins >= startMins || currentMins <= endMins;
+  }
+}
+
+export function evaluateZoneAlgorithm(
+  baseCost: number,
+  zone: any,
+  lat: number,
+  lng: number,
+  dateInput?: Date | string | null,
+  targetTimeOverride?: string | null
+): {
+  matched: boolean;
+  in_polygon: boolean;
+  time_active: boolean;
+  cost: number;
+  blocked: boolean;
+  explanation: string;
+  rule_type: string;
+  zone: any;
+} {
+  const polygon = Array.isArray(zone.polygon) ? zone.polygon : [];
+  const inPolygon = pointInPolygon(lat, lng, polygon);
+  if (!inPolygon) {
+    return {
+      matched: false,
+      in_polygon: false,
+      time_active: false,
+      cost: baseCost,
+      blocked: false,
+      explanation: '',
+      rule_type: zone.rule_type || 'multiplier',
+      zone,
+    };
+  }
+
+  const timeActive = isZoneTimeActive(zone, dateInput, targetTimeOverride);
+  if (!timeActive) {
+    return {
+      matched: false,
+      in_polygon: true,
+      time_active: false,
+      cost: baseCost,
+      blocked: false,
+      explanation: `Dentro de ${zone.name}, pero fuera del horario configurado (${zone.start_time || ''} - ${zone.end_time || ''})`,
+      rule_type: zone.rule_type || 'multiplier',
+      zone,
+    };
+  }
+
+  const ruleType = zone.rule_type || 'multiplier';
+  let finalCost = baseCost;
+  let blocked = false;
+  let explanation = '';
+
+  if (ruleType === 'blocked') {
+    blocked = true;
+    finalCost = Math.round(baseCost * 10) / 10;
+    explanation = zone.description || `Zona con advertencia de restricción (${zone.name}). Consultar previamente con el repartidor.`;
+  } else if (ruleType === 'multiplier') {
+    const mult = zone.multiplier != null ? Number(zone.multiplier) : 1.0;
+    finalCost = Math.round(baseCost * mult * 10) / 10;
+    if (mult > 1) {
+      explanation = `Recargo de zona (${zone.name}) x${mult}: $${baseCost.toFixed(1)} -> $${finalCost.toFixed(1)}`;
+    } else if (mult < 1) {
+      explanation = `Descuento de zona (${zone.name}) x${mult}: $${baseCost.toFixed(1)} -> $${finalCost.toFixed(1)}`;
+    } else {
+      explanation = `Tarifa normal en zona ${zone.name}: $${finalCost.toFixed(1)}`;
+    }
+  } else if (ruleType === 'fixed') {
+    const fixed = zone.fixed_cost_usd != null ? Number(zone.fixed_cost_usd) : (zone.delivery_cost_usd != null ? Number(zone.delivery_cost_usd) : baseCost);
+    finalCost = Math.round(fixed * 10) / 10;
+    explanation = `Tarifa fija (${zone.name}): $${finalCost.toFixed(1)}`;
+  } else if (ruleType === 'surcharge') {
+    const sur = zone.surcharge_usd != null ? Number(zone.surcharge_usd) : 0;
+    finalCost = Math.round((baseCost + sur) * 10) / 10;
+    explanation = `Tarifa base $${baseCost.toFixed(1)} + $${sur.toFixed(1)} recargo (${zone.name}) = $${finalCost.toFixed(1)}`;
+  }
+
+  return {
+    matched: true,
+    in_polygon: true,
+    time_active: true,
+    cost: finalCost,
+    blocked,
+    explanation,
+    rule_type: ruleType,
+    zone,
+  };
 }
 
 export async function fetchDirectionsPolyline(

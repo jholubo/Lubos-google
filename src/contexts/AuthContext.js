@@ -40,7 +40,15 @@ export function AuthProvider({ children }) {
   const refreshUser = async () => {
     try {
       const { data } = await api.get('/auth/me');
-      const next = { id: data.id, username: data.username, name: data.name, role: data.role, photo_data_url: data.photo_data_url };
+      const next = {
+        id: data.id,
+        username: data.username,
+        name: data.name,
+        role: data.role,
+        allowed_panels: data.allowed_panels,
+        photo_data_url: data.photo_data_url,
+        color: data.color,
+      };
       setUser(next);
       localStorage.setItem('user', JSON.stringify(next));
       return next;

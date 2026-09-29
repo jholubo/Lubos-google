@@ -17,8 +17,14 @@ const roleMeta = {
     badgeBg: 'bg-[#501122]/10 text-[#501122] border-[#501122]/20',
     avatarBg: 'bg-[#501122] text-white',
   },
+  operador: {
+    label: 'Operador',
+    icon: ShoppingBag,
+    badgeBg: 'bg-[#C27A29]/10 text-[#C27A29] border-[#C27A29]/20',
+    avatarBg: 'bg-[#C27A29] text-white',
+  },
   vendedor: {
-    label: 'Vendedor',
+    label: 'Operador',
     icon: ShoppingBag,
     badgeBg: 'bg-[#C27A29]/10 text-[#C27A29] border-[#C27A29]/20',
     avatarBg: 'bg-[#C27A29] text-white',
@@ -74,8 +80,8 @@ export default function LoginPage() {
     setPinError(false);
     try {
       const user = await login(username, password);
-      toast.success(`¡Bienvenido, ${user.name}!`);
-      const targetRoute = { admin: '/admin', vendedor: '/vendor', delivery: '/delivery' }[user.role] || '/';
+      toast.success(`¡Bienvenido, ${user.name}!`, { id: 'welcome-login' });
+      const targetRoute = { admin: '/admin', operador: '/vendor', vendedor: '/vendor', delivery: '/delivery' }[user.role] || '/';
       navigate(targetRoute);
     } catch (err) {
       setPinError(true);

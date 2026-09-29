@@ -2,7 +2,7 @@ import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { toast } from 'sonner';
 import { useAuth } from '@/contexts/AuthContext';
-import api, { formatUSD, formatVES } from '@/lib/api';
+import api, { formatUSD, formatDeliveryUSD } from '@/lib/api';
 import { getLocalCache, setLocalCache } from '@/lib/cache';
 import { getStoredCentralPoint, syncCentralPointWithBackend } from '@/lib/centralPoint';
 import { notifyLocalChange } from '@/lib/dataSync';
@@ -13,6 +13,7 @@ import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { MessageCircle, MapPin, Check, Truck, Package, BarChart3, Undo2, DollarSign, CheckCircle2, Clock, Calendar, TrendingUp, Phone, ChevronDown, ChevronUp, ShoppingBag, Cake, Hourglass, LogOut, Volume2, VolumeX, Menu, X, Navigation, ExternalLink } from 'lucide-react';
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer } from 'recharts';
+import { formatScheduledDate, getCalendarDayDiff } from '@/lib/scheduleUtils';
 
 const statusColors = {
   pendiente: 'bg-[#C27A29]/15 text-[#C27A29]',
@@ -37,6 +38,19 @@ function buildMapsHref(order) {
   return null;
 }
 
+export function formatPhoneForWhatsApp(phone) {
+  if (!phone) return '';
+  let digits = String(phone).replace(/[^0-9]/g, '');
+  if (!digits) return '';
+  if (digits.startsWith('0') && digits.length === 11) {
+    return '58' + digits.substring(1);
+  }
+  if (digits.length === 10 && (digits.startsWith('412') || digits.startsWith('414') || digits.startsWith('424') || digits.startsWith('416') || digits.startsWith('426'))) {
+    return '58' + digits;
+  }
+  return digits;
+}
+
 export default function DeliveryDashboard() {
   usePushSubscription();
   const { user, logout } = useAuth();
@@ -48,18 +62,33 @@ export default function DeliveryDashboard() {
   const [settings, setSettings] = useState(() => getLocalCache('settings') || { exchange_rate_ves: 36.5 });
 
   const [deliveryLocations, setDeliveryLocations] = useState(() => getLocalCache('delivery_locations') || []);
-  const [isGpsActive, setIsGpsActive] = useState(false);
 
-  // Optimistic override lock to prevent polling / SSE race condition flickering
-  const pendingOptimisticOrdersRef = useRef(new Map());
+  // GPS active status is derived directly from Traccar client locations reported to server
+  const myDeliveryId = user?.id || user?.user_id;
+  const isGpsActive = useMemo(() => {
+    if (!myDeliveryId || !Array.isArray(deliveryLocations)) return false;
+    const myLoc = deliveryLocations.find(
+      (d) => String(d.delivery_id) === String(myDeliveryId) || String(d.driver_id) === String(myDeliveryId) || (user?.username && d.username === user.username)
+    );
+    if (!myLoc || !myLoc.updated_at) return false;
+    const updatedMs = new Date(myLoc.updated_at).getTime();
+    return Date.now() - updatedMs < 15 * 60 * 1000;
+  }, [myDeliveryId, deliveryLocations, user?.username]);
+
+  // Optimistic operations tracking to ensure 0ms instant execution without flicker during background polling
+  const pendingOptimisticOpsRef = useRef(new Map());
 
   const applyOptimisticOrderUpdate = useCallback((orderId, patch) => {
-    pendingOptimisticOrdersRef.current.set(orderId, { patch, timestamp: Date.now() });
-    setOrders(prev => (Array.isArray(prev) ? prev : []).map(o => o.id === orderId ? { ...o, ...patch } : o));
+    pendingOptimisticOpsRef.current.set(`status_${orderId}`, { type: 'status', orderId, patch, timestamp: Date.now() });
+    setOrders(prev => {
+      const updated = (Array.isArray(prev) ? prev : []).map(o => o.id === orderId ? { ...o, ...patch } : o);
+      setLocalCache('delivery_my_orders', updated);
+      return updated;
+    });
   }, []);
 
   const clearOptimisticOrderUpdate = useCallback((orderId) => {
-    pendingOptimisticOrdersRef.current.delete(orderId);
+    pendingOptimisticOpsRef.current.delete(`status_${orderId}`);
   }, []);
   const [deliveryStats, setDeliveryStats] = useState(null);
   const [dataPeriod, setDataPeriod] = useState('week');
@@ -82,25 +111,59 @@ export default function DeliveryDashboard() {
       ]);
 
       const now = Date.now();
-      const rawOrders = o.data || [];
+      // Clean up expired locks (> 10000ms)
+      for (const [key, op] of pendingOptimisticOpsRef.current.entries()) {
+        if (now - op.timestamp >= 10000) {
+          pendingOptimisticOpsRef.current.delete(key);
+        }
+      }
+
+      let rawOrders = Array.isArray(o.data) ? [...o.data] : [];
+      let rawAvail = Array.isArray(av.data) ? [...av.data] : [];
+
+      // Reconcile in-flight optimistic operations seamlessly
+      for (const [key, op] of pendingOptimisticOpsRef.current.entries()) {
+        if (op.type === 'take') {
+          const serverHasIt = rawOrders.some(m => m.id === op.orderId);
+          if (serverHasIt) {
+            pendingOptimisticOpsRef.current.delete(key);
+          } else if (op.order) {
+            rawOrders.push(op.order);
+          }
+          // Ensure it's never visible in available
+          rawAvail = rawAvail.filter(a => a.id !== op.orderId);
+        } else if (op.type === 'release') {
+          const serverHasInAvail = rawAvail.some(a => a.id === op.orderId);
+          const serverStillInOrders = rawOrders.some(m => m.id === op.orderId);
+          if (serverHasInAvail && !serverStillInOrders) {
+            pendingOptimisticOpsRef.current.delete(key);
+          } else {
+            rawOrders = rawOrders.filter(m => m.id !== op.orderId);
+            if (op.order && !rawAvail.some(a => a.id === op.orderId)) {
+              rawAvail.push({ ...op.order, delivery_id: null, delivery_name: null, status: 'pendiente' });
+            }
+          }
+        } else if (op.type === 'status') {
+          const matching = rawOrders.find(m => m.id === op.orderId);
+          if (matching && matching.status === op.patch?.status) {
+            pendingOptimisticOpsRef.current.delete(key);
+          }
+        }
+      }
+
+      // Apply any in-flight status patches
       const mergedOrders = rawOrders.map(ord => {
-        const pending = pendingOptimisticOrdersRef.current.get(ord.id);
-        if (pending && !pending.deleted && now - pending.timestamp < 5000) {
-          return { ...ord, ...pending.patch };
+        const statusOp = pendingOptimisticOpsRef.current.get(`status_${ord.id}`);
+        if (statusOp && statusOp.patch) {
+          return { ...ord, ...statusOp.patch };
         }
         return ord;
       });
 
-      for (const [id, value] of pendingOptimisticOrdersRef.current.entries()) {
-        if (now - value.timestamp >= 5000) {
-          pendingOptimisticOrdersRef.current.delete(id);
-        }
-      }
-
       setOrders(mergedOrders);
       setLocalCache('delivery_my_orders', mergedOrders);
-      setAvailableOrders(av.data || []);
-      setLocalCache('delivery_avail_orders', av.data || []);
+      setAvailableOrders(rawAvail);
+      setLocalCache('delivery_avail_orders', rawAvail);
       if (Array.isArray(dloc.data)) {
         setDeliveryLocations(dloc.data);
         setLocalCache('delivery_locations', dloc.data);
@@ -128,15 +191,73 @@ export default function DeliveryDashboard() {
   }, []);
 
   useEffect(() => {
-    const refresh = () => { loadFast(); loadDeliveryStats(); };
+    const refresh = () => {
+      loadFast();
+      loadDeliveryStats();
+    };
     refresh();
     loadSettings();
-    const interval = setInterval(refresh, 8000);
-    const onVisible = () => { if (document.visibilityState === 'visible') refresh(); };
+
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') {
+        refresh();
+      }
+    };
     document.addEventListener('visibilitychange', onVisible);
-    window.addEventListener('focus', refresh);
+    window.addEventListener('focus', onVisible);
     // Refresco instantaneo cuando llegan notificaciones de pedidos o pings de Traccar.
-    const onOrdersSync = () => { refresh(); };
+    const onOrdersSync = (e) => {
+      const detail = e?.detail;
+      if (detail?.self) return; // Prevent local optimistic self-actions from racing background queries
+
+      if (detail?.action === 'delete' && detail?.order_id) {
+        setOrders(prev => (Array.isArray(prev) ? prev : []).filter(o => o.id !== detail.order_id));
+        setAvailableOrders(prev => (Array.isArray(prev) ? prev : []).filter(o => o.id !== detail.order_id));
+      } else if (detail?.action === 'take' && detail?.order_id) {
+        // Another driver took this order
+        setAvailableOrders(prev => (Array.isArray(prev) ? prev : []).filter(o => o.id !== detail.order_id));
+      } else if (detail?.action === 'status_change' && detail?.order_id && detail?.status) {
+        const patch = {
+          status: detail.status,
+          delivered_at: detail.status === 'entregado' ? (detail.delivered_at || new Date().toISOString()) : (detail.status !== 'entregado' ? null : undefined),
+          route_polyline: detail.route_polyline,
+          updated_at: detail.updated_at || new Date().toISOString(),
+        };
+        pendingOptimisticOpsRef.current.set(`status_${detail.order_id}`, { type: 'status', orderId: detail.order_id, patch, timestamp: Date.now() });
+        // Instant reactive update across other delivery dashboards or admin updates
+        setOrders(prev => {
+          const list = Array.isArray(prev) ? prev : [];
+          const updated = list.map(o => {
+            if (o.id === detail.order_id) {
+              return {
+                ...o,
+                ...patch,
+                delivered_at: patch.delivered_at !== undefined ? patch.delivered_at : o.delivered_at,
+                route_polyline: patch.route_polyline !== undefined ? patch.route_polyline : o.route_polyline,
+              };
+            }
+            return o;
+          });
+          setLocalCache('delivery_my_orders', updated);
+          return updated;
+        });
+        setAvailableOrders(prev => {
+          const list = Array.isArray(prev) ? prev : [];
+          const updated = list.map(o => (o.id === detail.order_id ? { ...o, status: detail.status } : o));
+          setLocalCache('delivery_avail_orders', updated);
+          return updated;
+        });
+      } else if (detail?.action === 'create' && detail?.order) {
+        if (detail.order.order_type === 'delivery' && !detail.order.delivery_id && detail.order.status === 'pendiente') {
+          setAvailableOrders(prev => {
+            const list = Array.isArray(prev) ? prev : [];
+            if (list.some(o => o.id === detail.order.id)) return list;
+            return [detail.order, ...list];
+          });
+        }
+      }
+      refresh();
+    };
     const onLocationUpdate = (e) => {
       const payload = e.detail;
       if (!payload || typeof payload.lat !== 'number' || typeof payload.lng !== 'number') return;
@@ -160,9 +281,8 @@ export default function DeliveryDashboard() {
     window.addEventListener('lubos:orders-changed', onOrdersSync);
     window.addEventListener('lubos:location_update', onLocationUpdate);
     return () => {
-      clearInterval(interval);
       document.removeEventListener('visibilitychange', onVisible);
-      window.removeEventListener('focus', refresh);
+      window.removeEventListener('focus', onVisible);
       window.removeEventListener('lubos:orders-changed', onOrdersSync);
       window.removeEventListener('lubos:location_update', onLocationUpdate);
     };
@@ -172,17 +292,31 @@ export default function DeliveryDashboard() {
   const updateStatus = async (orderId, status) => {
     const prevOrder = (Array.isArray(orders) ? orders : []).find(o => o.id === orderId);
     
-    // 0ms Optimistic UI update
+    // 0ms Instant Optimistic UI update
     const patch = { status, delivered_at: status === 'entregado' ? new Date().toISOString() : prevOrder?.delivered_at };
     applyOptimisticOrderUpdate(orderId, patch);
-    notifyLocalChange('orders_changed', { self: true });
-    toast.success(status === 'entregado' ? 'Pedido entregado!' : status === 'pendiente' ? 'Pedido revertido' : 'En camino!');
+    notifyLocalChange('orders_changed', { order_id: orderId, action: 'status_change', status, delivered_at: patch.delivered_at, self: true });
+    toast.success(status === 'entregado' ? '¡Pedido entregado!' : status === 'pendiente' ? 'Pedido revertido' : 'En camino!');
 
     try {
-      await api.patch(`/orders/${orderId}/status`, { status });
+      const res = await api.patch(`/orders/${orderId}/status`, { status });
+      const serverOrder = res.data?.order;
+      if (serverOrder) {
+        setOrders(prev => {
+          const updated = (Array.isArray(prev) ? prev : []).map(o => o.id === orderId ? { ...o, ...serverOrder } : o);
+          setLocalCache('delivery_my_orders', updated);
+          return updated;
+        });
+      }
     } catch (err) {
       clearOptimisticOrderUpdate(orderId);
-      if (prevOrder) setOrders(prev => (Array.isArray(prev) ? prev : []).map(o => o.id === orderId ? prevOrder : o));
+      if (prevOrder) {
+        setOrders(prev => {
+          const updated = (Array.isArray(prev) ? prev : []).map(o => o.id === orderId ? prevOrder : o);
+          setLocalCache('delivery_my_orders', updated);
+          return updated;
+        });
+      }
       toast.error(err.response?.data?.detail || 'Error actualizando estado');
     }
   };
@@ -199,26 +333,29 @@ export default function DeliveryDashboard() {
   }, [activeOrders.length]);
   const completedOrders = safeOrders.filter(o => o.status === 'entregado');
 
-  // Helper: classify a scheduled order. Returns null when there is no schedule (treat as ASAP).
+  // Helper: classify a scheduled order with human-friendly natural date labels.
+  // Returns null when there is no schedule (treat as ASAP).
   // Otherwise returns:
-  //  - { kind: 'today_later', label: 'Para HH:mm', sortKey }: scheduled later TODAY (still actionable)
-  //  - { kind: 'future', label: 'Para DD/MM HH:mm', sortKey }: scheduled for a future DAY (locked)
-  //  - { kind: 'today_now_or_past', sortKey }: scheduled time already arrived
+  //  - { kind: 'today_later', label: 'Hoy a las 09:00 a. m.', sortKey }: scheduled later TODAY
+  //  - { kind: 'future', label: 'Mañana a las 09:00 a. m.' | 'Viernes a las...', sortKey }: scheduled for a future DAY (locked)
+  //  - { kind: 'today_now_or_past', label: 'Hoy a las 09:00 a. m.', sortKey }: scheduled time already arrived
   const getScheduleInfo = (order) => {
     if (!order.scheduled_for) return null;
     const sched = new Date(order.scheduled_for);
     if (isNaN(sched.getTime())) return null;
-    const nowVE = new Date(new Date().toLocaleString('en-US', { timeZone: 'America/Caracas' }));
-    const schedVE = new Date(sched.toLocaleString('en-US', { timeZone: 'America/Caracas' }));
-    const sameDay = nowVE.getFullYear() === schedVE.getFullYear()
-      && nowVE.getMonth() === schedVE.getMonth()
-      && nowVE.getDate() === schedVE.getDate();
-    const futureDay = schedVE > nowVE && !sameDay;
-    const hhmm = sched.toLocaleString('es-VE', { timeZone: 'America/Caracas', hour: '2-digit', minute: '2-digit', hour12: false });
-    const ddmm = sched.toLocaleString('es-VE', { timeZone: 'America/Caracas', day: '2-digit', month: '2-digit' });
-    if (futureDay) return { kind: 'future', label: `Para ${ddmm} ${hhmm}`, sortKey: sched.getTime() };
-    if (sameDay && schedVE > nowVE) return { kind: 'today_later', label: `Para las ${hhmm}`, sortKey: sched.getTime() };
-    return { kind: 'today_now_or_past', label: `Programado ${hhmm}`, sortKey: sched.getTime() };
+
+    const diffDays = getCalendarDayDiff(sched);
+    const friendlyLabel = formatScheduledDate(sched);
+
+    if (diffDays > 0) {
+      return { kind: 'future', label: friendlyLabel, sortKey: sched.getTime() };
+    }
+
+    if (diffDays === 0 && sched.getTime() > Date.now()) {
+      return { kind: 'today_later', label: friendlyLabel, sortKey: sched.getTime() };
+    }
+
+    return { kind: 'today_now_or_past', label: friendlyLabel, sortKey: sched.getTime() };
   };
 
   // Sort: ASAP (no schedule) first by creation, then today-later (chronological), then future-locked at the bottom.
@@ -259,18 +396,21 @@ export default function DeliveryDashboard() {
   const sortedActiveOrders = [...activeOrders].sort(orderByScheduleAsc);
   const sortedAvailableOrders = [...availableOrders].sort(orderByAvailablePriority);
 
+  // Únicamente pedidos listos para llevar disponibles (excluye esperar aviso y pedidos de otros días futuros)
+  const readyAvailableOrdersCount = useMemo(() => {
+    return (Array.isArray(availableOrders) ? availableOrders : []).filter(o => {
+      if (o.wait_for_notice) return false;
+      const sched = getScheduleInfo(o);
+      if (sched?.kind === 'future') return false;
+      return true;
+    }).length;
+  }, [availableOrders]);
+
   const todayStats = useMemo(() => {
     // Cuenta entregados HOY (VE timezone) por delivered_at; si falta, fallback a updated_at.
-    const nowVE = new Date(new Date().toLocaleString('en-US', { timeZone: 'America/Caracas' }));
     const sameVeDay = (iso) => {
       if (!iso) return false;
-      try {
-        const d = new Date(iso);
-        const dve = new Date(d.toLocaleString('en-US', { timeZone: 'America/Caracas' }));
-        return dve.getFullYear() === nowVE.getFullYear()
-          && dve.getMonth() === nowVE.getMonth()
-          && dve.getDate() === nowVE.getDate();
-      } catch { return false; }
+      return getCalendarDayDiff(iso) === 0;
     };
     const deliveredToday = safeOrders.filter(o => o.status === 'entregado' && sameVeDay(o.delivered_at || o.updated_at));
     // Pendientes = todos los actualmente abiertos asignados a este delivery (pendiente o en_camino)
@@ -290,25 +430,43 @@ export default function DeliveryDashboard() {
 
   const releaseOrder = async (orderId) => {
     const targetOrder = (Array.isArray(orders) ? orders : []).find(o => o.id === orderId);
+    if (!targetOrder) return;
 
-    // 0ms Optimistic UI update: move from orders -> availableOrders (with status resetting to pendiente)
-    setOrders(prev => (Array.isArray(prev) ? prev : []).filter(o => o.id !== orderId));
-    if (targetOrder) {
-      setAvailableOrders(prev => [
+    // 0ms Instant Optimistic UI update: move from orders -> availableOrders
+    pendingOptimisticOpsRef.current.set(`release_${orderId}`, { type: 'release', orderId, order: targetOrder, timestamp: Date.now() });
+
+    setOrders(prev => {
+      const updated = (Array.isArray(prev) ? prev : []).filter(o => o.id !== orderId);
+      setLocalCache('delivery_my_orders', updated);
+      return updated;
+    });
+
+    setAvailableOrders(prev => {
+      const updated = [
         ...(Array.isArray(prev) ? prev : []).filter(o => o.id !== orderId),
         { ...targetOrder, delivery_id: null, delivery_name: null, status: 'pendiente' }
-      ]);
-    }
-    notifyLocalChange('orders_changed', { self: true });
+      ];
+      setLocalCache('delivery_avail_orders', updated);
+      return updated;
+    });
+
+    notifyLocalChange('orders_changed', { order_id: orderId, action: 'unassign', self: true });
     toast.success('Pedido devuelto a Disponibles');
 
     try {
       await api.post(`/orders/${orderId}/unassign-delivery`);
     } catch (e) {
-      if (targetOrder) {
-        setOrders(prev => [...(Array.isArray(prev) ? prev : []), targetOrder]);
-        setAvailableOrders(prev => (Array.isArray(prev) ? prev : []).filter(o => o.id !== orderId));
-      }
+      pendingOptimisticOpsRef.current.delete(`release_${orderId}`);
+      setOrders(prev => {
+        const updated = [...(Array.isArray(prev) ? prev : []), targetOrder];
+        setLocalCache('delivery_my_orders', updated);
+        return updated;
+      });
+      setAvailableOrders(prev => {
+        const updated = (Array.isArray(prev) ? prev : []).filter(o => o.id !== orderId);
+        setLocalCache('delivery_avail_orders', updated);
+        return updated;
+      });
       toast.error(e?.response?.data?.detail || 'Error al liberar pedido');
     }
   };
@@ -319,17 +477,46 @@ export default function DeliveryDashboard() {
       return;
     }
 
-    // 0ms Optimistic UI update: move from availableOrders -> orders keeping status (pendiente)
-    setAvailableOrders(prev => (Array.isArray(prev) ? prev : []).filter(o => o.id !== order.id));
-    setOrders(prev => [...(Array.isArray(prev) ? prev : []), { ...order, status: order.status || 'pendiente', delivery_id: user?.id, delivery_name: user?.name || 'Delivery' }]);
-    notifyLocalChange('orders_changed', { self: true });
+    const takenOrder = {
+      ...order,
+      status: order.status || 'pendiente',
+      delivery_id: user?.id,
+      delivery_name: user?.name || 'Delivery'
+    };
+
+    // 0ms Instant Optimistic UI update: move from availableOrders -> orders
+    pendingOptimisticOpsRef.current.set(`take_${order.id}`, { type: 'take', orderId: order.id, order: takenOrder, timestamp: Date.now() });
+
+    setAvailableOrders(prev => {
+      const updated = (Array.isArray(prev) ? prev : []).filter(o => o.id !== order.id);
+      setLocalCache('delivery_avail_orders', updated);
+      return updated;
+    });
+
+    setOrders(prev => {
+      const updated = [...(Array.isArray(prev) ? prev : []).filter(o => o.id !== order.id), takenOrder];
+      setLocalCache('delivery_my_orders', updated);
+      return updated;
+    });
+
+    setActiveSection('entregas');
+    notifyLocalChange('orders_changed', { order_id: order.id, action: 'take', self: true });
     toast.success('Pedido tomado');
 
     try {
       await api.post(`/orders/${order.id}/take`);
     } catch (e) {
-      setOrders(prev => (Array.isArray(prev) ? prev : []).filter(o => o.id !== order.id));
-      setAvailableOrders(prev => [...(Array.isArray(prev) ? prev : []), order]);
+      pendingOptimisticOpsRef.current.delete(`take_${order.id}`);
+      setOrders(prev => {
+        const updated = (Array.isArray(prev) ? prev : []).filter(o => o.id !== order.id);
+        setLocalCache('delivery_my_orders', updated);
+        return updated;
+      });
+      setAvailableOrders(prev => {
+        const updated = [...(Array.isArray(prev) ? prev : []), order];
+        setLocalCache('delivery_avail_orders', updated);
+        return updated;
+      });
       toast.error(e?.response?.data?.detail || 'Error tomando pedido');
     }
   };
@@ -347,8 +534,29 @@ export default function DeliveryDashboard() {
     return groups;
   }, [orders]);
 
+  const openWhatsApp = (phone, text) => {
+    const cleanPhone = formatPhoneForWhatsApp(phone);
+    if (!cleanPhone) {
+      toast.error('No hay número de teléfono registrado');
+      return;
+    }
+    const url = `https://wa.me/${cleanPhone}?text=${encodeURIComponent(text)}`;
+    try {
+      const win = window.open(url, '_blank');
+      if (!win || win.closed || typeof win.closed === 'undefined') {
+        window.location.href = url;
+      }
+    } catch {
+      window.location.href = url;
+    }
+  };
+
   const callCustomer = (phone) => {
     const clean = (phone || '').replace(/[^0-9+]/g, '');
+    if (!clean) {
+      toast.error('No hay número de teléfono para llamar');
+      return;
+    }
     window.location.href = `tel:${clean}`;
   };
 
@@ -366,6 +574,13 @@ export default function DeliveryDashboard() {
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
+          {isGpsActive && (
+            <span className="inline-flex items-center gap-1 px-2 py-1 rounded-full text-[9px] font-bold bg-emerald-500/10 text-emerald-700 border border-emerald-500/20">
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span>
+              GPS
+            </span>
+          )}
+
           {/* Data / Stats Icon Button */}
           <button
             onClick={() => setActiveSection('data')}
@@ -410,12 +625,23 @@ export default function DeliveryDashboard() {
               className={`flex items-center gap-2 px-5 py-2 rounded-full text-xs font-semibold transition-all duration-300
                 ${activeSection === n.id ? 'bg-white text-[#501122] shadow-sm' : 'text-[#78686C] hover:text-[#501122]'}`}>
               <n.icon className="h-4 w-4" />{n.label}
+              {n.id === 'disponibles' && readyAvailableOrdersCount > 0 && (
+                <span className="px-1.5 py-0.2 min-w-[18px] text-[10px] font-extrabold rounded-full bg-[#C27A29] text-white">
+                  {readyAvailableOrdersCount}
+                </span>
+              )}
             </button>
           ))}
         </div>
 
         {/* Right Action Bar */}
         <div className="flex items-center gap-2">
+          {isGpsActive && (
+            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10px] font-bold bg-emerald-500/10 text-emerald-700 border border-emerald-500/20">
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span>
+              GPS en vivo
+            </span>
+          )}
           <button
             onClick={handleLogout}
             data-testid="desktop-delivery-logout-btn"
@@ -440,7 +666,7 @@ export default function DeliveryDashboard() {
             hideFutureDays={true}
             centralPoint={(settings.central_point_lat && settings.central_point_lng) ? { lat: settings.central_point_lat, lng: settings.central_point_lng } : getStoredCentralPoint()}
             expandHref="/map-view?scope=delivery-available"
-            deliveryLocations={deliveryLocations}
+            deliveryLocations={[]}
             showRoute={true}
           />
           {availableOrders.length === 0 ? (
@@ -490,7 +716,7 @@ export default function DeliveryDashboard() {
                         </div>
                         <div className="flex flex-col items-end gap-1 shrink-0">
                           <span className="text-xs font-bold text-[#3F634A] bg-[#3F634A]/10 border border-[#3F634A]/20 px-2.5 py-1 rounded-full">
-                            Ganancia: {formatUSD(order.delivery_fee || 0)}
+                            Ganancia: {formatDeliveryUSD(order.delivery_fee || 0)}
                           </span>
                           {isWaitForNotice ? (
                             <Badge className="bg-amber-700 text-white rounded-full px-2.5 py-0.5 text-[9px] font-bold uppercase tracking-wider border-0 flex items-center gap-1">
@@ -580,7 +806,7 @@ export default function DeliveryDashboard() {
             testId="delivery-mine-map"
             centralPoint={(settings.central_point_lat && settings.central_point_lng) ? { lat: settings.central_point_lat, lng: settings.central_point_lng } : getStoredCentralPoint()}
             expandHref="/map-view?scope=delivery-mine"
-            deliveryLocations={deliveryLocations}
+            deliveryLocations={[]}
             showRoute={true}
           />
 
@@ -603,8 +829,15 @@ export default function DeliveryDashboard() {
                 const targetPhone = order.receiver_phone || order.customer_phone || '';
                 const phoneDigits = targetPhone.replace(/[^0-9]/g, '');
 
+                const gradientClass = {
+                  pendiente: 'bg-gradient-to-t from-amber-300/75 via-amber-50/40 to-white border-amber-300/40',
+                  en_camino: 'bg-gradient-to-t from-blue-400/70 via-blue-50/40 to-white border-blue-400/40',
+                  entregado: 'bg-gradient-to-t from-[#3F634A]/40 via-white to-white border-[#3F634A]/20',
+                  cancelado: 'bg-gradient-to-t from-red-400/35 via-white to-white border-red-400/20',
+                }[order.status] || 'bg-white border-[#501122]/10';
+
                 return (
-                <div key={order.id} className={`bg-white rounded-[1.5rem] border border-[#501122]/10 shadow-[0_8px_30px_rgba(80,17,34,0.03)] overflow-hidden flex flex-col justify-between transition-all duration-300 ${locked ? 'opacity-50 pointer-events-none' : ''}`} data-testid={`delivery-order-${order.id}`}>
+                <div key={order.id} className={`${gradientClass} rounded-[1.5rem] border shadow-[0_8px_30px_rgba(80,17,34,0.03)] overflow-hidden flex flex-col justify-between transition-all duration-300 ${locked ? 'opacity-50 pointer-events-none' : ''}`} data-testid={`delivery-order-${order.id}`}>
                   <div className="p-4 space-y-3.5">
                     {/* Card Header */}
                     <div className="flex justify-between items-start gap-3 text-left">
@@ -656,7 +889,7 @@ export default function DeliveryDashboard() {
                             <span className="text-[10px] hidden sm:inline">Devolver</span>
                           </button>
                           <span className="inline-flex items-center gap-0.5 px-2.5 py-1 rounded-full bg-[#3F634A]/10 text-[#3F634A] border border-[#3F634A]/20 text-xs font-extrabold font-mono" title="Ganancia del delivery">
-                            {formatUSD(order.delivery_fee || 0)}
+                            {formatDeliveryUSD(order.delivery_fee || 0)}
                           </span>
                         </div>
                         {locked
@@ -674,16 +907,32 @@ export default function DeliveryDashboard() {
                           </div>
                         )}
                         {(order.receiver_name || order.receiver_phone) && (
-                          <div className="bg-[#501122]/5 border border-[#501122]/15 rounded-xl px-3 py-2 flex items-center justify-between gap-2" data-testid={`mine-receiver-${order.id}`}>
-                            <div className="min-w-0">
+                          <div className="bg-[#501122]/5 border border-[#501122]/15 rounded-xl px-3 py-2.5 flex items-center justify-between gap-2" data-testid={`mine-receiver-${order.id}`}>
+                            <div className="min-w-0 flex-1">
                               <span className="text-[10px] font-extrabold uppercase tracking-wider text-[#501122] block">Recibe otra persona:</span>
                               <p className="text-xs font-bold text-[#1F1517] truncate">
                                 {order.receiver_name || 'Sin nombre'} {order.receiver_phone ? `\u00b7 ${order.receiver_phone}` : ''}
                               </p>
                             </div>
-                            <span className="text-[10px] font-semibold text-[#501122] bg-[#501122]/10 px-2.5 py-0.5 rounded-full shrink-0">
-                              Receptor activo
-                            </span>
+                            {order.receiver_phone ? (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  const recipientMsg = `*Delivery de Lubo's Tiramisu*\nPedido para ${order.receiver_name || ''}\nHola, un gusto, es ${userName}. Te envian un Tiramisú Lubo's, Ya voy en camino a su ubicación para que estes pendiente, muchas gracias.`;
+                                  openWhatsApp(order.receiver_phone, recipientMsg);
+                                }}
+                                title={`Enviar WhatsApp a ${order.receiver_name || 'quien recibe'}`}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#25D366] hover:bg-[#20BF5B] text-white text-[11px] font-bold shadow-sm active:scale-95 transition-all shrink-0 cursor-pointer"
+                              >
+                                <MessageCircle className="h-3.5 w-3.5" />
+                                <span>WhatsApp</span>
+                              </button>
+                            ) : (
+                              <span className="text-[10px] font-semibold text-[#501122] bg-[#501122]/10 px-2.5 py-0.5 rounded-full shrink-0">
+                                Receptor activo
+                              </span>
+                            )}
                           </div>
                         )}
                       </div>
@@ -695,23 +944,24 @@ export default function DeliveryDashboard() {
                       <div className="flex flex-col items-center gap-1">
                         <button
                           type="button"
-                          onClick={async () => {
-                            if (order.status === 'pendiente') {
-                              await updateStatus(order.id, 'en_camino');
-                            }
+                          onClick={() => {
+                            const g = (order.customer_gender || '').toUpperCase();
+                            const treat = (g === 'F' || g === 'MUJER') ? ' querida' : ((g === 'M' || g === 'HOMBRE') ? ' hermano' : '');
                             let msg = '';
-                            if (order.receiver_phone) {
-                              msg = `*Delivery de Lubo's Tiramisu*\nPedido para ${order.customer_name || ''}\n\nHola, un gusto, es ${userName}. Ya voy en camino a su ubicación para entregar el pedido para que estes pendiente🤎`;
+                            if (order.receiver_name || order.receiver_phone) {
+                              const receiverPerson = order.receiver_name || 'la persona que recibe';
+                              msg = `*Delivery de Lubo's Tiramisu*\nPedido de ${order.customer_name || ''}\nHola, un gusto, es ${userName}. ya voy en vía a dejarle el pedido a ${receiverPerson}.`;
                             } else {
-                              const g = (order.customer_gender || '').toUpperCase();
-                              const treat = (g === 'F' || g === 'MUJER') ? ' querida' : ((g === 'M' || g === 'HOMBRE') ? ' hermano' : '');
-                              msg = `*Delivery de Lubo's Tiramisu*\nPedido de ${order.customer_name || ''}\n\nHola${treat}, un gusto, es ${userName}. Ya voy en camino a su ubicación para que estes pendiente🤎`;
+                              msg = `*Delivery de Lubo's Tiramisu*\nPedido de ${order.customer_name || ''}\n\nHola${treat}, un gusto, es ${userName}. Ya voy en camino a su ubicación para que estes pendiente.`;
                             }
-                            window.open(`https://wa.me/${phoneDigits}?text=${encodeURIComponent(msg)}`, '_blank');
+                            openWhatsApp(order.customer_phone || '', msg);
+                            if (order.status === 'pendiente') {
+                              updateStatus(order.id, 'en_camino');
+                            }
                           }}
-                          title="Avisar que voy en camino por WhatsApp"
+                          title="Avisar que voy en camino por WhatsApp al cliente"
                           data-testid={`btn-en-camino-${order.id}`}
-                          className="w-12 h-12 rounded-full bg-[#25D366] hover:bg-[#20BF5B] text-white flex items-center justify-center shadow-md active:scale-90 transition-all"
+                          className="w-12 h-12 rounded-full bg-[#25D366] hover:bg-[#20BF5B] text-white flex items-center justify-center shadow-md active:scale-90 transition-all cursor-pointer"
                         >
                           <Truck className="h-5 w-5" />
                         </button>
@@ -720,21 +970,31 @@ export default function DeliveryDashboard() {
 
                       {/* 2. Botón Ver Ruta en Google Maps */}
                       <div className="flex flex-col items-center gap-1">
-                        <a
-                          href={mapsHref}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          onClick={async () => {
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (mapsHref) {
+                              try {
+                                const win = window.open(mapsHref, '_blank');
+                                if (!win || win.closed || typeof win.closed === 'undefined') {
+                                  window.location.href = mapsHref;
+                                }
+                              } catch {
+                                window.location.href = mapsHref;
+                              }
+                            } else {
+                              toast.error('No hay dirección ni coordenadas registradas');
+                            }
                             if (order.status === 'pendiente') {
-                              await updateStatus(order.id, 'en_camino');
+                              updateStatus(order.id, 'en_camino');
                             }
                           }}
                           title="Ver ruta en Google Maps"
                           data-testid={`btn-ver-ruta-${order.id}`}
-                          className="w-12 h-12 rounded-full bg-[#4285F4] hover:bg-[#3367D6] text-white flex items-center justify-center shadow-md active:scale-90 transition-all"
+                          className="w-12 h-12 rounded-full bg-[#4285F4] hover:bg-[#3367D6] text-white flex items-center justify-center shadow-md active:scale-90 transition-all cursor-pointer"
                         >
                           <Navigation className="h-5 w-5 fill-current" />
-                        </a>
+                        </button>
                         <span className="text-[10px] font-bold text-[#78686C] text-center leading-tight">Ver ruta</span>
                       </div>
 
@@ -745,7 +1005,7 @@ export default function DeliveryDashboard() {
                           onClick={() => callCustomer(targetPhone)}
                           title={`Llamar a ${order.receiver_phone ? order.receiver_name || 'receptor' : order.customer_name}`}
                           data-testid={`btn-llamar-${order.id}`}
-                          className="w-12 h-12 rounded-full bg-[#501122] hover:bg-[#3D0C19] text-white flex items-center justify-center shadow-md active:scale-90 transition-all"
+                          className="w-12 h-12 rounded-full bg-[#501122] hover:bg-[#3D0C19] text-white flex items-center justify-center shadow-md active:scale-90 transition-all cursor-pointer"
                         >
                           <Phone className="h-5 w-5" />
                         </button>
@@ -757,17 +1017,13 @@ export default function DeliveryDashboard() {
                         <button
                           type="button"
                           onClick={() => {
-                            let msg = '';
-                            if (order.receiver_phone) {
-                              msg = `*Delivery de Lubo's Tiramisu*\n\nHola, ya estoy acá en la ubicación con el pedido de ${order.customer_name || ''}🤎`;
-                            } else {
-                              msg = `Listo, ya estoy acá en la ubicación🤎`;
-                            }
-                            window.open(`https://wa.me/${phoneDigits}?text=${encodeURIComponent(msg)}`, '_blank');
+                            const msg = `Listo, ya estoy acá en la ubicación`;
+                            const arrivalTargetPhone = order.receiver_phone || order.customer_phone || '';
+                            openWhatsApp(arrivalTargetPhone, msg);
                           }}
                           title="Avisar por WhatsApp que ya estoy en la ubicación"
                           data-testid={`btn-ya-llegue-${order.id}`}
-                          className="w-12 h-12 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white flex items-center justify-center shadow-md active:scale-90 transition-all"
+                          className="w-12 h-12 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white flex items-center justify-center shadow-md active:scale-90 transition-all cursor-pointer"
                         >
                           <MessageCircle className="h-5 w-5" />
                         </button>
@@ -776,64 +1032,26 @@ export default function DeliveryDashboard() {
                     </div>
                   </div>
 
-                  {/* Button Entregado Flush at Bottom */}
-                  {order.status === 'en_camino' ? (
-                    <button
-                      type="button"
-                      onClick={() => updateStatus(order.id, 'entregado')}
-                      data-testid={`deliver-order-btn-${order.id}`}
-                      className="w-full flex items-center justify-center gap-2 h-12 bg-[#3F634A] hover:bg-[#2E4A37] text-white text-sm font-extrabold uppercase tracking-wider active:opacity-90 transition-all cursor-pointer"
-                    >
-                      <Check className="h-5 w-5 stroke-[3]" />
-                      <span>Entregado</span>
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      disabled
-                      title="Avisa al cliente tocando 'En camino' para habilitar"
-                      data-testid={`deliver-order-btn-disabled-${order.id}`}
-                      className="w-full flex items-center justify-center gap-2 h-12 bg-gray-200 text-gray-400 text-sm font-bold uppercase tracking-wider cursor-not-allowed border-t border-gray-200 transition-all select-none"
-                    >
-                      <Check className="h-5 w-5 stroke-[2] text-gray-400" />
-                      <span>Entregado</span>
-                    </button>
-                  )}
+                  {/* Button Entregado Flush at Bottom - Always enabled with 0ms instant 1-click delivery */}
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      updateStatus(order.id, 'entregado');
+                    }}
+                    data-testid={`deliver-order-btn-${order.id}`}
+                    className="w-full flex items-center justify-center gap-2 h-12 bg-[#3F634A] hover:bg-[#2E4A37] active:bg-[#233B2B] text-white text-sm font-extrabold uppercase tracking-wider active:scale-[0.99] transition-all cursor-pointer shadow-sm select-none"
+                  >
+                    <Check className="h-5 w-5 stroke-[3]" />
+                    <span>Entregado</span>
+                  </button>
                 </div>
                 );
               })}
             </div>
           )}
 
-          {/* Completed Orders */}
-          {completedOrders.length > 0 && (
-            <div className="space-y-3">
-              <h3 className="font-heading text-base text-[#78686C] flex items-center gap-2">
-                <CheckCircle2 className="h-4 w-4" />
-                Completados ({completedOrders.length})
-              </h3>
-              <div className="space-y-2">
-                {completedOrders.slice(0, 5).map(order => (
-                  <div key={order.id} className="bg-white/80 border border-[#501122]/10 rounded-2xl p-4 flex justify-between items-center" 
-                    data-testid={`completed-order-${order.id}`}>
-                    <div>
-                      <span className="text-[10px] font-mono text-[#78686C] block">{order.order_number}</span>
-                      <p className="font-medium text-[#501122]/70 text-sm">{order.customer_name}</p>
-                      <p className="text-xs text-[#78686C]">{order.items?.map(i => `${i.flavor_name} x${i.quantity}`).join(', ')}</p>
-                    </div>
-                    <div className="flex items-center gap-3">
-                      <span className="font-heading text-[#3F634A]/80">{formatUSD(order.delivery_fee || 0)}</span>
-                      <Button variant="ghost" size="sm" onClick={() => updateStatus(order.id, 'pendiente')}
-                        className="text-[#78686C] hover:text-[#501122] hover:bg-[#501122]/5 h-8 w-8 rounded-full p-0" 
-                        data-testid={`revert-btn-${order.id}`}>
-                        <Undo2 className="h-4 w-4" />
-                      </Button>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
+          {/* End of active orders */}
         </div>
       )}
 
@@ -890,8 +1108,7 @@ export default function DeliveryDashboard() {
                   </div>
                   <div>
                     <p className="font-heading text-3xl text-white">{formatUSD(todayStats.revenue)}</p>
-                    <p className="text-sm text-white/50">{formatVES(todayStats.revenue, rate)}</p>
-                    <p className="text-[10px] font-semibold uppercase tracking-[0.1em] text-white/40 mt-0.5">Ganado hoy</p>
+                    <p className="text-[10px] font-semibold uppercase tracking-[0.1em] text-white/60 mt-0.5">Ganado hoy</p>
                   </div>
                 </div>
               </div>
@@ -909,7 +1126,6 @@ export default function DeliveryDashboard() {
                 <div className="bg-white rounded-[1.5rem] border border-[#501122]/10 p-5 shadow-[0_8px_30px_rgba(80,17,34,0.03)]">
                   <p className="text-[10px] font-semibold uppercase tracking-[0.1em] text-[#78686C]">Ganado 7 dias</p>
                   <p className="font-heading text-2xl text-[#501122] mt-1">{formatUSD(deliveryStats.week.total_revenue)}</p>
-                  <p className="text-[11px] text-[#78686C]">{formatVES(deliveryStats.week.total_revenue, rate)}</p>
                 </div>
               </div>
 
@@ -962,9 +1178,8 @@ export default function DeliveryDashboard() {
           {dataPeriod === 'month' && deliveryStats && (
             <div className="grid grid-cols-1 gap-4">
               <div className="bg-[#501122] rounded-[1.5rem] p-6 shadow-[0_8px_30px_rgba(80,17,34,0.12)]">
-                <p className="text-[10px] font-semibold uppercase tracking-[0.1em] text-white/40">Total del mes</p>
+                <p className="text-[10px] font-semibold uppercase tracking-[0.1em] text-white/60">Total del mes</p>
                 <p className="font-heading text-4xl text-white mt-2">{formatUSD(deliveryStats.month.revenue)}</p>
-                <p className="text-sm text-white/50 mt-1">{formatVES(deliveryStats.month.revenue, rate)}</p>
               </div>
               <div className="bg-white rounded-[1.5rem] border border-[#501122]/10 p-6 shadow-[0_8px_30px_rgba(80,17,34,0.03)]">
                 <div className="flex items-center gap-4">
@@ -983,9 +1198,8 @@ export default function DeliveryDashboard() {
           {dataPeriod === 'all' && deliveryStats && (
             <div className="grid grid-cols-1 gap-4">
               <div className="bg-[#501122] rounded-[1.5rem] p-6 shadow-[0_8px_30px_rgba(80,17,34,0.12)]">
-                <p className="text-[10px] font-semibold uppercase tracking-[0.1em] text-white/40">Total historico</p>
+                <p className="text-[10px] font-semibold uppercase tracking-[0.1em] text-white/60">Total historico</p>
                 <p className="font-heading text-4xl text-white mt-2">{formatUSD(deliveryStats.all_time.revenue)}</p>
-                <p className="text-sm text-white/50 mt-1">{formatVES(deliveryStats.all_time.revenue, rate)}</p>
               </div>
               <div className="bg-white rounded-[1.5rem] border border-[#501122]/10 p-6 shadow-[0_8px_30px_rgba(80,17,34,0.03)]">
                 <div className="flex items-center gap-4">
@@ -1015,7 +1229,7 @@ export default function DeliveryDashboard() {
                         <p className="font-medium text-[#501122] text-sm">{order.customer_name}</p>
                         <p className="text-xs text-[#78686C]">{order.items?.map(i => `${i.flavor_name} x${i.quantity}`).join(', ')}</p>
                       </div>
-                      <span className="font-heading text-[#3F634A]">{formatUSD(order.delivery_fee || 0)}</span>
+                      <span className="font-heading text-[#3F634A]">{formatDeliveryUSD(order.delivery_fee || 0)}</span>
                     </div>
                     <p className="text-[10px] text-[#78686C]">
                       {new Date(order.created_at).toLocaleString('es-VE', { timeZone: 'America/Caracas', day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' })}
@@ -1042,11 +1256,11 @@ export default function DeliveryDashboard() {
           }`}
         >
           <Package className="h-5 w-5" />
-          {availableOrders.length > 0 && (
+          {readyAvailableOrdersCount > 0 && (
             <span className={`px-1.5 py-0.2 min-w-[18px] text-[10px] font-extrabold rounded-full text-center ${
               activeSection === 'disponibles' ? 'bg-amber-400 text-[#501122]' : 'bg-[#C27A29] text-white'
             }`}>
-              {availableOrders.length}
+              {readyAvailableOrdersCount}
             </span>
           )}
         </button>

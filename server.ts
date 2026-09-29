@@ -1,6 +1,11 @@
-import express, { Request, Response, NextFunction } from 'express';
+process.env.TZ = 'America/Caracas';
+
+import express from 'express';
+import type { Request, Response, NextFunction } from 'express';
 import cors from 'cors';
 import path from 'path';
+import fs from 'fs';
+import https from 'https';
 import { v4 as uuidv4 } from 'uuid';
 import { createServer as createViteServer } from 'vite';
 
@@ -12,13 +17,13 @@ import {
   formatOrder,
   formatNotification,
   formatDeliveryZone,
-  User,
-  Customer,
-  Flavor,
-  Order,
-  Notification,
-  DeliveryZone,
-} from './server/db.js';
+  type User,
+  type Customer,
+  type Flavor,
+  type Order,
+  type Notification,
+  type DeliveryZone,
+} from './server/db.ts';
 
 import {
   hashPassword,
@@ -27,8 +32,8 @@ import {
   getCurrentUser,
   authMiddleware,
   requireRoles,
-  AuthUser,
-} from './server/security.js';
+  type AuthUser,
+} from './server/security.ts';
 
 import {
   parseCoordsFromUrl,
@@ -37,81 +42,294 @@ import {
   calcDeliveryCost,
   roadDistanceKm,
   fetchDirectionsPolyline,
-} from './server/geo.js';
+  isZoneTimeActive,
+  evaluateZoneAlgorithm,
+} from './server/geo.ts';
 
 import axios from 'axios';
 
-// ── BCV RATE UTILITIES & SCHEDULER (6:00 AM America/Caracas) ──
-export async function fetchLiveBcvRate(): Promise<number | null> {
-  // Attempt 1: Try direct oficial endpoint
+// ── TIMEZONE & DRIVER NAME HELPERS (America/Caracas UTC-4) ──
+function getVeDateTimeParts(dtInput?: Date | string | null) {
+  const d = dtInput ? new Date(dtInput) : new Date();
+  const safeDate = isNaN(d.getTime()) ? new Date() : d;
   try {
-    console.log('[BCV UPDATE] Fetching live BCV rate from DolarAPI (oficial)...');
-    const response = await axios.get('https://ve.dolarapi.com/v1/dolares/oficial', { timeout: 10000 });
-    if (response.data) {
-      const val = parseFloat(response.data.promedio || response.data.venta || response.data.compra);
-      if (val && !isNaN(val) && val > 0) {
-        return val;
-      }
+    const formatter = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'America/Caracas',
+      year: 'numeric',
+      month: 'numeric',
+      day: 'numeric',
+      hour: 'numeric',
+      minute: 'numeric',
+      second: 'numeric',
+      hour12: false,
+    });
+    const parts = formatter.formatToParts(safeDate);
+    const map: Record<string, string> = {};
+    for (const p of parts) {
+      map[p.type] = p.value;
     }
-  } catch (err: any) {
-    console.warn('[BCV UPDATE] Failed to fetch from direct oficial endpoint, trying list endpoint...', err.message || err);
+    const year = parseInt(map.year, 10);
+    const month = parseInt(map.month, 10);
+    const day = parseInt(map.day, 10);
+    const rawHour = parseInt(map.hour, 10);
+    const hour = rawHour === 24 ? 0 : rawHour;
+    const minute = parseInt(map.minute, 10);
+    const second = parseInt(map.second, 10);
+    const pad = (n: number) => String(n).padStart(2, '0');
+    const dateStr = `${year}-${pad(month)}-${pad(day)}`;
+    const timeStr = `${pad(hour)}:${pad(minute)}`;
+    const localUtc = new Date(Date.UTC(year, month - 1, day, 12, 0, 0));
+    const dayOfWeek = localUtc.getUTCDay(); // 0 = Sun, 1 = Mon, ..., 5 = Fri, 6 = Sat
+    return { year, month, day, hour, minute, second, dayOfWeek, dateStr, timeStr };
+  } catch (_) {
+    const year = safeDate.getFullYear();
+    const month = safeDate.getMonth() + 1;
+    const day = safeDate.getDate();
+    const hour = safeDate.getHours();
+    const minute = safeDate.getMinutes();
+    const second = safeDate.getSeconds();
+    const pad = (n: number) => String(n).padStart(2, '0');
+    const dateStr = `${year}-${pad(month)}-${pad(day)}`;
+    const timeStr = `${pad(hour)}:${pad(minute)}`;
+    return { year, month, day, hour, minute, second, dayOfWeek: safeDate.getDay(), dateStr, timeStr };
   }
+}
 
-  // Attempt 2: Backup - Try list endpoint
+function getVeDateStr(dtInput?: Date | string | null): string {
+  if (!dtInput) return '';
+  const d = new Date(dtInput);
+  if (isNaN(d.getTime())) return '';
+  return new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Caracas' }).format(d);
+}
+
+function getVeStartAndEndUtc(dateStr: string): { startUtc: Date; endUtc: Date } {
+  const parts = dateStr.split('-');
+  const y = parseInt(parts[0], 10);
+  const m = parseInt(parts[1], 10);
+  const d = parseInt(parts[2], 10);
+  // America/Caracas is UTC-4. Local 00:00:00 = 04:00:00 UTC same day
+  const startUtc = new Date(Date.UTC(y, m - 1, d, 4, 0, 0, 0));
+  const endUtc = new Date(Date.UTC(y, m - 1, d + 1, 3, 59, 59, 999));
+  return { startUtc, endUtc };
+}
+
+function getVeTodayStr(): string {
+  return getVeDateStr(new Date());
+}
+
+function getVeMondayStr(baseDate: Date = new Date()): string {
+  const todayStr = getVeDateStr(baseDate);
+  const [y, m, d] = todayStr.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d, 12, 0, 0));
+  const dayOfWeek = dt.getUTCDay(); // 0 = Sun, 1 = Mon, ..., 6 = Sat
+  const daysSinceMonday = (dayOfWeek + 6) % 7; // Mon = 0, Tue = 1, ..., Sun = 6
+  dt.setUTCDate(dt.getUTCDate() - daysSinceMonday);
+  const monY = dt.getUTCFullYear();
+  const monM = String(dt.getUTCMonth() + 1).padStart(2, '0');
+  const monD = String(dt.getUTCDate()).padStart(2, '0');
+  return `${monY}-${monM}-${monD}`;
+}
+
+function cleanName(n?: string | null): string {
+  if (!n) return '';
+  return n.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
+}
+
+// ── BCV RATE UTILITIES & SCHEDULER (America/Caracas) ──
+// In-memory cache for tomorrow's (or next banking day's) rate published in advance by BCV
+let scheduledNextDayBcvRate: { rate: number; fechaValor: string; fetchedAt: string } | null = null;
+
+export async function resolveCurrentBcvRate(): Promise<{ activeRate: number; tomorrowRate?: { rate: number; fechaValor: string } | null; reason: string } | null> {
+  const veTime = getVeDateTimeParts();
+  const todayStr = veTime.dateStr; // e.g. "2026-08-28"
+
+  // 1. Fetch from BCV official website
+  let bcvData: { rate: number; fechaValor: string } | null = null;
   try {
-    const response = await axios.get('https://ve.dolarapi.com/v1/dolares', { timeout: 10000 });
-    if (Array.isArray(response.data)) {
-      const oficialItem = response.data.find((item: any) => 
-        item.fuente === 'oficial' || item.nombre?.toLowerCase().includes('oficial') || item.id === 'oficial'
-      );
-      if (oficialItem) {
-        const val = parseFloat(oficialItem.promedio || oficialItem.venta || oficialItem.compra);
-        if (val && !isNaN(val) && val > 0) {
-          return val;
+    const httpsAgent = new https.Agent({ rejectUnauthorized: false });
+    const response = await axios.get('https://www.bcv.org.ve', {
+      httpsAgent,
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'Accept-Language': 'es-VE,es-ES;q=0.9,es;q=0.8,en;q=0.7'
+      },
+      timeout: 8000
+    });
+
+    if (response.data && typeof response.data === 'string') {
+      const matchRate = response.data.match(/id=[\"\']dolar[\"\'][\s\S]*?<strong[^>]*>([\s\S]*?)<\/strong>/i) ||
+                        response.data.match(/id=[\"\']dolar[\"\'][\s\S]*?<strong>([\s\S]*?)<\/strong>/i) ||
+                        response.data.match(/USD[\s\S]*?<strong[^>]*>([\s\S]*?)<\/strong>/i);
+      const matchDate = response.data.match(/Fecha Valor:[\s\S]*?content=[\"\']([^\"\']+)[\"\']/i) ||
+                        response.data.match(/Fecha Valor:[^<]*<span[^>]*>([^<]+)<\/span>/i);
+
+      if (matchRate && matchRate[1]) {
+        const cleanStr = matchRate[1].trim().replace(/\./g, '').replace(',', '.');
+        const num = parseFloat(cleanStr);
+        if (!isNaN(num) && num > 0) {
+          let fechaValor = '';
+          if (matchDate && matchDate[1]) {
+            const dMatch = matchDate[1].trim().match(/(\d{4}-\d{2}-\d{2})/);
+            if (dMatch) fechaValor = dMatch[1];
+          }
+          bcvData = { rate: num, fechaValor };
         }
       }
     }
   } catch (err: any) {
-    console.error('[BCV UPDATE] All BCV rate fetch attempts failed:', err.message || err);
+    console.warn('[BCV RESOLVER] Direct BCV site fetch warning:', err.message || err);
+  }
+
+  // 2. Fetch from DolarAPI (official)
+  let dolarApiData: { rate: number; fechaValor: string } | null = null;
+  try {
+    const response = await axios.get('https://ve.dolarapi.com/v1/dolares/oficial', { timeout: 8000 });
+    if (response.data) {
+      const val = parseFloat(response.data.promedio || response.data.venta || response.data.compra);
+      if (val && !isNaN(val) && val > 0) {
+        let fechaValor = '';
+        if (response.data.fechaActualizacion) {
+          const dMatch = String(response.data.fechaActualizacion).match(/(\d{4}-\d{2}-\d{2})/);
+          if (dMatch) fechaValor = dMatch[1];
+        }
+        dolarApiData = { rate: val, fechaValor };
+      }
+    }
+  } catch (err: any) {
+    console.warn('[BCV RESOLVER] DolarAPI fetch warning:', err.message || err);
+  }
+
+  // If BCV has published a future date's rate (e.g. tomorrow or next Monday with fechaValor > todayStr),
+  // store it in scheduledNextDayBcvRate for advance display and activation at 00:00 of that day.
+  if (bcvData && bcvData.fechaValor && bcvData.fechaValor > todayStr) {
+    scheduledNextDayBcvRate = {
+      rate: bcvData.rate,
+      fechaValor: bcvData.fechaValor,
+      fetchedAt: new Date().toISOString()
+    };
+  }
+
+  // Active rate determination:
+  // RULE (Configuración solicitada por el usuario):
+  // 1. De Lunes a Viernes: la tasa se actualiza a las 6:00 AM y dura todo el día.
+  // 2. Sábado y Domingo: utiliza la tasa con valor oficial del lunes publicada por el BCV.
+  // 3. El resto del día no se realizan consultas automáticas al BCV, salvo actualización manual por botón.
+  let activeRate: number | null = null;
+  let reason = '';
+  const isWeekend = veTime.dayOfWeek === 0 || veTime.dayOfWeek === 6; // 0 = Domingo, 6 = Sábado
+
+  if (isWeekend) {
+    // Sábado y Domingo: usar la tasa con fecha valor del lunes publicada por el BCV
+    if (bcvData && bcvData.rate > 0) {
+      activeRate = bcvData.rate;
+      reason = `Tasa fin de semana con valor del lunes (${bcvData.fechaValor || 'BCV'}) = ${bcvData.rate} Bs`;
+    } else if (dolarApiData && dolarApiData.rate > 0) {
+      activeRate = dolarApiData.rate;
+      reason = `Tasa fin de semana con valor del lunes (DolarAPI) = ${dolarApiData.rate} Bs`;
+    } else if (scheduledNextDayBcvRate && scheduledNextDayBcvRate.rate > 0) {
+      activeRate = scheduledNextDayBcvRate.rate;
+      reason = `Tasa fin de semana programada para el lunes = ${scheduledNextDayBcvRate.rate} Bs`;
+    }
+  } else {
+    // Lunes a Viernes:
+    // Prioridad 1: Si el sitio web del BCV tiene la tasa del día
+    if (bcvData && bcvData.fechaValor === todayStr && bcvData.rate > 0) {
+      activeRate = bcvData.rate;
+      reason = `Tasa BCV del día (${todayStr}) = ${bcvData.rate} Bs`;
+    }
+    // Prioridad 2: Si DolarAPI tiene la tasa para hoy
+    else if (dolarApiData && dolarApiData.fechaValor === todayStr && dolarApiData.rate > 0) {
+      activeRate = dolarApiData.rate;
+      reason = `Tasa oficial del día (${todayStr}) = ${dolarApiData.rate} Bs`;
+    }
+    // Prioridad 3: Tasa programada activa desde hoy
+    else if (scheduledNextDayBcvRate && scheduledNextDayBcvRate.fechaValor === todayStr) {
+      activeRate = scheduledNextDayBcvRate.rate;
+      reason = `Tasa oficial programada activa desde hoy (${todayStr}) = ${scheduledNextDayBcvRate.rate} Bs`;
+    }
+    // Prioridad 4: Tasa oficial general más reciente
+    else if (bcvData && bcvData.rate > 0) {
+      activeRate = bcvData.rate;
+      reason = `Tasa BCV = ${bcvData.rate} Bs`;
+    }
+    else if (dolarApiData && dolarApiData.rate > 0) {
+      activeRate = dolarApiData.rate;
+      reason = `Tasa oficial = ${dolarApiData.rate} Bs`;
+    }
+  }
+
+  // Fallback: Mantener la tasa guardada en base de datos
+  if (!activeRate) {
+    const currentSettings = await prisma.appSettings.findUnique({ where: { key: 'app_settings' } });
+    if (currentSettings && currentSettings.exchange_rate_ves && currentSettings.exchange_rate_ves > 0) {
+      activeRate = currentSettings.exchange_rate_ves;
+      reason = `Tasa vigente en base de datos (${todayStr}) = ${activeRate} Bs`;
+    } else if (bcvData && bcvData.rate > 0) {
+      activeRate = bcvData.rate;
+      reason = `Tasa BCV = ${activeRate} Bs`;
+    } else if (dolarApiData && dolarApiData.rate > 0) {
+      activeRate = dolarApiData.rate;
+      reason = `Tasa DolarAPI = ${activeRate} Bs`;
+    }
+  }
+
+  if (activeRate && activeRate > 0) {
+    return {
+      activeRate,
+      tomorrowRate: scheduledNextDayBcvRate,
+      reason: `${reason}${scheduledNextDayBcvRate ? ` (Próxima tasa: ${scheduledNextDayBcvRate.rate} Bs para ${scheduledNextDayBcvRate.fechaValor})` : ''}`
+    };
   }
 
   return null;
 }
 
-let lastSuccessfulBcvUpdateDay = '';
+export async function fetchLiveBcvRate(): Promise<number | null> {
+  const res = await resolveCurrentBcvRate();
+  return res ? res.activeRate : null;
+}
 
-async function runBcvUpdateScheduler() {
+let lastBcvScheduledDate = '';
+
+export async function runBcvUpdateScheduler(force: boolean = false) {
   try {
-    const caracasString = new Date().toLocaleString('en-US', { timeZone: 'America/Caracas' });
-    const caracasDate = new Date(caracasString);
-    const caracasDayStr = `${caracasDate.getFullYear()}-${String(caracasDate.getMonth() + 1).padStart(2, '0')}-${String(caracasDate.getDate()).padStart(2, '0')}`;
-    const hour = caracasDate.getHours();
+    const veTime = getVeDateTimeParts();
+    const caracasDayStr = veTime.dateStr;
+    const hour = veTime.hour;
 
-    // If it's 6:00 AM (or later) in Caracas, and we haven't successfully synced for today yet
-    if (hour >= 6 && lastSuccessfulBcvUpdateDay !== caracasDayStr) {
-      console.log(`[BCV SCHEDULER] Triggering automatic daily update for day ${caracasDayStr} (Caracas time)...`);
-      const liveRate = await fetchLiveBcvRate();
-      if (liveRate && liveRate > 0) {
-        await prisma.appSettings.upsert({
-          where: { key: 'app_settings' },
-          update: { exchange_rate_ves: liveRate },
-          create: { key: 'app_settings', exchange_rate_ves: liveRate, delivery_driver_pct: 85.0 }
-        });
+    // Solo se actualiza de forma automática a las 6:00 AM (hora de Caracas), exactamente una vez por día
+    const isTargetHour = hour === 6;
+
+    if (force || (isTargetHour && lastBcvScheduledDate !== caracasDayStr)) {
+      console.log(`[BCV SCHEDULER] Actualización diaria de las 6:00 AM (${caracasDayStr}, hora Caracas)...`);
+      const result = await resolveCurrentBcvRate();
+      if (result && result.activeRate > 0) {
+        const liveRate = result.activeRate;
+        const currentSettings = await prisma.appSettings.findUnique({ where: { key: 'app_settings' } });
         
-        lastSuccessfulBcvUpdateDay = caracasDayStr;
-        console.log(`[BCV SCHEDULER SUCCESS] Auto-updated exchange_rate_ves to ${liveRate} for ${caracasDayStr}`);
-        broadcastEvent('settings_changed');
-      } else {
-        console.warn(`[BCV SCHEDULER RETRY] Failed to fetch live BCV rate at ${hour}:00, will retry on next check.`);
+        if (!currentSettings || Math.abs((currentSettings.exchange_rate_ves || 0) - liveRate) > 0.0001) {
+          await prisma.appSettings.upsert({
+            where: { key: 'app_settings' },
+            update: { exchange_rate_ves: liveRate },
+            create: { key: 'app_settings', exchange_rate_ves: liveRate, delivery_driver_pct: 85.0 }
+          });
+          console.log(`[BCV SCHEDULER SUCCESS] Tasa BCV actualizada a ${liveRate} Bs (${result.reason})`);
+          broadcastEvent('settings_changed');
+        } else {
+          console.log(`[BCV SCHEDULER] Tasa ya sincronizada en ${liveRate} Bs.`);
+        }
+        
+        lastBcvScheduledDate = caracasDayStr;
       }
     }
   } catch (err: any) {
-    console.error('[BCV SCHEDULER ERROR] Failed in scheduler loop:', err);
+    console.error('[BCV SCHEDULER ERROR] Falló en scheduler de las 6 AM:', err);
   }
 }
 
-// Check every 1 minute
-setInterval(runBcvUpdateScheduler, 60 * 1000);
+// Comprueba cada 1 minuto si son las 6:00 AM en Caracas (en memoria, 0 peticiones externas fuera de las 6 AM)
+setInterval(() => runBcvUpdateScheduler(false), 60 * 1000);
 
 const app = express();
 const PORT = 3000;
@@ -130,6 +348,18 @@ app.use((req, res, next) => {
   if (req.path.startsWith('/api')) {
     console.log(`[API] ${req.method} ${req.path}`);
   }
+
+  // Intercept any Traccar or GPS tracking ping that hits the root URL or generic paths
+  const q = (req.query || {}) as Record<string, any>;
+  const hasGpsCoords = q.lat !== undefined || q.latitude !== undefined || q.location_lat !== undefined;
+  const hasGpsId = q.id !== undefined || q.deviceid !== undefined || q.deviceId !== undefined || q.uniqueId !== undefined || q.user !== undefined;
+  if ((hasGpsCoords || hasGpsId) && (req.path === '/' || req.path === '' || req.path === '/api' || req.path === '/gps' || req.path === '/traccar')) {
+    if (!cachedTrackingEnabled) {
+      return res.status(200).send('OK');
+    }
+    return handleTraccarPing(req, res);
+  }
+
   next();
 });
 
@@ -153,11 +383,16 @@ export function broadcastEvent(event: string, payload: any = {}) {
 
 app.get('/api/events', (req: Request, res: Response) => {
   res.setHeader('Content-Type', 'text/event-stream');
-  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
   res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no'); // Disable buffering in Nginx / Cloud Run proxies
+  res.setHeader('Transfer-Encoding', 'chunked');
   res.flushHeaders();
 
   res.write(`data: ${JSON.stringify({ event: 'connected', timestamp: Date.now() })}\n\n`);
+  if (typeof (res as any).flush === 'function') {
+    (res as any).flush();
+  }
   sseClients.add(res);
 
   req.on('close', () => {
@@ -223,20 +458,40 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
       res.status(400).json({ detail: 'Username y password requeridos' });
       return;
     }
-    const user = await prisma.user.findUnique({ where: { username } });
+    const cleanUsername = String(username).trim();
+    const lowerUsername = cleanUsername.toLowerCase();
+    
+    // Find user by exact match, case-insensitive, or common aliases (e.g. victor -> vito)
+    let user = await prisma.user.findUnique({ where: { username: cleanUsername } });
+    if (!user) {
+      user = await prisma.user.findFirst({
+        where: {
+          OR: [
+            { username: { equals: lowerUsername, mode: 'insensitive' } },
+            ...(lowerUsername === 'victor' ? [{ username: 'vito' }] : []),
+            ...(lowerUsername === 'vito' ? [{ username: 'vito' }] : []),
+            ...(lowerUsername === 'jose angel' || lowerUsername === 'jose_angel' || lowerUsername === 'jose' ? [{ username: 'joseangel' }] : []),
+            ...(lowerUsername === 'jhonny' ? [{ username: 'jhonnylubo' }] : []),
+          ]
+        }
+      });
+    }
+
     if (!user || !verifyPassword(password, user.password_hash)) {
       res.status(401).json({ detail: 'Credenciales incorrectas' });
       return;
     }
+    const formatted = formatUser(user);
     const token = createToken(user.id, user.username, user.role, user.name);
     res.json({
       token,
       user: {
-        id: user.id,
-        username: user.username,
-        name: user.name,
-        role: user.role,
-        photo_data_url: user.photo_data_url || null,
+        id: formatted.id,
+        username: formatted.username,
+        name: formatted.name,
+        role: formatted.role,
+        allowed_panels: formatted.allowed_panels,
+        photo_data_url: formatted.photo_data_url || null,
       },
     });
   } catch (err: any) {
@@ -279,7 +534,7 @@ app.get('/api/users', requireRoles('admin'), async (req: Request, res: Response)
   }
 });
 
-app.get('/api/users/deliveries', requireRoles('admin', 'vendedor'), async (req: Request, res: Response) => {
+app.get('/api/users/deliveries', requireRoles('admin', 'operador', 'vendedor'), async (req: Request, res: Response) => {
   try {
     const deliveries = await prisma.user.findMany({ where: { role: 'delivery' } });
     const result = deliveries.map((u) => {
@@ -296,7 +551,7 @@ app.get('/api/users/deliveries', requireRoles('admin', 'vendedor'), async (req: 
 
 app.post('/api/users', requireRoles('admin'), async (req: Request, res: Response) => {
   try {
-    const { username, password, name, role, color } = req.body || {};
+    const { username, password, name, role, color, allowed_panels, phone, rif_ci, bank_info } = req.body || {};
     if (!username || !password || !name) {
       res.status(400).json({ detail: 'Faltan campos requeridos' });
       return;
@@ -306,14 +561,21 @@ app.post('/api/users', requireRoles('admin'), async (req: Request, res: Response
       res.status(400).json({ detail: 'Usuario ya existe' });
       return;
     }
+    const allowedPanelsStr = allowed_panels !== undefined
+      ? (typeof allowed_panels === 'string' ? allowed_panels : JSON.stringify(allowed_panels))
+      : null;
     const newUser = await prisma.user.create({
       data: {
         id: uuidv4(),
         username,
         password_hash: hashPassword(password),
         name,
-        role: role || 'vendedor',
+        role: role || 'operador',
+        allowed_panels: allowedPanelsStr,
         color: color || null,
+        phone: phone || null,
+        rif_ci: rif_ci || null,
+        bank_info: bank_info || null,
       },
     });
     const formatted = formatUser(newUser);
@@ -333,11 +595,19 @@ app.put('/api/users/:user_id', requireRoles('admin'), async (req: Request, res: 
       res.status(404).json({ detail: 'Usuario no encontrado' });
       return;
     }
-    const { name, role, username, password, photo_data_url, color } = req.body || {};
+    const { name, role, username, password, photo_data_url, color, allowed_panels, phone, rif_ci, bank_info } = req.body || {};
     const updateData: any = {};
 
     if (name !== undefined) updateData.name = name;
     if (role !== undefined) updateData.role = role;
+    if (phone !== undefined) updateData.phone = phone || null;
+    if (rif_ci !== undefined) updateData.rif_ci = rif_ci || null;
+    if (bank_info !== undefined) updateData.bank_info = bank_info || null;
+    if (allowed_panels !== undefined) {
+      updateData.allowed_panels = allowed_panels !== null
+        ? (typeof allowed_panels === 'string' ? allowed_panels : JSON.stringify(allowed_panels))
+        : null;
+    }
     if (username !== undefined) {
       const checkUsername = await prisma.user.findFirst({
         where: { username, NOT: { id: user_id } },
@@ -398,11 +668,60 @@ function normalizeText(s: string): string {
     .replace(/[\u0300-\u036f]/g, '');
 }
 
+async function getNextCustomerNumber(): Promise<number> {
+  try {
+    const result: any = await prisma.$queryRawUnsafe('SELECT COALESCE(MAX(customer_number), 0) + 1 AS next_num FROM "Customer"');
+    if (result && result[0] && result[0].next_num) {
+      return Number(result[0].next_num);
+    }
+  } catch (err) {
+    console.warn('[getNextCustomerNumber] raw SQL fallback:', err);
+  }
+  try {
+    const maxCust = await prisma.customer.findFirst({
+      where: { customer_number: { not: null } },
+      orderBy: { customer_number: 'desc' },
+      select: { customer_number: true },
+    });
+    if (maxCust && maxCust.customer_number != null) {
+      return Number(maxCust.customer_number) + 1;
+    }
+  } catch (err) {
+    console.warn('[getNextCustomerNumber] findFirst fallback:', err);
+  }
+  const count = await prisma.customer.count();
+  return count + 1;
+}
+
+export async function ensureAllCustomersHaveNumbers() {
+  try {
+    const unnumbered = await prisma.customer.findMany({
+      where: { customer_number: null },
+      orderBy: { created_at: 'asc' },
+    });
+    if (unnumbered.length > 0) {
+      console.log(`[CustomerNumber] Found ${unnumbered.length} customers without numbers. Assigning numbers...`);
+      for (const cust of unnumbered) {
+        const nextNum = await getNextCustomerNumber();
+        await prisma.customer.update({
+          where: { id: cust.id },
+          data: { customer_number: nextNum },
+        });
+        console.log(`[CustomerNumber] Assigned #${nextNum} to customer "${cust.name}" (${cust.phone || 'sin tlf'})`);
+      }
+      console.log(`[CustomerNumber] Successfully assigned numbers to all ${unnumbered.length} customers.`);
+    }
+  } catch (err) {
+    console.error('[CustomerNumber] Error in ensureAllCustomersHaveNumbers:', err);
+  }
+}
+
 app.get('/api/customers', requireRoles('admin', 'vendedor'), async (req: Request, res: Response) => {
   try {
     const q = req.query.q as string;
-    let limit = parseInt((req.query.limit as string) || '50', 10);
-    limit = Math.max(1, Math.min(limit, 100));
+    const missingGender = req.query.missing_gender === 'true';
+    let limit = parseInt((req.query.limit as string) || (missingGender ? '500' : '50'), 10);
+    limit = Math.max(1, Math.min(limit, 1000));
 
     const allCustomers = await prisma.customer.findMany();
 
@@ -436,6 +755,10 @@ app.get('/api/customers', requireRoles('admin', 'vendedor'), async (req: Request
       order_count: countsMap.get(c.id) || 0,
     }));
 
+    if (missingGender) {
+      list = list.filter((c) => !c.gender || (c.gender !== 'M' && c.gender !== 'F'));
+    }
+
     if (q) {
       const qNormalized = normalizeText(q).trim();
       const tokens = qNormalized.split(/\s+/).filter(Boolean);
@@ -445,11 +768,19 @@ app.get('/api/customers', requireRoles('admin', 'vendedor'), async (req: Request
         const nameNorm = normalizeText(c.name);
         const phoneNorm = normalizeText(c.phone || '');
         const phoneDigits = (c.phone || '').replace(/[^0-9]/g, '');
+        const numStr = c.customer_number != null ? String(c.customer_number) : '';
 
         const matchesTokens = tokens.length > 0 && tokens.every(
-          (tok) => nameNorm.includes(tok) || phoneNorm.includes(tok)
+          (tok) => {
+            const rawTok = tok.replace(/^#/, '');
+            return (
+              nameNorm.includes(tok) ||
+              phoneNorm.includes(tok) ||
+              (numStr && (numStr === rawTok || numStr.includes(rawTok)))
+            );
+          }
         );
-        const matchesDigits = !!(digits && phoneDigits.includes(digits));
+        const matchesDigits = !!(digits && (phoneDigits.includes(digits) || (numStr && numStr.includes(digits))));
 
         return matchesTokens || matchesDigits;
       });
@@ -483,10 +814,12 @@ app.post('/api/customers', requireRoles('admin', 'vendedor'), async (req: Reques
         return;
       }
     }
+    const nextNumber = await getNextCustomerNumber();
     const newCustomer = await prisma.customer.create({
       data: {
         id: uuidv4(),
-        name,
+        customer_number: nextNumber,
+        name: name.trim(),
         phone,
         gender: gender || null,
         order_count: 0,
@@ -497,6 +830,38 @@ app.post('/api/customers', requireRoles('admin', 'vendedor'), async (req: Reques
   } catch (err: any) {
     console.error('Error creating customer:', err);
     res.status(500).json({ detail: 'Error al crear cliente' });
+  }
+});
+
+app.put('/api/customers/bulk-gender', requireRoles('admin', 'vendedor'), async (req: Request, res: Response) => {
+  try {
+    const customers = req.body?.customers;
+    if (!Array.isArray(customers)) {
+      res.status(400).json({ detail: 'Formato de clientes inválido' });
+      return;
+    }
+
+    for (const c of customers) {
+      if (c.id) {
+        const genderVal = c.gender === 'M' || c.gender === 'F' ? c.gender : null;
+        await prisma.customer.update({
+          where: { id: c.id },
+          data: { gender: genderVal },
+        }).catch(() => {});
+
+        await prisma.order.updateMany({
+          where: { customer_id: c.id },
+          data: { customer_gender: genderVal },
+        }).catch(() => {});
+      }
+    }
+
+    broadcastEvent('customers_changed');
+    broadcastEvent('orders_changed');
+    res.json({ ok: true });
+  } catch (err: any) {
+    console.error('Error in bulk customer gender update:', err);
+    res.status(500).json({ detail: 'Error al actualizar géneros de clientes' });
   }
 });
 
@@ -542,38 +907,6 @@ app.put('/api/customers/:customer_id', requireRoles('admin', 'vendedor'), async 
   }
 });
 
-app.put('/api/customers/bulk-gender', requireRoles('admin', 'vendedor'), async (req: Request, res: Response) => {
-  try {
-    const customers = req.body?.customers;
-    if (!Array.isArray(customers)) {
-      res.status(400).json({ detail: 'Formato de clientes inválido' });
-      return;
-    }
-
-    for (const c of customers) {
-      if (c.id) {
-        const genderVal = c.gender === 'M' || c.gender === 'F' ? c.gender : null;
-        await prisma.customer.update({
-          where: { id: c.id },
-          data: { gender: genderVal },
-        }).catch(() => {});
-
-        await prisma.order.updateMany({
-          where: { customer_id: c.id },
-          data: { customer_gender: genderVal },
-        }).catch(() => {});
-      }
-    }
-
-    broadcastEvent('customers_changed');
-    broadcastEvent('orders_changed');
-    res.json({ ok: true });
-  } catch (err: any) {
-    console.error('Error in bulk customer gender update:', err);
-    res.status(500).json({ detail: 'Error al actualizar géneros de clientes' });
-  }
-});
-
 app.delete('/api/customers/:customer_id', requireRoles('admin', 'vendedor'), async (req: Request, res: Response) => {
   try {
     const { customer_id } = req.params;
@@ -605,12 +938,10 @@ app.get('/api/customers/:customer_id/orders', requireRoles('admin', 'vendedor'),
     const normPhone = (customer.phone || '').replace(/[^0-9]/g, '');
     const phoneDigits = normPhone.length >= 7 ? normPhone.slice(-10) : '';
 
+    // Strictly query by customer_id! Do NOT match by name to prevent mixing customers with the same name.
     const OR_conditions: any[] = [{ customer_id }];
     if (phoneDigits) {
-      OR_conditions.push({ customer_phone: { contains: phoneDigits } });
-    }
-    if (customer.name && customer.name.trim()) {
-      OR_conditions.push({ customer_name: { equals: customer.name.trim(), mode: 'insensitive' } });
+      OR_conditions.push({ customer_id: null, customer_phone: { contains: phoneDigits } });
     }
 
     const orders = await prisma.order.findMany({
@@ -643,7 +974,7 @@ app.get('/api/flavors', authMiddleware, async (req: Request, res: Response) => {
 
 app.post('/api/flavors', requireRoles('admin'), async (req: Request, res: Response) => {
   try {
-    const { name, price_usd, available, stock, stock_unlimited, image } = req.body || {};
+    const { name, price_usd, available, stock, stock_unlimited, image, description } = req.body || {};
     if (!name || price_usd === undefined) {
       res.status(400).json({ detail: 'Nombre y precio USD requeridos' });
       return;
@@ -657,6 +988,7 @@ app.post('/api/flavors', requireRoles('admin'), async (req: Request, res: Respon
         stock: parseInt(stock || '0', 10),
         stock_unlimited: Boolean(stock_unlimited),
         image: image || null,
+        description: description || null,
       },
     });
     res.json(formatFlavor(newFlavor));
@@ -695,7 +1027,7 @@ app.put('/api/flavors/:flavor_id', requireRoles('admin'), async (req: Request, r
       res.status(404).json({ detail: 'Sabor no encontrado' });
       return;
     }
-    const { name, price_usd, available, stock, stock_unlimited, image } = req.body || {};
+    const { name, price_usd, available, stock, stock_unlimited, image, description } = req.body || {};
     const updated = await prisma.flavor.update({
       where: { id: flavor_id },
       data: {
@@ -705,6 +1037,7 @@ app.put('/api/flavors/:flavor_id', requireRoles('admin'), async (req: Request, r
         ...(stock !== undefined && { stock: parseInt(stock, 10) }),
         ...(stock_unlimited !== undefined && { stock_unlimited: Boolean(stock_unlimited) }),
         ...(image !== undefined && { image }),
+        ...(description !== undefined && { description }),
       },
     });
     res.json(formatFlavor(updated));
@@ -764,6 +1097,10 @@ app.post('/api/flavors/:flavor_id/stock-movement', requireRoles('admin'), async 
       },
     });
 
+    if (delta > 0) {
+      await processInventoryDeductionsForStockAdd(flavor.name, 'Individual', delta);
+    }
+
     res.json({
       id: movement.id,
       flavor_id: movement.flavor_id,
@@ -800,12 +1137,1252 @@ app.get('/api/flavors/:flavor_id/stock-movements', requireRoles('admin'), async 
   }
 });
 
+// ── INVENTORY & PRODUCTION RULES API ──
+
+// Helper: process inventory deductions when stock is added to a flavor
+async function processInventoryDeductionsForStockAdd(flavorName: string, size: string, qtyAdded: number) {
+  if (qtyAdded <= 0) return;
+  try {
+    const rules = await prisma.inventoryDeductionRule.findMany({
+      where: {
+        trigger_type: 'stock',
+        is_active: true,
+      },
+      include: { inventory_item: true },
+    });
+
+    const matchingRules = rules.filter((r) => {
+      const ps = (r.product_size || 'todos').toLowerCase().trim();
+      const targetSize = (size || '').toLowerCase().trim();
+      const targetFlavor = (flavorName || '').toLowerCase().trim();
+      return (
+        ps === 'todos' ||
+        ps === 'todos con stock' ||
+        ps === 'todos los sabores con stock' ||
+        ps === targetSize ||
+        ps === targetFlavor ||
+        (targetFlavor && ps.includes(targetFlavor)) ||
+        (targetFlavor && targetFlavor.includes(ps))
+      );
+    });
+
+    for (const rule of matchingRules) {
+      const deductQty = rule.quantity_deduct * qtyAdded;
+      if (deductQty <= 0) continue;
+
+      const item = rule.inventory_item;
+      const prevStock = item.stock;
+      const newStock = Math.max(0, prevStock - deductQty);
+
+      await prisma.inventoryItem.update({
+        where: { id: item.id },
+        data: { stock: newStock },
+      });
+
+      await prisma.inventoryMovement.create({
+        data: {
+          inventory_item_id: item.id,
+          type: 'salida',
+          quantity: -deductQty,
+          previous_stock: prevStock,
+          new_stock: newStock,
+          reason: `Producción Stock: +${qtyAdded} ${flavorName} (${size})`,
+        },
+      });
+    }
+  } catch (err) {
+    console.error('Error processing stock inventory deduction:', err);
+  }
+}
+
+// Helper: process inventory deductions when an order is created
+async function processInventoryDeductionsForSale(items: any[], orderRef: string) {
+  if (!items || !Array.isArray(items) || items.length === 0) return;
+  try {
+    const rules = await prisma.inventoryDeductionRule.findMany({
+      where: {
+        trigger_type: 'sale',
+        is_active: true,
+      },
+      include: { inventory_item: true },
+    });
+
+    if (rules.length === 0) return;
+
+    for (const item of items) {
+      const itemSize = (item.size || item.portion || 'Individual').toLowerCase();
+      const itemQty = Number(item.quantity || 1);
+      if (itemQty <= 0) continue;
+
+      const itemFlavor = (item.flavor_name || item.name || '').toLowerCase().trim();
+      const matchingRules = rules.filter((r) => {
+        const ps = (r.product_size || 'todos').toLowerCase().trim();
+        return (
+          ps === 'todos' ||
+          ps === 'todos con stock' ||
+          ps === 'todos los sabores con stock' ||
+          ps === itemSize ||
+          ps === itemFlavor ||
+          (itemFlavor && ps.includes(itemFlavor)) ||
+          (itemFlavor && itemFlavor.includes(ps))
+        );
+      });
+
+      for (const rule of matchingRules) {
+        const deductQty = rule.quantity_deduct * itemQty;
+        if (deductQty <= 0) continue;
+
+        const invItem = rule.inventory_item;
+        const prevStock = invItem.stock;
+        const newStock = Math.max(0, prevStock - deductQty);
+
+        await prisma.inventoryItem.update({
+          where: { id: invItem.id },
+          data: { stock: newStock },
+        });
+
+        await prisma.inventoryMovement.create({
+          data: {
+            inventory_item_id: invItem.id,
+            type: 'salida',
+            quantity: -deductQty,
+            previous_stock: prevStock,
+            new_stock: newStock,
+            reason: `Venta Pedido ${orderRef}: ${itemQty}x ${item.flavor_name || item.name || 'Producto'} (${item.size || 'Individual'})`,
+          },
+        });
+      }
+    }
+  } catch (err) {
+    console.error('Error processing sale inventory deduction:', err);
+  }
+}
+
+// GET /api/inventory - Get list of inventory items
+app.get('/api/inventory', requireRoles('admin', 'vendedor', 'operador'), async (req: Request, res: Response) => {
+  try {
+    const items = await prisma.inventoryItem.findMany({
+      include: {
+        rules: true,
+        movements: {
+          take: 5,
+          orderBy: { created_at: 'desc' },
+        },
+      },
+      orderBy: { name: 'asc' },
+    });
+    res.json(items);
+  } catch (err: any) {
+    res.status(500).json({ detail: err.message || 'Error al obtener inventario' });
+  }
+});
+
+// POST /api/inventory - Create inventory item
+app.post('/api/inventory', requireRoles('admin', 'operador'), async (req: Request, res: Response) => {
+  try {
+    const {
+      name,
+      category,
+      unit,
+      stock,
+      min_stock,
+      cost_per_unit,
+      notes,
+      deduction_type,
+      sale_trigger_type,
+      sale_qty_deduct,
+      formula_ingredient_name,
+      conversion_factor,
+      rules,
+    } = req.body;
+    if (!name) return res.status(400).json({ detail: 'El nombre es obligatorio' });
+
+    const item = await prisma.inventoryItem.create({
+      data: {
+        name: name.trim(),
+        category: category || 'materia_prima',
+        unit: unit || 'unidades',
+        stock: Number(stock || 0),
+        min_stock: Number(min_stock || 0),
+        cost_per_unit: Number(cost_per_unit || 0),
+        notes: notes ? notes.trim() : null,
+        deduction_type: deduction_type || 'manual',
+        sale_trigger_type: sale_trigger_type || 'per_portion',
+        sale_qty_deduct: Number(sale_qty_deduct || 1),
+        formula_ingredient_name: formula_ingredient_name ? formula_ingredient_name.trim() : null,
+        conversion_factor: Number(conversion_factor || 1),
+      },
+    });
+
+    if (Number(stock) > 0) {
+      await prisma.inventoryMovement.create({
+        data: {
+          inventory_item_id: item.id,
+          type: 'entrada',
+          quantity: Number(stock),
+          previous_stock: 0,
+          new_stock: Number(stock),
+          reason: 'Inventario Inicial',
+        },
+      });
+    }
+
+    if (rules && Array.isArray(rules)) {
+      for (const r of rules) {
+        if (r.quantity_deduct > 0) {
+          await prisma.inventoryDeductionRule.create({
+            data: {
+              inventory_item_id: item.id,
+              trigger_type: r.trigger_type || 'stock',
+              product_size: r.product_size || 'todos',
+              quantity_deduct: Number(r.quantity_deduct),
+              is_active: r.is_active !== undefined ? r.is_active : true,
+              notes: r.notes || null,
+            },
+          });
+        }
+      }
+    }
+
+    const result = await prisma.inventoryItem.findUnique({
+      where: { id: item.id },
+      include: { rules: true, movements: true },
+    });
+
+    broadcastEvent('inventory_changed', { action: 'create', id: item.id });
+    res.status(201).json(result);
+  } catch (err: any) {
+    res.status(500).json({ detail: err.message || 'Error al crear item de inventario' });
+  }
+});
+
+// PUT /api/inventory/:id - Update inventory item
+app.put('/api/inventory/:id', requireRoles('admin', 'operador'), async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    const {
+      name,
+      category,
+      unit,
+      stock,
+      min_stock,
+      cost_per_unit,
+      notes,
+      deduction_type,
+      sale_trigger_type,
+      sale_qty_deduct,
+      formula_ingredient_name,
+      conversion_factor,
+    } = req.body;
+
+    const existing = await prisma.inventoryItem.findUnique({ where: { id } });
+    if (!existing) return res.status(404).json({ detail: 'Item no encontrado' });
+
+    const updated = await prisma.inventoryItem.update({
+      where: { id },
+      data: {
+        name: name ? name.trim() : existing.name,
+        category: category || existing.category,
+        unit: unit || existing.unit,
+        stock: stock !== undefined ? Number(stock) : existing.stock,
+        min_stock: min_stock !== undefined ? Number(min_stock) : existing.min_stock,
+        cost_per_unit: cost_per_unit !== undefined ? Number(cost_per_unit) : existing.cost_per_unit,
+        notes: notes !== undefined ? (notes ? notes.trim() : null) : existing.notes,
+        deduction_type: deduction_type !== undefined ? deduction_type : existing.deduction_type,
+        sale_trigger_type: sale_trigger_type !== undefined ? sale_trigger_type : existing.sale_trigger_type,
+        sale_qty_deduct: sale_qty_deduct !== undefined ? Number(sale_qty_deduct) : existing.sale_qty_deduct,
+        formula_ingredient_name: formula_ingredient_name !== undefined ? (formula_ingredient_name ? formula_ingredient_name.trim() : null) : existing.formula_ingredient_name,
+        conversion_factor: conversion_factor !== undefined ? Number(conversion_factor) : existing.conversion_factor,
+      },
+      include: { rules: true },
+    });
+
+    broadcastEvent('inventory_changed', { action: 'update', id });
+    res.json(updated);
+  } catch (err: any) {
+    res.status(500).json({ detail: err.message || 'Error al actualizar inventario' });
+  }
+});
+
+// DELETE /api/inventory/:id - Delete inventory item
+app.delete('/api/inventory/:id', requireRoles('admin'), async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    await prisma.inventoryItem.delete({ where: { id } });
+    broadcastEvent('inventory_changed', { action: 'delete', id });
+    res.json({ success: true });
+  } catch (err: any) {
+    res.status(500).json({ detail: err.message || 'Error al eliminar item' });
+  }
+});
+
+// POST /api/inventory/:id/adjust - Manual stock adjustment
+app.post('/api/inventory/:id/adjust', requireRoles('admin'), async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    const { type, quantity, reason } = req.body; // type: "entrada" | "salida" | "ajuste" | "desperdicio"
+
+    const item = await prisma.inventoryItem.findUnique({ where: { id } });
+    if (!item) return res.status(404).json({ detail: 'Item no encontrado' });
+
+    const qty = Number(quantity);
+    if (isNaN(qty) || qty === 0) return res.status(400).json({ detail: 'Cantidad inválida' });
+
+    let newStock = item.stock;
+    if (type === 'entrada') {
+      newStock += Math.abs(qty);
+    } else if (type === 'salida' || type === 'desperdicio') {
+      newStock = Math.max(0, item.stock - Math.abs(qty));
+    } else if (type === 'ajuste') {
+      newStock = Math.max(0, qty);
+    }
+
+    const delta = newStock - item.stock;
+
+    const updated = await prisma.inventoryItem.update({
+      where: { id },
+      data: { stock: newStock },
+      include: { rules: true },
+    });
+
+    await prisma.inventoryMovement.create({
+      data: {
+        inventory_item_id: id,
+        type: type || 'ajuste',
+        quantity: delta,
+        previous_stock: item.stock,
+        new_stock: newStock,
+        reason: reason ? reason.trim() : `Ajuste manual (${type})`,
+      },
+    });
+
+    broadcastEvent('inventory_changed', { action: 'adjust', id });
+    res.json(updated);
+  } catch (err: any) {
+    res.status(500).json({ detail: err.message || 'Error al ajustar stock' });
+  }
+});
+
+// GET /api/inventory/rules - Get all deduction rules
+app.get('/api/inventory/rules', requireRoles('admin', 'vendedor'), async (req: Request, res: Response) => {
+  try {
+    const rules = await prisma.inventoryDeductionRule.findMany({
+      include: { inventory_item: true },
+      orderBy: { created_at: 'desc' },
+    });
+    res.json(rules);
+  } catch (err: any) {
+    res.status(500).json({ detail: err.message || 'Error al obtener reglas' });
+  }
+});
+
+// POST /api/inventory/rules - Create/Update deduction rule
+app.post('/api/inventory/rules', requireRoles('admin'), async (req: Request, res: Response) => {
+  try {
+    const { inventory_item_id, trigger_type, product_size, quantity_deduct, notes, is_active } = req.body;
+    if (!inventory_item_id) return res.status(400).json({ detail: 'Item de inventario requerido' });
+
+    const rule = await prisma.inventoryDeductionRule.create({
+      data: {
+        inventory_item_id,
+        trigger_type: trigger_type || 'stock',
+        product_size: product_size || 'todos',
+        quantity_deduct: Number(quantity_deduct || 1),
+        notes: notes ? notes.trim() : null,
+        is_active: is_active !== undefined ? is_active : true,
+      },
+      include: { inventory_item: true },
+    });
+
+    broadcastEvent('inventory_changed', { action: 'rule_save' });
+    res.status(201).json(rule);
+  } catch (err: any) {
+    res.status(500).json({ detail: err.message || 'Error al crear regla' });
+  }
+});
+
+// DELETE /api/inventory/rules/:id - Delete deduction rule
+app.delete('/api/inventory/rules/:id', requireRoles('admin'), async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    await prisma.inventoryDeductionRule.delete({ where: { id } });
+    broadcastEvent('inventory_changed', { action: 'rule_delete', id });
+    res.json({ success: true });
+  } catch (err: any) {
+    res.status(500).json({ detail: err.message || 'Error al eliminar regla' });
+  }
+});
+
+// GET /api/inventory/movements - Movement logs
+app.get('/api/inventory/movements', requireRoles('admin', 'vendedor', 'operador'), async (req: Request, res: Response) => {
+  try {
+    const movements = await prisma.inventoryMovement.findMany({
+      include: { inventory_item: true },
+      orderBy: { created_at: 'desc' },
+      take: 100,
+    });
+    res.json(movements);
+  } catch (err: any) {
+    res.status(500).json({ detail: err.message || 'Error al obtener movimientos de inventario' });
+  }
+});
+
+// ── DAILY SALES CLOSE & PRODUCTION ENGINE ──
+
+let lastDailySalesCloseDate = '';
+
+export async function executeDailySalesClose(targetDateStr?: string, closedBy: string = 'Automático (10:00 PM Caracas)') {
+  try {
+    const veTime = getVeDateTimeParts();
+    const dateStr = targetDateStr || veTime.dateStr;
+
+    // Retrieve all non-cancelled orders
+    const allOrders = await prisma.order.findMany({
+      where: {
+        is_quote: false,
+        status: { notIn: ['cancelado'] },
+      },
+      include: { items: true },
+    });
+
+    // Filter orders belonging to target date in Caracas time
+    const ordersToday = allOrders.filter((o) => getVeDateTimeParts(o.created_at).dateStr === dateStr);
+
+    const totalOrders = ordersToday.length;
+    let totalPortions = 0;
+    const portionsBySize: Record<string, number> = {};
+    const portionsByFlavor: Record<string, number> = {};
+
+    for (const ord of ordersToday) {
+      for (const item of ord.items) {
+        const qty = Number(item.quantity || 1);
+        totalPortions += qty;
+        const size = (item.size || 'Individual').toLowerCase().trim();
+        portionsBySize[size] = (portionsBySize[size] || 0) + qty;
+        const flavorName = (item.flavor_name || item.name || '').toLowerCase().trim();
+        if (flavorName) {
+          portionsByFlavor[flavorName] = (portionsByFlavor[flavorName] || 0) + qty;
+        }
+      }
+    }
+
+    // Find all inventory items marked for sale deduction
+    const saleItems = await prisma.inventoryItem.findMany({
+      where: {
+        OR: [
+          { deduction_type: 'venta' },
+          { rules: { some: { trigger_type: 'sale', is_active: true } } },
+        ],
+      },
+      include: { rules: true },
+    });
+
+    const insumosDeducted: Array<{
+      item_id: string;
+      item_name: string;
+      quantity_deducted: number;
+      unit: string;
+      previous_stock: number;
+      new_stock: number;
+      reason: string;
+    }> = [];
+
+    for (const invItem of saleItems) {
+      let qtyToDeduct = 0;
+
+      if (invItem.deduction_type === 'venta') {
+        if (invItem.sale_trigger_type === 'per_order') {
+          qtyToDeduct += (invItem.sale_qty_deduct || 1) * totalOrders;
+        } else {
+          // 'per_portion'
+          qtyToDeduct += (invItem.sale_qty_deduct || 1) * totalPortions;
+        }
+      }
+
+      // Also process specific rules if present
+      const saleRules = (invItem.rules || []).filter((r) => r.trigger_type === 'sale' && r.is_active);
+      for (const rule of saleRules) {
+        const ps = (rule.product_size || 'todos').toLowerCase().trim();
+        if (ps === 'todos' || ps === 'todas las porciones') {
+          qtyToDeduct += rule.quantity_deduct * totalPortions;
+        } else if (portionsBySize[ps]) {
+          qtyToDeduct += rule.quantity_deduct * portionsBySize[ps];
+        } else if (portionsByFlavor[ps]) {
+          qtyToDeduct += rule.quantity_deduct * portionsByFlavor[ps];
+        }
+      }
+
+      if (qtyToDeduct > 0) {
+        const prevStock = invItem.stock;
+        const newStock = Math.max(0, prevStock - qtyToDeduct);
+
+        await prisma.inventoryItem.update({
+          where: { id: invItem.id },
+          data: { stock: newStock },
+        });
+
+        await prisma.inventoryMovement.create({
+          data: {
+            inventory_item_id: invItem.id,
+            type: 'salida',
+            quantity: -qtyToDeduct,
+            previous_stock: prevStock,
+            new_stock: newStock,
+            reason: `Cierre de Ventas 10:00 PM (${dateStr}): ${qtyToDeduct} ${invItem.unit} (${totalPortions} porciones, ${totalOrders} pedidos)`,
+          },
+        });
+
+        insumosDeducted.push({
+          item_id: invItem.id,
+          item_name: invItem.name,
+          quantity_deducted: Number(qtyToDeduct.toFixed(2)),
+          unit: invItem.unit,
+          previous_stock: prevStock,
+          new_stock: newStock,
+          reason: `${totalPortions} porciones vendidas / ${totalOrders} pedidos`,
+        });
+      }
+    }
+
+    const closeRecord = await prisma.dailySalesClose.upsert({
+      where: { date: dateStr },
+      create: {
+        date: dateStr,
+        total_orders: totalOrders,
+        total_portions: totalPortions,
+        insumos_deducted: insumosDeducted,
+        closed_by: closedBy,
+      },
+      update: {
+        total_orders: totalOrders,
+        total_portions: totalPortions,
+        insumos_deducted: insumosDeducted,
+        closed_at: new Date(),
+        closed_by: closedBy,
+      },
+    });
+
+    broadcastEvent('inventory_changed', { action: 'daily_sales_close', date: dateStr });
+    console.log(`[DAILY SALES CLOSE] Cierre exitoso para ${dateStr}: ${totalPortions} porciones, ${totalOrders} pedidos, ${insumosDeducted.length} insumos descontados.`);
+    lastDailySalesCloseDate = dateStr;
+
+    return {
+      success: true,
+      close: closeRecord,
+      total_orders: totalOrders,
+      total_portions: totalPortions,
+      insumos_deducted: insumosDeducted,
+    };
+  } catch (err: any) {
+    console.error('[DAILY SALES CLOSE ERROR] Falló al cerrar ventas del día:', err);
+    throw err;
+  }
+}
+
+// Scheduled check for 10:00 PM daily close (Caracas time)
+export async function runDailySalesCloseScheduler() {
+  try {
+    const veTime = getVeDateTimeParts();
+    const caracasDayStr = veTime.dateStr;
+    const hour = veTime.hour;
+
+    // 22 is 10:00 PM in 24-hour format
+    if (hour === 22 && lastDailySalesCloseDate !== caracasDayStr) {
+      console.log(`[DAILY SALES CLOSE SCHEDULER] Son las 10:00 PM en Caracas (${caracasDayStr}). Ejecutando cierre de ventas...`);
+      await executeDailySalesClose(caracasDayStr, 'Automático (10:00 PM Caracas)');
+    }
+  } catch (err: any) {
+    console.error('[DAILY SALES CLOSE SCHEDULER ERROR]:', err);
+  }
+}
+
+// Check every 1 minute
+setInterval(() => runDailySalesCloseScheduler(), 60 * 1000);
+
+// GET /api/inventory/daily-sales-preview - Preview today's sales and pending insumo deductions
+app.get('/api/inventory/daily-sales-preview', requireRoles('admin', 'vendedor', 'operador'), async (req: Request, res: Response) => {
+  try {
+    const veTime = getVeDateTimeParts();
+    const dateStr = (req.query.date as string) || veTime.dateStr;
+
+    const allOrders = await prisma.order.findMany({
+      where: {
+        is_quote: false,
+        status: { notIn: ['cancelado'] },
+      },
+      include: { items: true },
+    });
+
+    const ordersToday = allOrders.filter((o) => getVeDateTimeParts(o.created_at).dateStr === dateStr);
+
+    const totalOrders = ordersToday.length;
+    let totalPortions = 0;
+    const portionsBySize: Record<string, number> = {};
+    const portionsByFlavor: Record<string, number> = {};
+
+    for (const ord of ordersToday) {
+      for (const item of ord.items) {
+        const qty = Number(item.quantity || 1);
+        totalPortions += qty;
+        const size = (item.size || 'Individual').toLowerCase().trim();
+        portionsBySize[size] = (portionsBySize[size] || 0) + qty;
+        const flavorName = (item.flavor_name || item.name || '').toLowerCase().trim();
+        if (flavorName) {
+          portionsByFlavor[flavorName] = (portionsByFlavor[flavorName] || 0) + qty;
+        }
+      }
+    }
+
+    const saleItems = await prisma.inventoryItem.findMany({
+      where: {
+        OR: [
+          { deduction_type: 'venta' },
+          { rules: { some: { trigger_type: 'sale', is_active: true } } },
+        ],
+      },
+      include: { rules: true },
+    });
+
+    const projectedDeductions = saleItems.map((invItem) => {
+      let qtyToDeduct = 0;
+      if (invItem.deduction_type === 'venta') {
+        if (invItem.sale_trigger_type === 'per_order') {
+          qtyToDeduct += (invItem.sale_qty_deduct || 1) * totalOrders;
+        } else {
+          qtyToDeduct += (invItem.sale_qty_deduct || 1) * totalPortions;
+        }
+      }
+
+      const saleRules = (invItem.rules || []).filter((r) => r.trigger_type === 'sale' && r.is_active);
+      for (const rule of saleRules) {
+        const ps = (rule.product_size || 'todos').toLowerCase().trim();
+        if (ps === 'todos' || ps === 'todas las porciones') {
+          qtyToDeduct += rule.quantity_deduct * totalPortions;
+        } else if (portionsBySize[ps]) {
+          qtyToDeduct += rule.quantity_deduct * portionsBySize[ps];
+        } else if (portionsByFlavor[ps]) {
+          qtyToDeduct += rule.quantity_deduct * portionsByFlavor[ps];
+        }
+      }
+
+      return {
+        item_id: invItem.id,
+        item_name: invItem.name,
+        category: invItem.category,
+        unit: invItem.unit,
+        current_stock: invItem.stock,
+        quantity_to_deduct: Number(qtyToDeduct.toFixed(2)),
+        projected_stock: Math.max(0, invItem.stock - qtyToDeduct),
+        trigger: invItem.sale_trigger_type === 'per_order' ? 'Por pedido' : 'Por porción',
+      };
+    });
+
+    const existingClose = await prisma.dailySalesClose.findUnique({
+      where: { date: dateStr },
+    });
+
+    res.json({
+      date: dateStr,
+      total_orders: totalOrders,
+      total_portions: totalPortions,
+      portions_by_size: portionsBySize,
+      is_closed: !!existingClose,
+      closed_at: existingClose?.closed_at || null,
+      closed_by: existingClose?.closed_by || null,
+      projected_deductions: projectedDeductions,
+    });
+  } catch (err: any) {
+    res.status(500).json({ detail: err.message || 'Error al obtener resumen de ventas del día' });
+  }
+});
+
+// POST /api/inventory/daily-sales-close - Trigger daily sales close manually
+app.post('/api/inventory/daily-sales-close', requireRoles('admin', 'vendedor', 'operador'), async (req: AuthRequest, res: Response) => {
+  try {
+    const { date } = req.body;
+    const closedBy = req.user?.name || req.user?.username || 'Admin / Operador';
+    const result = await executeDailySalesClose(date, closedBy);
+    res.json(result);
+  } catch (err: any) {
+    res.status(500).json({ detail: err.message || 'Error al ejecutar cierre de ventas del día' });
+  }
+});
+
+// GET /api/production/daily - History of daily productions
+app.get('/api/production/daily', requireRoles('admin', 'vendedor', 'operador'), async (req: Request, res: Response) => {
+  try {
+    const logs = await prisma.dailyProduction.findMany({
+      orderBy: { created_at: 'desc' },
+      take: 60,
+    });
+    res.json(logs);
+  } catch (err: any) {
+    res.status(500).json({ detail: err.message || 'Error al obtener historial de producciones' });
+  }
+});
+
+// POST /api/production/daily - Register daily production (kilos of cheese & finished products yield)
+app.post('/api/production/daily', requireRoles('admin', 'operador', 'vendedor'), async (req: AuthRequest, res: Response) => {
+  try {
+    const { preparations, products, notes } = req.body;
+    // preparations: [{ flavor: "Clásico", cheese_kg: 2.5 }, { flavor: "Cacao denso", cheese_kg: 4.0 }]
+    // products: [{ flavor_id: "...", flavor_name: "Clásico IND", quantity: 4 }, ...]
+    const operatorName = req.user?.name || req.user?.username || 'Operador';
+    const veTime = getVeDateTimeParts();
+    const todayStr = veTime.dateStr;
+
+    if (!preparations || !Array.isArray(preparations) || preparations.length === 0) {
+      return res.status(400).json({ detail: 'Debes indicar al menos una preparación en kilos de queso' });
+    }
+
+    // 1. Fetch formulas from DB
+    const formulas = await prisma.productionFormula.findMany();
+
+    // 2. Compute ingredient requirements based on cheese kg per flavor
+    const requiredIngredients: Record<string, { name: string; amount: number; unit: string }> = {};
+
+    for (const prep of preparations) {
+      const cheeseKg = Number(prep.cheese_kg || 0);
+      if (cheeseKg <= 0) continue;
+      const prepFlavor = (prep.flavor || '').toLowerCase().trim();
+
+      for (const formula of formulas) {
+        const formFlavors = Array.isArray(formula.flavors) ? formula.flavors : ['Todos'];
+        const matches = formFlavors.some((ff: any) => {
+          const fStr = String(ff).toLowerCase().trim();
+          return fStr === 'todos' || prepFlavor.includes(fStr) || fStr.includes(prepFlavor);
+        });
+
+        if (!matches) continue;
+
+        const ings = Array.isArray(formula.ingredients) ? formula.ingredients : [];
+        for (const ing of ings) {
+          if (ing.is_text || Number(ing.amount_per_kg) <= 0) continue;
+          const ingName = String(ing.name).trim();
+          const ingUnit = String(ing.unit || '').trim().toLowerCase();
+          const needed = Number(ing.amount_per_kg) * cheeseKg;
+
+          const key = ingName.toLowerCase();
+          if (!requiredIngredients[key]) {
+            requiredIngredients[key] = { name: ingName, amount: 0, unit: ingUnit };
+          }
+          requiredIngredients[key].amount += needed;
+        }
+      }
+    }
+
+    // 3. Match with InventoryItems and deduct raw materials
+    const inventoryItems = await prisma.inventoryItem.findMany();
+    const deductionsApplied: Array<{
+      inventory_item_id: string;
+      item_name: string;
+      quantity_deducted: number;
+      unit: string;
+      previous_stock: number;
+      new_stock: number;
+    }> = [];
+
+    const prepSummary = preparations.map((p) => `${p.cheese_kg}kg ${p.flavor}`).join(', ');
+
+    for (const [key, reqIng] of Object.entries(requiredIngredients)) {
+      const matchedItem = inventoryItems.find((item) => {
+        const itemNom = item.name.toLowerCase().trim();
+        const formulaLinked = (item.formula_ingredient_name || '').toLowerCase().trim();
+        if (formulaLinked && formulaLinked === key) return true;
+        if (itemNom === key) return true;
+        if ((key.includes('queso') || key.includes('mascarpone')) && (itemNom.includes('queso') || itemNom.includes('mascarpone'))) return true;
+        if (itemNom.includes('huevo') && (key.includes('yema') || key.includes('clara') || key.includes('huevo'))) return true;
+        if (itemNom.includes('crema de leche') && key.includes('crema de leche')) return true;
+        if (itemNom.includes('azúcar') && key.includes('azúcar')) return true;
+        if (itemNom.includes('café') && key.includes('café')) return true;
+        if (itemNom.includes('cacao') && key.includes('cacao')) return true;
+        if ((itemNom.includes('gota') || itemNom.includes('chocolate')) && (key.includes('gota') || key.includes('chocolate'))) return true;
+        if (itemNom.includes('harina') && key.includes('harina')) return true;
+        if (itemNom.includes('ron') && key.includes('ron')) return true;
+        if (itemNom.includes('maicena') && key.includes('maicena')) return true;
+        return false;
+      });
+
+      if (matchedItem) {
+        let deductQty = reqIng.amount;
+        const itemUnit = matchedItem.unit.toLowerCase().trim();
+        const reqUnit = reqIng.unit.toLowerCase().trim();
+
+        if (reqUnit === 'gr' && (itemUnit === 'kg' || itemUnit === 'kilo' || itemUnit === 'kilos')) {
+          deductQty = deductQty / 1000;
+        } else if (reqUnit === 'ml' && (itemUnit === 'litro' || itemUnit === 'litros' || itemUnit === 'l')) {
+          deductQty = deductQty / 1000;
+        } else if (matchedItem.conversion_factor && matchedItem.conversion_factor > 0 && matchedItem.conversion_factor !== 1) {
+          deductQty = deductQty * matchedItem.conversion_factor;
+        }
+
+        const prevStock = matchedItem.stock;
+        const newStock = Math.max(0, prevStock - deductQty);
+
+        await prisma.inventoryItem.update({
+          where: { id: matchedItem.id },
+          data: { stock: newStock },
+        });
+
+        await prisma.inventoryMovement.create({
+          data: {
+            inventory_item_id: matchedItem.id,
+            type: 'salida',
+            quantity: -deductQty,
+            previous_stock: prevStock,
+            new_stock: newStock,
+            reason: `Producción del día (${prepSummary}): -${deductQty.toFixed(2)} ${matchedItem.unit} (${reqIng.name})`,
+          },
+        });
+
+        deductionsApplied.push({
+          inventory_item_id: matchedItem.id,
+          item_name: matchedItem.name,
+          quantity_deducted: Number(deductQty.toFixed(2)),
+          unit: matchedItem.unit,
+          previous_stock: prevStock,
+          new_stock: newStock,
+        });
+      }
+    }
+
+    // 4. Increment Stock of finished products
+    const stockAdded: Array<{ flavor_id: string; flavor_name: string; quantity: number }> = [];
+    if (products && Array.isArray(products)) {
+      for (const prod of products) {
+        const qty = Number(prod.quantity || 0);
+        if (qty > 0 && prod.flavor_id) {
+          const flavor = await prisma.flavor.findUnique({ where: { id: prod.flavor_id } });
+          if (flavor) {
+            const newFlavorStock = (flavor.stock || 0) + qty;
+            await prisma.flavor.update({
+              where: { id: prod.flavor_id },
+              data: { stock: newFlavorStock },
+            });
+
+            await prisma.flavorStockMovement.create({
+              data: {
+                flavor_id: prod.flavor_id,
+                type: 'entrada',
+                quantity: qty,
+                previous_stock: flavor.stock || 0,
+                new_stock: newFlavorStock,
+                reason: `Producción del día (${prepSummary})`,
+                created_by_name: operatorName,
+              },
+            });
+
+            stockAdded.push({
+              flavor_id: prod.flavor_id,
+              flavor_name: flavor.name,
+              quantity: qty,
+            });
+          }
+        }
+      }
+    }
+
+    // 5. Create DailyProduction log
+    const dailyProd = await prisma.dailyProduction.create({
+      data: {
+        date: todayStr,
+        operator_name: operatorName,
+        preparations,
+        products_yield: stockAdded,
+        deductions_applied: deductionsApplied,
+        notes: notes ? notes.trim() : null,
+      },
+    });
+
+    // 6. Broadcast real-time events
+    broadcastEvent('flavors_changed');
+    broadcastEvent('inventory_changed', { action: 'daily_production', id: dailyProd.id });
+    broadcastEvent('production_changed', { action: 'create', id: dailyProd.id });
+
+    res.status(201).json({
+      success: true,
+      daily_production: dailyProd,
+      stock_added: stockAdded,
+      deductions_applied: deductionsApplied,
+    });
+  } catch (err: any) {
+    console.error('Error in daily production:', err);
+    res.status(500).json({ detail: err.message || 'Error al registrar producción del día' });
+  }
+});
+
+// ── RECIPES API ──
+
+// GET /api/recipes - Get all recipes with ingredients
+app.get('/api/recipes', requireRoles('admin', 'vendedor'), async (req: Request, res: Response) => {
+  try {
+    const recipes = await prisma.recipe.findMany({
+      include: {
+        ingredients: {
+          include: {
+            inventory_item: true,
+          },
+        },
+      },
+      orderBy: { name: 'asc' },
+    });
+    res.json(recipes);
+  } catch (err: any) {
+    res.status(500).json({ detail: err.message || 'Error al obtener recetas' });
+  }
+});
+
+// POST /api/recipes - Create a recipe
+app.post('/api/recipes', requireRoles('admin'), async (req: Request, res: Response) => {
+  try {
+    const { name, flavor_id, flavor_name, yield_qty, yield_unit, notes, instructions, ingredients } = req.body;
+    if (!name) return res.status(400).json({ detail: 'El nombre de la receta es obligatorio' });
+
+    const recipe = await prisma.recipe.create({
+      data: {
+        name: name.trim(),
+        flavor_id: flavor_id || null,
+        flavor_name: flavor_name || null,
+        yield_qty: Number(yield_qty) > 0 ? Number(yield_qty) : 1,
+        yield_unit: yield_unit || 'porciones',
+        notes: notes ? notes.trim() : null,
+        instructions: instructions ? instructions.trim() : null,
+      },
+    });
+
+    if (ingredients && Array.isArray(ingredients)) {
+      for (const ing of ingredients) {
+        if (ing.inventory_item_id && Number(ing.quantity) > 0) {
+          await prisma.recipeIngredient.create({
+            data: {
+              recipe_id: recipe.id,
+              inventory_item_id: ing.inventory_item_id,
+              quantity: Number(ing.quantity),
+              unit: ing.unit || null,
+              notes: ing.notes || null,
+            },
+          });
+        }
+      }
+    }
+
+    const result = await prisma.recipe.findUnique({
+      where: { id: recipe.id },
+      include: {
+        ingredients: {
+          include: { inventory_item: true },
+        },
+      },
+    });
+
+    broadcastEvent('recipes_changed', { action: 'create', id: recipe.id });
+    res.status(201).json(result);
+  } catch (err: any) {
+    res.status(500).json({ detail: err.message || 'Error al crear receta' });
+  }
+});
+
+// PUT /api/recipes/:id - Update recipe
+app.put('/api/recipes/:id', requireRoles('admin'), async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    const { name, flavor_id, flavor_name, yield_qty, yield_unit, notes, instructions, ingredients } = req.body;
+
+    await prisma.recipe.update({
+      where: { id },
+      data: {
+        name: name ? name.trim() : undefined,
+        flavor_id: flavor_id !== undefined ? flavor_id : undefined,
+        flavor_name: flavor_name !== undefined ? flavor_name : undefined,
+        yield_qty: yield_qty ? Number(yield_qty) : undefined,
+        yield_unit: yield_unit || undefined,
+        notes: notes !== undefined ? (notes ? notes.trim() : null) : undefined,
+        instructions: instructions !== undefined ? (instructions ? instructions.trim() : null) : undefined,
+      },
+    });
+
+    if (ingredients && Array.isArray(ingredients)) {
+      await prisma.recipeIngredient.deleteMany({ where: { recipe_id: id } });
+      for (const ing of ingredients) {
+        if (ing.inventory_item_id && Number(ing.quantity) > 0) {
+          await prisma.recipeIngredient.create({
+            data: {
+              recipe_id: id,
+              inventory_item_id: ing.inventory_item_id,
+              quantity: Number(ing.quantity),
+              unit: ing.unit || null,
+              notes: ing.notes || null,
+            },
+          });
+        }
+      }
+    }
+
+    const result = await prisma.recipe.findUnique({
+      where: { id },
+      include: {
+        ingredients: {
+          include: { inventory_item: true },
+        },
+      },
+    });
+
+    broadcastEvent('recipes_changed', { action: 'update', id });
+    res.json(result);
+  } catch (err: any) {
+    res.status(500).json({ detail: err.message || 'Error al actualizar receta' });
+  }
+});
+
+// DELETE /api/recipes/:id - Delete recipe
+app.delete('/api/recipes/:id', requireRoles('admin'), async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    await prisma.recipe.delete({ where: { id } });
+    broadcastEvent('recipes_changed', { action: 'delete', id });
+    res.json({ success: true });
+  } catch (err: any) {
+    res.status(500).json({ detail: err.message || 'Error al eliminar receta' });
+  }
+});
+
+// ── PRODUCTION FORMULAS / RECETARIO API ──
+
+const DEFAULT_PRODUCTION_FORMULAS = [
+  {
+    id: 'crema-mascarpone',
+    name: 'Crema de mascarpone',
+    flavors: ['Todos'],
+    ingredients: [
+      { id: '1', name: 'Yemas', amount_per_kg: 14.0, unit: 'uds', is_text: false },
+      { id: '2', name: 'Queso mascarpone', amount_per_kg: 1.0, unit: 'kg', is_text: false },
+      { id: '3', name: 'Azúcar', amount_per_kg: 215.0, unit: 'gr', is_text: false },
+      { id: '4', name: 'Crema de leche', amount_per_kg: 500.0, unit: 'ml', is_text: false },
+      { id: '5', name: 'Leche líquida', amount_per_kg: 120.0, unit: 'ml', is_text: false },
+    ],
+    sort_order: 1,
+  },
+  {
+    id: 'soletillas',
+    name: 'Soletillas',
+    flavors: ['Todos'],
+    ingredients: [
+      { id: '1', name: 'Huevos', amount_per_kg: 2.0, unit: 'uds', is_text: false },
+      { id: '2', name: 'Claras', amount_per_kg: 14.0, unit: 'uds', is_text: false },
+      { id: '3', name: 'Azúcar', amount_per_kg: 290.0, unit: 'gr', is_text: false },
+      { id: '4', name: 'Vainilla', amount_per_kg: 6.0, unit: 'ml', is_text: false },
+      { id: '5', name: 'Azúcar glass', amount_per_kg: 0, unit: 'a medida', is_text: true, text_value: 'a medida' },
+      { id: '6', name: 'Harina', amount_per_kg: 200.0, unit: 'gr', is_text: false },
+      { id: '7', name: 'Maicena', amount_per_kg: 60.0, unit: 'gr', is_text: false },
+      { id: '8', name: 'Crémor tártaro', amount_per_kg: 2.25, unit: 'gr', is_text: false },
+    ],
+    sort_order: 2,
+  },
+  {
+    id: 'almibar-cafe',
+    name: 'Almíbar de café',
+    flavors: ['Clásico'],
+    ingredients: [
+      { id: '1', name: 'Café', amount_per_kg: 1120.0, unit: 'ml', is_text: false },
+      { id: '2', name: 'Ron', amount_per_kg: 100.0, unit: 'ml', is_text: false },
+      { id: '3', name: 'Azúcar', amount_per_kg: 150.0, unit: 'gr', is_text: false },
+    ],
+    sort_order: 3,
+  },
+  {
+    id: 'almibar-chocolate',
+    name: 'Almíbar de Chocolate',
+    flavors: ['Cacao'],
+    ingredients: [
+      { id: '1', name: 'Agua', amount_per_kg: 1000.0, unit: 'ml', is_text: false },
+      { id: '2', name: 'Cacao', amount_per_kg: 70.0, unit: 'gr', is_text: false },
+      { id: '3', name: 'Azúcar', amount_per_kg: 80.0, unit: 'gr', is_text: false },
+      { id: '4', name: 'Ron', amount_per_kg: 100.0, unit: 'ml', is_text: false },
+      { id: '5', name: 'Sal', amount_per_kg: 0, unit: 'pizca', is_text: true, text_value: 'Pizca' },
+    ],
+    sort_order: 4,
+  },
+];
+
+// GET /api/formulas - Get all formulas (accessible to authenticated users)
+app.get('/api/formulas', authMiddleware, async (req: Request, res: Response) => {
+  try {
+    let formulas = await prisma.productionFormula.findMany({
+      orderBy: [{ sort_order: 'asc' }, { created_at: 'asc' }],
+    });
+
+    if (formulas.length === 0) {
+      for (const def of DEFAULT_PRODUCTION_FORMULAS) {
+        await prisma.productionFormula.create({
+          data: {
+            id: def.id,
+            name: def.name,
+            flavors: def.flavors,
+            ingredients: def.ingredients,
+            sort_order: def.sort_order,
+          },
+        });
+      }
+      formulas = await prisma.productionFormula.findMany({
+        orderBy: [{ sort_order: 'asc' }, { created_at: 'asc' }],
+      });
+    }
+
+    res.json(formulas);
+  } catch (err: any) {
+    res.status(500).json({ detail: err.message || 'Error al obtener fórmulas' });
+  }
+});
+
+// POST /api/formulas - Create a formula (ADMIN ONLY)
+app.post('/api/formulas', requireRoles('admin'), async (req: Request, res: Response) => {
+  try {
+    const { id, name, flavors, ingredients, sort_order } = req.body;
+    if (!name || !name.trim()) {
+      return res.status(400).json({ detail: 'El nombre del elemento es obligatorio' });
+    }
+
+    const cleanFlavors = Array.isArray(flavors) && flavors.length > 0 ? flavors : ['Todos'];
+    const cleanIngredients = Array.isArray(ingredients) ? ingredients : [];
+
+    const created = await prisma.productionFormula.create({
+      data: {
+        id: id || uuidv4(),
+        name: name.trim(),
+        flavors: cleanFlavors,
+        ingredients: cleanIngredients,
+        sort_order: typeof sort_order === 'number' ? sort_order : 0,
+      },
+    });
+
+    broadcastEvent('formulas_changed', { action: 'create', id: created.id });
+    res.status(201).json(created);
+  } catch (err: any) {
+    res.status(500).json({ detail: err.message || 'Error al crear elemento de fórmula' });
+  }
+});
+
+// PUT /api/formulas/:id - Update formula (ADMIN ONLY)
+app.put('/api/formulas/:id', requireRoles('admin'), async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    const { name, flavors, ingredients, sort_order } = req.body;
+
+    const existing = await prisma.productionFormula.findUnique({ where: { id } });
+    const cleanFlavors = Array.isArray(flavors) && flavors.length > 0 ? flavors : ['Todos'];
+    const cleanIngredients = Array.isArray(ingredients) ? ingredients : [];
+
+    if (!existing) {
+      const upserted = await prisma.productionFormula.upsert({
+        where: { id },
+        create: {
+          id,
+          name: name ? name.trim() : 'Elemento',
+          flavors: cleanFlavors,
+          ingredients: cleanIngredients,
+          sort_order: typeof sort_order === 'number' ? sort_order : 0,
+        },
+        update: {
+          name: name ? name.trim() : undefined,
+          flavors: flavors !== undefined ? cleanFlavors : undefined,
+          ingredients: ingredients !== undefined ? cleanIngredients : undefined,
+          sort_order: typeof sort_order === 'number' ? sort_order : undefined,
+        },
+      });
+      broadcastEvent('formulas_changed', { action: 'update', id });
+      return res.json(upserted);
+    }
+
+    const updated = await prisma.productionFormula.update({
+      where: { id },
+      data: {
+        name: name ? name.trim() : undefined,
+        flavors: flavors !== undefined ? cleanFlavors : undefined,
+        ingredients: ingredients !== undefined ? cleanIngredients : undefined,
+        sort_order: typeof sort_order === 'number' ? sort_order : undefined,
+      },
+    });
+
+    broadcastEvent('formulas_changed', { action: 'update', id });
+    res.json(updated);
+  } catch (err: any) {
+    res.status(500).json({ detail: err.message || 'Error al actualizar elemento de fórmula' });
+  }
+});
+
+// DELETE /api/formulas/:id - Delete formula (ADMIN ONLY)
+app.delete('/api/formulas/:id', requireRoles('admin'), async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    await prisma.productionFormula.delete({ where: { id } });
+    broadcastEvent('formulas_changed', { action: 'delete', id });
+    res.json({ success: true });
+  } catch (err: any) {
+    res.status(500).json({ detail: err.message || 'Error al eliminar elemento de fórmula' });
+  }
+});
+
+// POST /api/formulas/reset-defaults - Restore defaults (ADMIN ONLY)
+app.post('/api/formulas/reset-defaults', requireRoles('admin'), async (req: Request, res: Response) => {
+  try {
+    await prisma.productionFormula.deleteMany({});
+    for (const def of DEFAULT_PRODUCTION_FORMULAS) {
+      await prisma.productionFormula.create({
+        data: {
+          id: def.id,
+          name: def.name,
+          flavors: def.flavors,
+          ingredients: def.ingredients,
+          sort_order: def.sort_order,
+        },
+      });
+    }
+    const fresh = await prisma.productionFormula.findMany({
+      orderBy: [{ sort_order: 'asc' }, { created_at: 'asc' }],
+    });
+    broadcastEvent('formulas_changed', { action: 'reset' });
+    res.json(fresh);
+  } catch (err: any) {
+    res.status(500).json({ detail: err.message || 'Error al restaurar fórmulas predeterminadas' });
+  }
+});
+
+// POST /api/formulas/bulk-sync - Sync local formulas to server (ADMIN ONLY)
+app.post('/api/formulas/bulk-sync', requireRoles('admin'), async (req: Request, res: Response) => {
+  try {
+    const { formulas } = req.body;
+    if (!Array.isArray(formulas) || formulas.length === 0) {
+      return res.status(400).json({ detail: 'Lista de fórmulas inválida' });
+    }
+    await prisma.productionFormula.deleteMany({});
+    for (let i = 0; i < formulas.length; i++) {
+      const f = formulas[i];
+      await prisma.productionFormula.create({
+        data: {
+          id: f.id || uuidv4(),
+          name: f.name || 'Sin nombre',
+          flavors: Array.isArray(f.flavors) ? f.flavors : ['Todos'],
+          ingredients: Array.isArray(f.ingredients) ? f.ingredients : [],
+          sort_order: i + 1,
+        },
+      });
+    }
+    const result = await prisma.productionFormula.findMany({
+      orderBy: [{ sort_order: 'asc' }, { created_at: 'asc' }],
+    });
+    broadcastEvent('formulas_changed', { action: 'bulk_sync' });
+    res.json(result);
+  } catch (err: any) {
+    res.status(500).json({ detail: err.message || 'Error al sincronizar fórmulas' });
+  }
+});
+
 // ── 5. ORDERS & QUOTES ──
 
 app.get('/api/orders', authMiddleware, async (req: AuthRequest, res: Response) => {
   try {
     const user = req.user!;
-    const { status, date_from, date_to } = req.query as Record<string, string>;
+    const { status, date_from, date_to, all, limit } = req.query as Record<string, string>;
 
     const where: any = {};
 
@@ -824,23 +2401,59 @@ app.get('/api/orders', authMiddleware, async (req: AuthRequest, res: Response) =
       }
     }
 
+    if (date_from || date_to) {
+      where.created_at = {};
+      if (date_from) {
+        where.created_at.gte = getVeStartAndEndUtc(date_from).startUtc;
+      }
+      if (date_to) {
+        where.created_at.lte = getVeStartAndEndUtc(date_to).endUtc;
+      }
+    } else if (all !== 'true') {
+      // High-performance operational mode:
+      // Keep ALL active uncompleted orders (pendiente, en_camino, sin_pagar) from any date
+      // PLUS all orders from the current week in progress (Monday 00:00:00 VE time to now) + future scheduled orders
+      const mondayStr = getVeMondayStr();
+      const mondayStartUtc = getVeStartAndEndUtc(mondayStr).startUtc;
+
+      const pendingStatuses = ['pendiente', 'en_camino', 'sin_pagar'];
+      const isExplicitPending = where.status && (
+        (typeof where.status === 'string' && pendingStatuses.includes(where.status)) ||
+        (where.status.in && where.status.in.every((s: string) => pendingStatuses.includes(s)))
+      );
+
+      if (!isExplicitPending) {
+        if (where.status) {
+          where.OR = [
+            { created_at: { gte: mondayStartUtc } },
+            { scheduled_for: { gte: mondayStr } }
+          ];
+        } else {
+          where.OR = [
+            { status: { in: pendingStatuses } },
+            { created_at: { gte: mondayStartUtc } },
+            { scheduled_for: { gte: mondayStr } }
+          ];
+        }
+      }
+    }
+
+    const takeLimit = limit ? Math.min(parseInt(limit, 10), 1000) : (all === 'true' ? undefined : 350);
+
     const orders = await prisma.order.findMany({
       where,
       include: { items: true },
       orderBy: { created_at: 'desc' },
+      take: takeLimit,
     });
 
-    let filtered = orders.map(formatOrder);
+    const filtered = orders.map(formatOrder);
 
-    if (date_from) {
-      filtered = filtered.filter((o) => o.created_at >= date_from);
-    }
-    if (date_to) {
-      filtered = filtered.filter((o) => o.created_at <= date_to + 'T23:59:59');
-    }
-
-    // Attach delivery_photo_url
-    const deliveries = await prisma.user.findMany({ where: { role: 'delivery' } });
+    // Attach delivery_photo_url efficiently
+    const deliveries = await prisma.user.findMany({
+      where: { role: 'delivery' },
+      select: { id: true, photo_data_url: true }
+    });
     const photoMap = new Map<string, string | null>();
     deliveries.forEach((u) => {
       photoMap.set(u.id, u.photo_data_url || null);
@@ -851,7 +2464,7 @@ app.get('/api/orders', authMiddleware, async (req: AuthRequest, res: Response) =
       delivery_photo_url: o.delivery_id ? photoMap.get(o.delivery_id) || null : null,
     }));
 
-    if (user.role === 'delivery') {
+    if (user.role === 'delivery' || user.role === 'repartidor') {
       const pct = await getDeliveryDriverPct();
       const factor = pct / 100;
       out = out.map(o => ({
@@ -894,6 +2507,177 @@ app.get('/api/orders/available', requireRoles('delivery'), async (req: Request, 
   }
 });
 
+// Helper: Calculate distance in meters between two geographical coordinates (Haversine formula)
+function calculateDistanceMeters(lat1: number, lon1: number, lat2: number, lon2: number): number {
+  const R = 6371000; // Earth's radius in meters
+  const dLat = (lat2 - lat1) * Math.PI / 180;
+  const dLon = (lon2 - lon1) * Math.PI / 180;
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(lat1 * Math.PI / 180) * Math.cos(lat2 * Math.PI / 180) *
+    Math.sin(dLon / 2) * Math.sin(dLon / 2);
+  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  return R * c;
+}
+
+let cachedCentralPoint = { lat: 10.2469, lng: -67.5958 };
+let cachedCentralTime = 0;
+async function getCachedCentralPoint() {
+  const now = Date.now();
+  if (now - cachedCentralTime > 60000) {
+    try {
+      const s = await prisma.appSettings.findUnique({ where: { key: 'app_settings' } });
+      if (s) {
+        cachedCentralPoint = {
+          lat: s.central_point_lat || 10.2469,
+          lng: s.central_point_lng || -67.5958,
+        };
+      }
+      cachedCentralTime = now;
+    } catch (e) {}
+  }
+  return cachedCentralPoint;
+}
+
+// Global master switch for driver real-time GPS tracking (cached to bypass DB on every ping)
+let cachedTrackingEnabled = true;
+let cachedTrackingTime = 0;
+export async function getCachedTrackingEnabled(): Promise<boolean> {
+  const now = Date.now();
+  if (now - cachedTrackingTime > 20000) {
+    try {
+      const s = await prisma.appSettings.findUnique({ where: { key: 'app_settings' } });
+      if (s && s.tracking_enabled !== null && s.tracking_enabled !== undefined) {
+        cachedTrackingEnabled = Boolean(s.tracking_enabled);
+      }
+      cachedTrackingTime = now;
+    } catch (e) {}
+  }
+  return cachedTrackingEnabled;
+}
+export function setCachedTrackingEnabled(enabled: boolean) {
+  cachedTrackingEnabled = enabled;
+  cachedTrackingTime = Date.now();
+}
+
+// ── AUTOMATIC GPS TRACKING SCHEDULER (Venezuela Time America/Caracas UTC-4) ──
+// Auto ON at 1:00 PM (13:00) VET, Auto OFF at 9:15 PM (21:15) VET.
+// Manual override by administrator allowed at any time.
+
+let lastAutoTrackingOnDate = '';
+let lastAutoTrackingOffDate = '';
+let trackingScheduleInitialized = false;
+
+export function recordManualTrackingOverride(enabled: boolean) {
+  const ve = getVeDateTimeParts();
+  const caracasDayStr = ve.dateStr;
+  const currentMinutes = ve.hour * 60 + ve.minute;
+  const startMinutes = 13 * 60; // 13:00
+  const endMinutes = 21 * 60 + 15; // 21:15
+
+  // If manual OFF is set during business hours, suppress auto-on for today
+  if (!enabled && currentMinutes >= startMinutes && currentMinutes < endMinutes) {
+    lastAutoTrackingOnDate = caracasDayStr;
+  }
+  // If manual ON is set outside business hours, suppress auto-off for tonight
+  if (enabled && (currentMinutes >= endMinutes || currentMinutes < startMinutes)) {
+    lastAutoTrackingOffDate = caracasDayStr;
+  }
+}
+
+export async function runTrackingScheduleCheck(forceCheck: boolean = false) {
+  try {
+    const ve = getVeDateTimeParts();
+    const caracasDayStr = ve.dateStr;
+    const currentMinutes = ve.hour * 60 + ve.minute;
+
+    // Fast in-memory boundary gate: avoid querying DB if already processed today or outside transition times
+    if (trackingScheduleInitialized && !forceCheck) {
+      const isStartDayPending = lastAutoTrackingOnDate !== caracasDayStr;
+      const isEndDayPending = lastAutoTrackingOffDate !== caracasDayStr;
+      if (!isStartDayPending && !isEndDayPending) {
+        return;
+      }
+      const nearStart = Math.abs(currentMinutes - 780) <= 5;
+      const nearEnd = Math.abs(currentMinutes - 1275) <= 5;
+      if (!nearStart && !nearEnd) {
+        return;
+      }
+    }
+
+    const s = await prisma.appSettings.findUnique({ where: { key: 'app_settings' } });
+    if (!s) return;
+
+    const autoScheduleEnabled = s.tracking_auto_schedule ?? true;
+    if (!autoScheduleEnabled && !forceCheck) return;
+
+    // Default: 13:00 (1:00 PM) to 21:15 (9:15 PM) Venezuela Time
+    const startTimeStr = s.tracking_auto_start || '13:00';
+    const endTimeStr = s.tracking_auto_end || '21:15';
+
+    const [startH, startM] = startTimeStr.split(':').map((n: string) => parseInt(n, 10));
+    const [endH, endM] = endTimeStr.split(':').map((n: string) => parseInt(n, 10));
+    const startMinutes = (isNaN(startH) ? 13 : startH) * 60 + (isNaN(startM) ? 0 : startM);
+    const endMinutes = (isNaN(endH) ? 21 : endH) * 60 + (isNaN(endM) ? 15 : endM);
+
+    const isInWindow = currentMinutes >= startMinutes && currentMinutes < endMinutes;
+
+    // First run after server boot: initialize flags to avoid immediate state flips
+    if (!trackingScheduleInitialized) {
+      trackingScheduleInitialized = true;
+      if (isInWindow) {
+        lastAutoTrackingOnDate = caracasDayStr;
+      } else {
+        lastAutoTrackingOffDate = caracasDayStr;
+      }
+      return;
+    }
+
+    // 1. Turn ON at 1:00 PM (13:00 VET)
+    if (isInWindow) {
+      if (lastAutoTrackingOnDate !== caracasDayStr) {
+        lastAutoTrackingOnDate = caracasDayStr;
+        if (!s.tracking_enabled) {
+          console.log(`[TRACKING SCHEDULER] 1:00 PM VET (${ve.timeStr} Caracas). Encendiendo rastreo GPS automáticamente...`);
+          await prisma.appSettings.update({
+            where: { key: 'app_settings' },
+            data: { tracking_enabled: true },
+          });
+          setCachedTrackingEnabled(true);
+          broadcastEvent('settings_changed');
+        }
+      }
+    } else {
+      // 2. Turn OFF at 9:15 PM (21:15 VET)
+      if (currentMinutes >= endMinutes && lastAutoTrackingOffDate !== caracasDayStr) {
+        lastAutoTrackingOffDate = caracasDayStr;
+        if (s.tracking_enabled) {
+          console.log(`[TRACKING SCHEDULER] 9:15 PM VET (${ve.timeStr} Caracas). Apagando rastreo GPS automáticamente...`);
+          await prisma.appSettings.update({
+            where: { key: 'app_settings' },
+            data: { tracking_enabled: false },
+          });
+          setCachedTrackingEnabled(false);
+          broadcastEvent('settings_changed');
+        }
+      }
+    }
+  } catch (err: any) {
+    console.error('[TRACKING SCHEDULER ERROR]:', err);
+  }
+}
+
+// Check every 60 seconds for 1:00 PM and 9:15 PM VET schedule boundaries
+setInterval(() => runTrackingScheduleCheck(), 60 * 1000);
+
+// Map tracking last DB write timestamp and position per driver for jitter reduction & store rest mode
+const driverGpsThrottleMap = new Map<string, {
+  lat: number;
+  lng: number;
+  lastDbWrite: number;
+  inStore: boolean;
+}>();
+
 // Real-time driver GPS tracking store
 const activeDriverLocations = new Map<string, {
   driver_id: string;
@@ -908,6 +2692,11 @@ const activeDriverLocations = new Map<string, {
 
 app.post('/api/delivery/location', requireRoles('delivery', 'admin'), async (req: AuthRequest, res: Response) => {
   try {
+    const isTrackingActive = await getCachedTrackingEnabled();
+    if (!isTrackingActive) {
+      res.json({ status: 'ok', tracking_enabled: false, message: 'Rastreo GPS pausado por administración' });
+      return;
+    }
     const user = req.user!;
     const { lat, lng, heading = 0, speed = 0, order_id } = req.body || {};
 
@@ -917,27 +2706,51 @@ app.post('/api/delivery/location', requireRoles('delivery', 'admin'), async (req
     }
 
     const now = new Date();
+    const nowMs = Date.now();
 
-    // Fetch user to check current location_updated_at to avoid out-of-order queue replays
-    const dbUser = await prisma.user.findUnique({ where: { id: user.user_id } });
-    if (dbUser && dbUser.location_updated_at) {
-      const dbTime = new Date(dbUser.location_updated_at);
-      if (dbTime.getTime() >= now.getTime()) {
-        console.log(`[DELIVERY GPS SKIP] Position skipped for ${user.name || user.username}. Incoming timestamp is older/equal to DB.`);
-        res.json({ status: 'ok', message: 'Skipped older position' });
-        return;
+    // Check distance to store central point
+    const central = await getCachedCentralPoint();
+    const distFromStore = calculateDistanceMeters(central.lat, central.lng, lat, lng);
+    const isCurrentlyInStore = distFromStore < 60; // Inside store zone (< 60 meters)
+
+    const prevTracking = driverGpsThrottleMap.get(user.user_id);
+    let shouldWriteToDb = true;
+
+    if (prevTracking) {
+      const distMoved = calculateDistanceMeters(prevTracking.lat, prevTracking.lng, lat, lng);
+      const timeSinceDb = nowMs - prevTracking.lastDbWrite;
+
+      // Store Rest Mode
+      if (isCurrentlyInStore && prevTracking.inStore) {
+        if (distMoved < 25 && timeSinceDb < 90000) {
+          shouldWriteToDb = false;
+        }
+      } else if (!isCurrentlyInStore) {
+        if (distMoved < 6 && speed < 1.5 && timeSinceDb < 15000) {
+          shouldWriteToDb = false;
+        }
       }
     }
 
-    // Persist to database so it matches traccar and registers correctly in /api/delivery/locations
-    await prisma.user.update({
-      where: { id: user.user_id },
-      data: {
-        location_lat: lat,
-        location_lng: lng,
-        location_updated_at: now,
-      },
-    });
+    if (shouldWriteToDb) {
+      try {
+        await prisma.user.update({
+          where: { id: user.user_id },
+          data: {
+            location_lat: lat,
+            location_lng: lng,
+            location_updated_at: now,
+          },
+        });
+      } catch (e) {}
+
+      driverGpsThrottleMap.set(user.user_id, {
+        lat,
+        lng,
+        lastDbWrite: nowMs,
+        inStore: isCurrentlyInStore,
+      });
+    }
 
     const locData = {
       driver_id: user.user_id,
@@ -961,8 +2774,8 @@ app.post('/api/delivery/location', requireRoles('delivery', 'admin'), async (req
       driver_id: user.user_id,
       name: user.name || user.username || 'Repartidor',
       username: user.username,
-      color: dbUser?.color || null,
-      photo_url: dbUser?.photo_data_url || null,
+      color: (user as any).color || null,
+      photo_url: (user as any).photo_url || (user as any).photo_data_url || null,
       lat,
       lng,
       speed: parseFloat(speed || 0),
@@ -980,7 +2793,27 @@ app.post('/api/delivery/location', requireRoles('delivery', 'admin'), async (req
 app.get('/api/delivery/location/:order_id', requireRoles('admin', 'vendedor', 'delivery'), async (req: Request, res: Response) => {
   try {
     const { order_id } = req.params;
-    const loc = activeDriverLocations.get(`order_${order_id}`) || null;
+    let loc = activeDriverLocations.get(`order_${order_id}`) || null;
+    if (!loc) {
+      const order = await prisma.order.findUnique({ where: { id: order_id } });
+      if (order?.delivery_id) {
+        loc = activeDriverLocations.get(order.delivery_id) || null;
+        if (!loc) {
+          const driver = await prisma.user.findUnique({ where: { id: order.delivery_id } });
+          if (driver && driver.location_lat != null && driver.location_lng != null) {
+            loc = {
+              driver_id: driver.id,
+              driver_name: driver.name || driver.username || 'Repartidor',
+              lat: driver.location_lat,
+              lng: driver.location_lng,
+              heading: 0,
+              speed: 0,
+              updated_at: driver.location_updated_at ? driver.location_updated_at.toISOString() : new Date().toISOString(),
+            };
+          }
+        }
+      }
+    }
     res.json({ location: loc });
   } catch (err: any) {
     res.status(500).json({ detail: 'Error al consultar ubicación' });
@@ -1033,14 +2866,142 @@ app.get('/api/quotes', requireRoles('admin', 'vendedor'), async (req: Request, r
   }
 });
 
+app.put('/api/quotes/:quote_id', requireRoles('admin', 'vendedor'), async (req: Request, res: Response) => {
+  try {
+    const { quote_id } = req.params;
+    const quote = await prisma.order.findFirst({
+      where: {
+        id: quote_id,
+        OR: [
+          { is_quote: true },
+          { status: 'cotizacion' },
+        ],
+      },
+      include: { items: true },
+    });
+
+    if (!quote) {
+      res.status(404).json({ detail: 'Cotización no encontrada' });
+      return;
+    }
+
+    const data = req.body || {};
+    const items: Array<{ flavor_id: string; flavor_name: string; quantity: number; price_usd: number }> = data.items || [];
+    if (items.length === 0) {
+      res.status(400).json({ detail: 'La cotización debe tener al menos un sabor' });
+      return;
+    }
+
+    let customer: any = null;
+    if (data.customer_id) {
+      customer = await prisma.customer.findUnique({ where: { id: data.customer_id } });
+    }
+
+    const orderType = data.order_type || 'delivery';
+    const isDelivery = orderType === 'delivery';
+    const fee = isDelivery ? (parseFloat(data.delivery_fee) || 0) : 0;
+    const itemsTotal = items.reduce((sum, i) => sum + i.quantity * i.price_usd, 0);
+    const totalUsd = Math.round((itemsTotal + fee) * 100) / 100;
+
+    let addressToStore = isDelivery ? (data.delivery_address || '') : '';
+    let coords: [number, number] | null = null;
+    if (isDelivery) {
+      if (typeof data.lat === 'number' && typeof data.lng === 'number') {
+        coords = [data.lat, data.lng];
+        if (!addressToStore) {
+          addressToStore = `https://www.google.com/maps/?q=${coords[0]},${coords[1]}`;
+        }
+      } else if (data.delivery_address) {
+        coords = parseCoordsFromUrl(data.delivery_address);
+      }
+    }
+
+    // Replace items
+    await prisma.orderItem.deleteMany({ where: { order_id: quote.id } });
+
+    const updated = await prisma.order.update({
+      where: { id: quote.id },
+      data: {
+        customer_id: customer ? customer.id : null,
+        customer_name: customer ? customer.name : (orderType === 'tienda' ? 'Venta en Tienda' : '(Cotización sin cliente)'),
+        customer_phone: customer ? customer.phone : (orderType === 'tienda' ? 'N/A' : ''),
+        customer_gender: customer ? customer.gender || null : null,
+        order_type: orderType,
+        delivery_address: addressToStore,
+        lat: coords ? coords[0] : null,
+        lng: coords ? coords[1] : null,
+        delivery_fee: fee,
+        status: 'cotizacion',
+        is_quote: true,
+        quote_description: data.quote_description ? (data.quote_description || '').trim() : null,
+        scheduled_for: data.scheduled_for || null,
+        wait_for_notice: isDelivery ? Boolean(data.wait_for_notice) : false,
+        total_usd: totalUsd,
+        items_total: itemsTotal,
+        notes: data.notes || '',
+        velitas: Boolean(data.velitas),
+        receiver_name: data.receiver_name ? data.receiver_name.trim() : null,
+        receiver_phone: data.receiver_phone ? data.receiver_phone.trim() : null,
+        updated_at: new Date(),
+        items: {
+          create: items.map((i) => ({
+            id: uuidv4(),
+            flavor_id: i.flavor_id,
+            flavor_name: i.flavor_name,
+            quantity: i.quantity,
+            price_usd: i.price_usd,
+          })),
+        },
+      },
+      include: { items: true },
+    });
+
+    const formatted = formatOrder(updated);
+    broadcastEvent('orders_changed', { quote_id: quote.id, order: formatted, action: 'update_quote' });
+    res.json(formatted);
+  } catch (err: any) {
+    console.error('Error updating quote:', err);
+    res.status(500).json({ detail: 'Error al actualizar cotización' });
+  }
+});
+
+app.patch('/api/quotes/:quote_id', requireRoles('admin', 'vendedor'), async (req: Request, res: Response) => {
+  // Alias to PUT
+  const putHandler = (app._router.stack.find((layer: any) => layer.route && layer.route.path === '/api/quotes/:quote_id' && layer.route.methods.put));
+  if (putHandler) {
+    return putHandler.handle(req, res);
+  }
+  res.status(404).json({ detail: 'Route not found' });
+});
+
 app.delete('/api/quotes/:quote_id', requireRoles('admin', 'vendedor'), async (req: Request, res: Response) => {
   try {
     const { quote_id } = req.params;
-    await prisma.order.deleteMany({
-      where: { id: quote_id, is_quote: true },
+    const quote = await prisma.order.findFirst({
+      where: {
+        id: quote_id,
+        OR: [
+          { is_quote: true },
+          { status: 'cotizacion' },
+        ],
+      },
+      include: { items: true },
     });
+
+    if (quote) {
+      await prisma.orderItem.deleteMany({
+        where: { order_id: quote.id },
+      });
+      await prisma.order.delete({
+        where: { id: quote.id },
+      });
+    } else {
+      await prisma.orderItem.deleteMany({ where: { order_id: quote_id } });
+      await prisma.order.deleteMany({ where: { id: quote_id } });
+    }
+
     broadcastEvent('orders_changed', { quote_id, action: 'delete_quote' });
-    res.json({ message: 'Cotización eliminada' });
+    res.json({ message: 'Cotización eliminada', quote_id });
   } catch (err: any) {
     console.error('Error deleting quote:', err);
     res.status(500).json({ detail: 'Error al eliminar cotización' });
@@ -1126,13 +3087,15 @@ app.post('/api/orders', requireRoles('admin', 'vendedor'), async (req: AuthReque
     let customer: any = null;
 
     if (data.customer_id) {
-      customer = await prisma.customer.findUnique({ where: { id: data.customer_id } });
-      if (!customer) {
-        res.status(404).json({ detail: 'Cliente no encontrado' });
+      if (typeof data.customer_id === 'string' && !data.customer_id.startsWith('temp_')) {
+        customer = await prisma.customer.findUnique({ where: { id: data.customer_id } });
+      }
+      if (!customer && !data.is_quote && data.order_type !== 'tienda') {
+        res.status(400).json({ detail: 'El cliente seleccionado no existe o no fue encontrado en la base de datos. Por favor selecciónalo nuevamente o regístralo con "+ Nuevo".' });
         return;
       }
     } else if (!data.is_quote && data.order_type !== 'tienda') {
-      res.status(400).json({ detail: 'Cliente requerido' });
+      res.status(400).json({ detail: 'Debes seleccionar un cliente registrado (o presionar "+ Nuevo" para registrarlo) antes de crear el pedido.' });
       return;
     }
 
@@ -1140,8 +3103,8 @@ app.post('/api/orders', requireRoles('admin', 'vendedor'), async (req: AuthReque
     const isDelivery = orderType === 'delivery';
     const items: any[] = data.items || [];
     const itemsTotal = items.reduce((sum, i) => sum + (i.quantity || 0) * (i.price_usd || 0), 0);
-    const fee = isDelivery ? parseFloat(data.delivery_fee || 0) : 0;
-    const totalUsd = itemsTotal + fee;
+    const fee = isDelivery ? Math.round(parseFloat(data.delivery_fee || 0) * 10) / 10 : 0;
+    const totalUsd = Math.round((itemsTotal + fee) * 100) / 100;
     const orderId = uuidv4();
 
     let addressToStore = isDelivery ? (data.delivery_address || '') : '';
@@ -1149,7 +3112,9 @@ app.post('/api/orders', requireRoles('admin', 'vendedor'), async (req: AuthReque
     if (isDelivery) {
       if (typeof data.lat === 'number' && typeof data.lng === 'number') {
         coords = [data.lat, data.lng];
-        addressToStore = `https://www.google.com/maps/?q=${coords[0]},${coords[1]}`;
+        if (!addressToStore) {
+          addressToStore = `https://www.google.com/maps/?q=${coords[0]},${coords[1]}`;
+        }
       } else if (data.delivery_address) {
         coords = parseCoordsFromUrl(data.delivery_address);
       }
@@ -1157,15 +3122,21 @@ app.post('/api/orders', requireRoles('admin', 'vendedor'), async (req: AuthReque
 
     const now = new Date();
     const isTiendaAutoDeliver = !data.is_quote && orderType === 'tienda';
+    const orderNumberPrefix = data.is_quote ? 'COT' : 'PED';
+
+    const finalCustomerId = customer ? customer.id : null;
+    const finalCustomerName = customer ? customer.name : (orderType === 'tienda' ? 'Venta en Tienda' : '(Cotización sin cliente)');
+    const finalCustomerPhone = customer ? customer.phone : (orderType === 'tienda' ? 'N/A' : '');
+    const finalCustomerGender = customer ? customer.gender || null : null;
 
     const newOrder = await prisma.order.create({
       data: {
         id: orderId,
-        order_number: `PED-${orderId.substring(0, 8).toUpperCase()}`,
-        customer_id: data.customer_id || null,
-        customer_name: customer ? customer.name : (orderType === 'tienda' ? 'Venta en Tienda' : '(Cotización sin cliente)'),
-        customer_phone: customer ? customer.phone : (orderType === 'tienda' ? 'N/A' : ''),
-        customer_gender: customer ? customer.gender || null : null,
+        order_number: `${orderNumberPrefix}-${orderId.substring(0, 8).toUpperCase()}`,
+        customer_id: finalCustomerId,
+        customer_name: finalCustomerName,
+        customer_phone: finalCustomerPhone,
+        customer_gender: finalCustomerGender,
         order_type: orderType,
         delivery_address: addressToStore,
         lat: coords ? coords[0] : null,
@@ -1178,7 +3149,7 @@ app.post('/api/orders', requireRoles('admin', 'vendedor'), async (req: AuthReque
         is_quote: Boolean(data.is_quote),
         quote_description: data.is_quote ? (data.quote_description || '').trim() : null,
         scheduled_for: data.scheduled_for || null,
-        wait_for_notice: Boolean(data.wait_for_notice),
+        wait_for_notice: orderType === 'delivery' ? Boolean(data.wait_for_notice) : false,
         total_usd: totalUsd,
         items_total: itemsTotal,
         notes: data.notes || '',
@@ -1201,56 +3172,74 @@ app.post('/api/orders', requireRoles('admin', 'vendedor'), async (req: AuthReque
       include: { items: true },
     });
 
+    if (data.convert_from_quote_id) {
+      try {
+        await prisma.orderItem.deleteMany({ where: { order_id: data.convert_from_quote_id } });
+        await prisma.order.deleteMany({ where: { id: data.convert_from_quote_id } });
+        broadcastEvent('orders_changed', { quote_id: data.convert_from_quote_id, action: 'delete_quote' });
+      } catch (e) {
+        console.warn('Error deleting converted quote:', e);
+      }
+    }
+
     if (!data.is_quote) {
-      // Deduct stock
-      for (const item of items) {
-        const flavor = await prisma.flavor.findUnique({ where: { id: item.flavor_id } });
-        if (flavor && !flavor.stock_unlimited && flavor.stock >= item.quantity) {
-          await prisma.flavor.update({
-            where: { id: item.flavor_id },
-            data: { stock: flavor.stock - item.quantity },
-          });
+      try {
+        // Deduct stock
+        for (const item of items) {
+          const flavor = await prisma.flavor.findUnique({ where: { id: item.flavor_id } });
+          if (flavor && !flavor.stock_unlimited && flavor.stock >= item.quantity) {
+            await prisma.flavor.update({
+              where: { id: item.flavor_id },
+              data: { stock: flavor.stock - item.quantity },
+            });
+          }
         }
-      }
 
-      // Notify admins & vendors
-      const staff = await prisma.user.findMany({
-        where: { role: { in: ['admin', 'vendedor'] }, NOT: { id: user.user_id } },
-      });
-      for (const u of staff) {
-        await prisma.notification.create({
-          data: {
-            id: uuidv4(),
-            user_id: u.id,
-            type: 'order_paid',
-            order_id: orderId,
-            message: `${user.name} cobro el pedido ${newOrder.order_number} - ${newOrder.customer_name} - $${totalUsd.toFixed(2)}`,
-          },
+        // Los insumos de venta (cucharitas, bolsas, servilletas) se descuentan automáticamente en el cierre diario de las 10:00 PM
+        // await processInventoryDeductionsForSale(items, newOrder.order_number);
+
+        // Notify admins & vendors
+        const staff = await prisma.user.findMany({
+          where: { role: { in: ['admin', 'vendedor'] }, NOT: { id: user.user_id } },
         });
-      }
-
-      // Notify delivery staff
-      if (isDelivery) {
-        const deliveries = await prisma.user.findMany({ where: { role: 'delivery' } });
-        for (const u of deliveries) {
+        for (const u of staff) {
           await prisma.notification.create({
             data: {
               id: uuidv4(),
               user_id: u.id,
-              type: 'order_available_for_delivery',
+              type: 'order_paid',
               order_id: orderId,
-              message: `Nuevo pedido disponible ${newOrder.order_number} para ${newOrder.customer_name}`,
+              message: `Pedido #${newOrder.order_number} pagado`,
             },
           });
         }
+
+        // Notify delivery staff
+        if (isDelivery) {
+          const deliveries = await prisma.user.findMany({ where: { role: 'delivery' } });
+          for (const u of deliveries) {
+            await prisma.notification.create({
+              data: {
+                id: uuidv4(),
+                user_id: u.id,
+                type: 'order_available_for_delivery',
+                order_id: orderId,
+                message: `Pedido #${newOrder.order_number} disponible`,
+              },
+            });
+          }
+        }
+      } catch (postProcErr) {
+        console.warn('Non-fatal error in order post-processing notifications/deductions:', postProcErr);
       }
     }
 
-    broadcastEvent('orders_changed', { order_id: orderId, action: 'create' });
+    const formattedOrder = formatOrder(newOrder);
+    broadcastEvent('orders_changed', { order_id: orderId, order: formattedOrder, action: 'create' });
     broadcastEvent('notifications_changed');
     if (!data.is_quote) broadcastEvent('flavors_changed');
 
-    res.json(formatOrder(newOrder));
+    res.json(formattedOrder);
   } catch (err: any) {
     console.error('Error creating order:', err);
     res.status(500).json({ detail: 'Error al crear pedido' });
@@ -1293,13 +3282,19 @@ app.patch('/api/orders/:order_id', requireRoles('admin', 'vendedor'), async (req
       if (data.lat !== undefined) updateData.lat = data.lat;
       if (data.lng !== undefined) updateData.lng = data.lng;
 
-      const fee = data.delivery_fee !== undefined ? parseFloat(data.delivery_fee || 0) : order.delivery_fee;
+      const rawFee = data.delivery_fee !== undefined ? parseFloat(data.delivery_fee || 0) : order.delivery_fee;
+      const fee = Math.round(rawFee * 10) / 10;
       updateData.delivery_fee = fee;
       updateData.total_usd = Math.round((order.items_total + fee) * 100) / 100;
     }
 
     if (data.scheduled_for !== undefined) updateData.scheduled_for = data.scheduled_for;
-    if (data.wait_for_notice !== undefined) updateData.wait_for_notice = Boolean(data.wait_for_notice);
+    const finalOrderType = data.order_type !== undefined ? data.order_type : order.order_type;
+    if (finalOrderType !== 'delivery') {
+      updateData.wait_for_notice = false;
+    } else if (data.wait_for_notice !== undefined) {
+      updateData.wait_for_notice = Boolean(data.wait_for_notice);
+    }
     if (data.notes !== undefined) updateData.notes = data.notes;
 
     if (data.customer_id && data.customer_id !== order.customer_id) {
@@ -1332,6 +3327,10 @@ app.patch('/api/orders/:order_id/toggle-wait-notice', requireRoles('admin', 'ven
     const order = await prisma.order.findUnique({ where: { id: order_id }, include: { items: true } });
     if (!order) {
       res.status(404).json({ detail: 'Pedido no encontrado' });
+      return;
+    }
+    if (order.order_type !== 'delivery') {
+      res.status(400).json({ detail: 'Esperar aviso solo aplica para pedidos de delivery' });
       return;
     }
     const nextState = req.body?.wait_for_notice !== undefined ? Boolean(req.body.wait_for_notice) : !order.wait_for_notice;
@@ -1422,7 +3421,7 @@ app.post('/api/orders/:order_id/assign-delivery', requireRoles('admin', 'vendedo
         user_id: delivery_id,
         type: 'new_order',
         order_id,
-        message: `Nuevo pedido asignado: ${order.order_number} - ${order.customer_name}`,
+        message: `Pedido #${order.order_number} asignado`,
       },
     });
 
@@ -1468,7 +3467,7 @@ app.post('/api/orders/:order_id/unassign-delivery', requireRoles('admin', 'vende
           user_id: u.id,
           type: 'order_released',
           order_id,
-          message: `${user.name} libero el pedido ${order.order_number} - disponible para tomar`,
+          message: `Pedido #${order.order_number} liberado`,
         },
       });
     }
@@ -1507,6 +3506,7 @@ app.delete('/api/orders/:order_id', requireRoles('admin', 'vendedor'), async (re
       }
     }
 
+    await prisma.orderItem.deleteMany({ where: { order_id } });
     await prisma.order.delete({ where: { id: order_id } });
     broadcastEvent('orders_changed', { order_id, action: 'delete' });
     broadcastEvent('flavors_changed');
@@ -1558,7 +3558,7 @@ app.patch('/api/orders/:order_id/status', authMiddleware, async (req: AuthReques
               user_id: u.id,
               type: 'order_delivered',
               order_id,
-              message: `El pedido ${order.order_number} (${order.customer_name}) ha sido entregado por ${user.name}`,
+              message: `Pedido #${order.order_number} entregado`,
             },
           });
         }
@@ -1576,7 +3576,7 @@ app.patch('/api/orders/:order_id/status', authMiddleware, async (req: AuthReques
               user_id: u.id,
               type: 'order_reverted',
               order_id,
-              message: `${user.name} revirtió el pedido ${order.order_number} (${order.customer_name}) a ${newStatus === 'en_camino' ? 'En Camino' : 'Pendiente'}`,
+              message: `Pedido #${order.order_number} revertido`,
             },
           });
         }
@@ -1607,14 +3607,24 @@ app.patch('/api/orders/:order_id/status', authMiddleware, async (req: AuthReques
       }
     }
 
-    await prisma.order.update({
+    const updatedOrder = await prisma.order.update({
       where: { id: order_id },
       data: updateData,
+      include: { items: true },
     });
 
-    broadcastEvent('orders_changed', { order_id, action: 'status_change', status: newStatus });
+    broadcastEvent('orders_changed', {
+      order_id,
+      action: 'status_change',
+      status: newStatus,
+      delivered_at: updateData.delivered_at,
+      updated_at: updatedOrder.updated_at,
+      route_polyline: updateData.route_polyline || updatedOrder.route_polyline,
+      route_origin_lat: updateData.route_origin_lat || updatedOrder.route_origin_lat,
+      route_origin_lng: updateData.route_origin_lng || updatedOrder.route_origin_lng,
+    });
     broadcastEvent('notifications_changed');
-    res.json({ message: 'Estado actualizado', status: newStatus });
+    res.json({ message: 'Estado actualizado', status: newStatus, order: updatedOrder });
   } catch (err: any) {
     console.error('Error updating order status:', err);
     res.status(500).json({ detail: 'Error al actualizar estado de pedido' });
@@ -1650,6 +3660,17 @@ app.get('/api/orders/heatmap', requireRoles('admin'), async (req: Request, res: 
 app.get('/api/settings', authMiddleware, async (req: Request, res: Response) => {
   try {
     const settings = await prisma.appSettings.findUnique({ where: { key: 'app_settings' } });
+    const ve = getVeDateTimeParts();
+    const currentMinutes = ve.hour * 60 + ve.minute;
+    const autoSchedule = settings?.tracking_auto_schedule ?? true;
+    const autoStart = settings?.tracking_auto_start || '13:00';
+    const autoEnd = settings?.tracking_auto_end || '21:15';
+    const [startH, startM] = autoStart.split(':').map((n: string) => parseInt(n, 10));
+    const [endH, endM] = autoEnd.split(':').map((n: string) => parseInt(n, 10));
+    const startMinutes = (isNaN(startH) ? 13 : startH) * 60 + (isNaN(startM) ? 0 : startM);
+    const endMinutes = (isNaN(endH) ? 21 : endH) * 60 + (isNaN(endM) ? 15 : endM);
+    const isInSchedule = currentMinutes >= startMinutes && currentMinutes < endMinutes;
+
     res.json(
       settings
         ? {
@@ -1666,6 +3687,12 @@ app.get('/api/settings', authMiddleware, async (req: Request, res: Response) => 
             secondary_color: settings.secondary_color || '#FBF7F0',
             app_title: settings.app_title || "Lubo's Tiramisú",
             app_subtitle: settings.app_subtitle || 'Gestión y Logística',
+            tracking_enabled: settings.tracking_enabled ?? true,
+            tracking_auto_schedule: autoSchedule,
+            tracking_auto_start: autoStart,
+            tracking_auto_end: autoEnd,
+            tracking_in_schedule: isInSchedule,
+            ve_current_time: ve.timeStr,
             updated_at: settings.updated_at ? settings.updated_at.toISOString() : undefined,
           }
         : {
@@ -1678,6 +3705,12 @@ app.get('/api/settings', authMiddleware, async (req: Request, res: Response) => 
             secondary_color: '#FBF7F0',
             app_title: "Lubo's Tiramisú",
             app_subtitle: 'Gestión y Logística',
+            tracking_enabled: true,
+            tracking_auto_schedule: true,
+            tracking_auto_start: '13:00',
+            tracking_auto_end: '21:15',
+            tracking_in_schedule: isInSchedule,
+            ve_current_time: ve.timeStr,
           }
     );
   } catch (err: any) {
@@ -1701,9 +3734,29 @@ app.put('/api/settings', requireRoles('admin'), async (req: Request, res: Respon
       secondary_color,
       app_title,
       app_subtitle,
+      tracking_enabled,
+      tracking_auto_schedule,
+      tracking_auto_start,
+      tracking_auto_end,
     } = req.body || {};
     const updateData: any = {};
 
+    if (tracking_enabled !== undefined) {
+      const boolVal = tracking_enabled === true || tracking_enabled === 'true';
+      updateData.tracking_enabled = boolVal;
+      setCachedTrackingEnabled(boolVal);
+      recordManualTrackingOverride(boolVal);
+    }
+    if (tracking_auto_schedule !== undefined) {
+      const boolVal = tracking_auto_schedule === true || tracking_auto_schedule === 'true';
+      updateData.tracking_auto_schedule = boolVal;
+    }
+    if (tracking_auto_start !== undefined) {
+      updateData.tracking_auto_start = String(tracking_auto_start).trim();
+    }
+    if (tracking_auto_end !== undefined) {
+      updateData.tracking_auto_end = String(tracking_auto_end).trim();
+    }
     if (exchange_rate_ves !== undefined) updateData.exchange_rate_ves = parseFloat(exchange_rate_ves);
     if (delivery_driver_pct !== undefined) updateData.delivery_driver_pct = parseFloat(delivery_driver_pct);
     if (logo_url !== undefined) updateData.logo_url = logo_url;
@@ -1749,11 +3802,26 @@ app.put('/api/settings', requireRoles('admin'), async (req: Request, res: Respon
         secondary_color: updateData.secondary_color ?? '#FBF7F0',
         app_title: updateData.app_title ?? "Lubo's Tiramisú",
         app_subtitle: updateData.app_subtitle ?? 'Gestión y Logística',
+        tracking_enabled: updateData.tracking_enabled ?? true,
+        tracking_auto_schedule: updateData.tracking_auto_schedule ?? true,
+        tracking_auto_start: updateData.tracking_auto_start ?? '13:00',
+        tracking_auto_end: updateData.tracking_auto_end ?? '21:15',
         ...updateData,
       },
     });
 
     broadcastEvent('settings_changed');
+
+    const ve = getVeDateTimeParts();
+    const currentMinutes = ve.hour * 60 + ve.minute;
+    const autoSchedule = settings.tracking_auto_schedule ?? true;
+    const autoStart = settings.tracking_auto_start || '13:00';
+    const autoEnd = settings.tracking_auto_end || '21:15';
+    const [startH, startM] = autoStart.split(':').map((n: string) => parseInt(n, 10));
+    const [endH, endM] = autoEnd.split(':').map((n: string) => parseInt(n, 10));
+    const startMinutes = (isNaN(startH) ? 13 : startH) * 60 + (isNaN(startM) ? 0 : startM);
+    const endMinutes = (isNaN(endH) ? 21 : endH) * 60 + (isNaN(endM) ? 15 : endM);
+    const isInSchedule = currentMinutes >= startMinutes && currentMinutes < endMinutes;
 
     res.json({
       key: settings.key,
@@ -1769,6 +3837,12 @@ app.put('/api/settings', requireRoles('admin'), async (req: Request, res: Respon
       secondary_color: settings.secondary_color || '#FBF7F0',
       app_title: settings.app_title || "Lubo's Tiramisú",
       app_subtitle: settings.app_subtitle || 'Gestión y Logística',
+      tracking_enabled: settings.tracking_enabled ?? true,
+      tracking_auto_schedule: autoSchedule,
+      tracking_auto_start: autoStart,
+      tracking_auto_end: autoEnd,
+      tracking_in_schedule: isInSchedule,
+      ve_current_time: ve.timeStr,
       updated_at: settings.updated_at ? settings.updated_at.toISOString() : undefined,
     });
   } catch (err: any) {
@@ -1852,19 +3926,767 @@ app.get('/api/public/stock', async (req: Request, res: Response) => {
   }
 });
 
+// ── ONLINE STORE & PUBLIC ORDERING HELPERS ──
+
+const receiptStore = new Map<string, {
+  id: string;
+  dataUrl: string;
+  customerName?: string;
+  amountUsd?: number;
+  paymentMethod?: string;
+  reference?: string;
+  createdAt: string;
+}>();
+
+function getVenezuelaSchedule() {
+  const now = new Date();
+  const caracasFormatter = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/Caracas',
+    hour12: false,
+    weekday: 'short',
+    hour: 'numeric',
+    minute: 'numeric',
+  });
+  const parts = caracasFormatter.formatToParts(now);
+  const map = Object.fromEntries(parts.map((p) => [p.type, p.value]));
+  const weekday = map.weekday;
+  const hour = parseInt(map.hour || '0', 10);
+  const minute = parseInt(map.minute || '0', 10);
+  const timeVal = hour + minute / 60;
+
+  // Tuesday to Sunday, 1:00 PM (13:00) to 9:00 PM (21:00)
+  const isWorkingDay = ['Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].includes(weekday);
+  const isOpenHours = timeVal >= 13.0 && timeVal < 21.0;
+  const isOpen = isWorkingDay && isOpenHours;
+
+  let statusText = '';
+  if (isOpen) {
+    statusText = 'Abierto hoy hasta las 9:00 PM';
+  } else if (weekday === 'Mon') {
+    statusText = 'Cerrado hoy lunes (abrimos mañana martes a la 1:00 PM)';
+  } else if (timeVal < 13.0) {
+    statusText = 'Cerrado por ahora (abrimos hoy a la 1:00 PM)';
+  } else {
+    statusText = 'Cerrado por hoy (abrimos mañana a la 1:00 PM)';
+  }
+
+  return {
+    isOpen,
+    statusText,
+    scheduleDescription: 'Martes a Domingo: 1:00 PM a 9:00 PM',
+    caracasTime: `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`,
+    weekday,
+  };
+}
+
+const FLAVOR_DESCRIPTIONS: Record<string, string> = {
+  'Clásico': 'El auténtico tiramisú italiano: bizcocho soletilla embebido en espresso recién extraído, crema mascarpone sedosa y cacao puro.',
+  'Cacao Denso': 'Para los amantes del chocolate: ganache de cacao venezolano oscuro, mascarpone artesanal y café suave.',
+  'Pistacho Cream': 'Auténtica pasta de pistacho tostado de Sicilia, suave crema de mascarpone y textura crocante inconfundible.',
+  'Nutella Crunch': 'Capas irresistibles de Nutella cremosa con crocante de avellanas tostadas y mascarpone artesanal.',
+  'Frutos Rojos': 'Contraste fresco y delicioso de coulis artesanal de fresas, moras y frambuesas con mascarpone italiano.',
+};
+
+const DEFAULT_FLAVOR_GALLERIES: Record<string, string[]> = {
+  'Clásico': [
+    'https://images.unsplash.com/photo-1571877227200-a0d98ea607e9?w=800&auto=format&fit=crop&q=80',
+    'https://images.unsplash.com/photo-1586040140372-024f2b9ca044?w=800&auto=format&fit=crop&q=80',
+  ],
+  'Cacao Denso': [
+    'https://images.unsplash.com/photo-1606313564200-e75d5e30476c?w=800&auto=format&fit=crop&q=80',
+    'https://images.unsplash.com/photo-1578985545062-69928b1d9587?w=800&auto=format&fit=crop&q=80',
+  ],
+  'Pistacho Cream': [
+    'https://images.unsplash.com/photo-1587314168485-3236d6710814?w=800&auto=format&fit=crop&q=80',
+    'https://images.unsplash.com/photo-1551024601-bec78aea704b?w=800&auto=format&fit=crop&q=80',
+  ],
+  'Nutella Crunch': [
+    'https://images.unsplash.com/photo-1541781774459-bb2af2f05b55?w=800&auto=format&fit=crop&q=80',
+    'https://images.unsplash.com/photo-1559620192-032c4bc4674e?w=800&auto=format&fit=crop&q=80',
+  ],
+  'Frutos Rojos': [
+    'https://images.unsplash.com/photo-1563729784474-d77dbb933a9e?w=800&auto=format&fit=crop&q=80',
+    'https://images.unsplash.com/photo-1488477181946-6428a0291777?w=800&auto=format&fit=crop&q=80',
+  ],
+};
+
+const SALES_WEB_CONFIG_FILE = path.join(process.cwd(), 'sales_web_config.json');
+
+const DEFAULT_SALES_BANNERS = [
+  {
+    id: 'banner_1',
+    title: 'Auténtico Tiramisú Italiano',
+    description: 'Elaborado a diario en Maracay con mascarpone artesanal, espresso recién extraído y cacao venezolano puro.',
+    image: 'https://images.unsplash.com/photo-1571877227200-a0d98ea607e9?w=1200&auto=format&fit=crop&q=80',
+    has_button: true,
+    button_text: 'Ver Porciones',
+    button_url: '#porciones',
+    active: true,
+  },
+  {
+    id: 'banner_2',
+    title: 'Delivery Rápido en Maracay',
+    description: 'Tu pedido llega fresco y listo para disfrutar, con cálculo de tarifa en vivo y seguimiento en tiempo real.',
+    image: 'https://images.unsplash.com/photo-1587314168485-3236d6710814?w=1200&auto=format&fit=crop&q=80',
+    has_button: true,
+    button_text: 'Hacer Pedido',
+    button_url: '#porciones',
+    active: true,
+  },
+  {
+    id: 'banner_3',
+    title: 'Momentos Especiales & Cumpleaños',
+    description: '¿Es para un regalo o cumpleaños? Incluimos velitas de cortesía y notas dedicatorias sin costo adicional.',
+    image: 'https://images.unsplash.com/photo-1541781774459-bb2af2f05b55?w=1200&auto=format&fit=crop&q=80',
+    has_button: true,
+    button_text: 'Pedir Ahora',
+    button_url: '#porciones',
+    active: true,
+  },
+];
+
+async function getPersistedSalesWebConfig(): Promise<Record<string, any>> {
+  try {
+    const settings = await prisma.appSettings.findUnique({
+      where: { key: 'app_settings' },
+      select: { sales_web_config: true },
+    });
+    if (settings?.sales_web_config && typeof settings.sales_web_config === 'object' && Object.keys(settings.sales_web_config).length > 0) {
+      return settings.sales_web_config as Record<string, any>;
+    }
+  } catch (err) {
+    console.warn('[SalesWebConfig] Fallback to file/memory:', err);
+  }
+
+  if (fs.existsSync(SALES_WEB_CONFIG_FILE)) {
+    try {
+      const data = JSON.parse(fs.readFileSync(SALES_WEB_CONFIG_FILE, 'utf-8'));
+      if (data && typeof data === 'object') return data;
+    } catch {}
+  }
+  return {};
+}
+
+async function savePersistedSalesWebConfig(config: Record<string, any>) {
+  try {
+    await prisma.appSettings.upsert({
+      where: { key: 'app_settings' },
+      update: { sales_web_config: config },
+      create: { key: 'app_settings', sales_web_config: config },
+    });
+  } catch (err) {
+    console.error('[SalesWebConfig] Error saving to PostgreSQL:', err);
+  }
+
+  try {
+    fs.writeFileSync(SALES_WEB_CONFIG_FILE, JSON.stringify(config, null, 2), 'utf-8');
+  } catch {}
+}
+
+app.get('/api/sales-web/config', async (_req: Request, res: Response) => {
+  try {
+    const data = await getPersistedSalesWebConfig();
+    if (!Array.isArray(data.__banners) && !Array.isArray(data.banners)) {
+      data.__banners = DEFAULT_SALES_BANNERS;
+    }
+    const banners = data.__banners || data.banners || DEFAULT_SALES_BANNERS;
+    return res.json({ success: true, config: data, banners });
+  } catch (err: any) {
+    res.json({ success: true, config: { __banners: DEFAULT_SALES_BANNERS }, banners: DEFAULT_SALES_BANNERS });
+  }
+});
+
+app.put('/api/sales-web/config', requireRoles('admin'), async (req: Request, res: Response) => {
+  try {
+    const { config, banners } = req.body || {};
+    if (typeof config === 'object' && config !== null) {
+      const existingData = await getPersistedSalesWebConfig();
+      const mergedConfig = { ...existingData, ...config };
+      if (Array.isArray(banners)) {
+        mergedConfig.__banners = banners;
+        mergedConfig.banners = banners;
+      } else if (!mergedConfig.__banners && existingData.__banners) {
+        mergedConfig.__banners = existingData.__banners;
+      }
+
+      await savePersistedSalesWebConfig(mergedConfig);
+      broadcastEvent('sales_web_updated', mergedConfig);
+      res.json({ success: true, config: mergedConfig, banners: mergedConfig.__banners || DEFAULT_SALES_BANNERS });
+    } else {
+      res.status(400).json({ detail: 'Configuración inválida' });
+    }
+  } catch (err: any) {
+    console.error('Error saving sales web config:', err);
+    res.status(500).json({ detail: 'Error al guardar configuración de web de ventas' });
+  }
+});
+
+// Dedicated Banners endpoints
+app.get('/api/sales-web/banners', async (_req: Request, res: Response) => {
+  try {
+    const data = await getPersistedSalesWebConfig();
+    const banners = data.__banners || data.banners || DEFAULT_SALES_BANNERS;
+    res.json({ success: true, banners });
+  } catch (err: any) {
+    res.json({ success: true, banners: DEFAULT_SALES_BANNERS });
+  }
+});
+
+app.put('/api/sales-web/banners', requireRoles('admin'), async (req: Request, res: Response) => {
+  try {
+    const { banners } = req.body || {};
+    if (!Array.isArray(banners)) {
+      res.status(400).json({ detail: 'Lista de banners inválida' });
+      return;
+    }
+    const data = await getPersistedSalesWebConfig();
+    data.__banners = banners;
+    data.banners = banners;
+    await savePersistedSalesWebConfig(data);
+    broadcastEvent('sales_web_updated', data);
+    res.json({ success: true, banners });
+  } catch (err: any) {
+    console.error('Error saving sales banners:', err);
+    res.status(500).json({ detail: 'Error al guardar banners' });
+  }
+});
+
+app.get('/api/public/banners', async (_req: Request, res: Response) => {
+  try {
+    const data = await getPersistedSalesWebConfig();
+    const rawBanners = data.__banners || data.banners || DEFAULT_SALES_BANNERS;
+    const activeBanners = Array.isArray(rawBanners)
+      ? rawBanners.filter((b: any) => b && b.active !== false)
+      : DEFAULT_SALES_BANNERS;
+    res.json({ success: true, banners: activeBanners });
+  } catch {
+    res.json({ success: true, banners: DEFAULT_SALES_BANNERS });
+  }
+});
+
+app.get('/api/public/store-info', async (req: Request, res: Response) => {
+  try {
+    const schedule = getVenezuelaSchedule();
+    const settings = await prisma.appSettings.findUnique({ where: { key: 'app_settings' } });
+    const exchangeRate = settings?.exchange_rate_ves || 36.5;
+    const centralPoint = {
+      lat: settings?.central_point_lat || 10.2469,
+      lng: settings?.central_point_lng || -67.5958,
+    };
+
+    const salesWebConfig = await getPersistedSalesWebConfig();
+
+    const flavors = await prisma.flavor.findMany({
+      where: { available: true },
+      orderBy: [{ sort_order: 'asc' }, { name: 'asc' }],
+    });
+
+    const enrichedFlavors = flavors
+      .filter((f) => {
+        const cfg = salesWebConfig[f.id] || salesWebConfig[f.name];
+        if (cfg && cfg.visible_on_web === false) return false;
+        return true;
+      })
+      .map((f) => {
+        const cfg = salesWebConfig[f.id] || salesWebConfig[f.name] || {};
+        const isUnlimited = !!f.stock_unlimited;
+        const stock = f.stock || 0;
+        const isLowStock = !isUnlimited && stock <= 3 && stock > 0;
+        const isSoldOut = !isUnlimited && stock <= 0;
+
+        const fallbackImages = DEFAULT_FLAVOR_GALLERIES[f.name] || (f.image ? [f.image] : ['https://images.unsplash.com/photo-1571877227200-a0d98ea607e9?w=800&auto=format&fit=crop&q=80']);
+        const images = Array.isArray(cfg.web_images) && cfg.web_images.length > 0
+          ? cfg.web_images
+          : fallbackImages;
+
+        return {
+          id: f.id,
+          name: cfg.web_title || f.name,
+          raw_name: f.name,
+          price_usd: f.price_usd,
+          price_ves: Math.round(f.price_usd * exchangeRate),
+          stock: isUnlimited ? null : stock,
+          stock_unlimited: isUnlimited,
+          is_low_stock: isLowStock,
+          is_sold_out: isSoldOut,
+          stock_badge: isLowStock ? `¡Últimas ${stock} unidades!` : (isSoldOut ? 'Agotado por hoy' : null),
+          description: cfg.web_description || f.description || FLAVOR_DESCRIPTIONS[f.name] || 'Delicioso tiramisú artesanal elaborado con ingredientes italianos de primera calidad.',
+          highlight_text: cfg.web_highlight || cfg.highlight_text || null,
+          web_highlight: cfg.web_highlight || cfg.highlight_text || null,
+          image: images[0],
+          images: images,
+          visible_on_web: cfg.visible_on_web !== false,
+        };
+      });
+
+    // Payment details from FinancialAccount or defaults
+    await ensureDefaultFinancialAccounts();
+    const accounts = await prisma.financialAccount.findMany({
+      where: { is_active: true },
+    });
+
+    const pagoMovilAcc = accounts.find((a) => a.type === 'banco_ves') || {
+      bank_name: 'Banesco (0134)',
+      account_number: '0412-4563406',
+      holder_id: 'V-19876543',
+      holder_name: "Lubo's Tiramisú C.A.",
+    };
+
+    const binanceAcc = accounts.find((a) => a.type === 'binance_usdt') || {
+      bank_name: 'Binance Pay',
+      account_number: '52189342',
+      holder_id: 'jhonnylubo9@gmail.com',
+      holder_name: 'Jhonny Lubo',
+    };
+
+    const rawBanners = salesWebConfig.__banners || salesWebConfig.banners || DEFAULT_SALES_BANNERS;
+    const activeBanners = Array.isArray(rawBanners)
+      ? rawBanners.filter((b: any) => b && b.active !== false)
+      : DEFAULT_SALES_BANNERS;
+
+    res.json({
+      schedule,
+      exchange_rate_ves: exchangeRate,
+      central_point: centralPoint,
+      banners: activeBanners,
+      whatsapp_phone: '584124563406',
+      whatsapp_display: '+58 412-4563406',
+      flavors: enrichedFlavors,
+      payment_methods: {
+        pago_movil: {
+          bank_name: pagoMovilAcc.bank_name || 'Banco Exterior (0115)',
+          phone: pagoMovilAcc.account_number || '04122079909',
+          id_number: pagoMovilAcc.holder_id || '26534588',
+          holder: '',
+        },
+        binance: {
+          pay_id: binanceAcc.account_number || '52189342',
+          email: binanceAcc.holder_id || 'jhonnylubo9@gmail.com',
+          holder: binanceAcc.holder_name || 'Jhonny Lubo',
+          currency: 'USDT',
+        },
+      },
+    });
+  } catch (err: any) {
+    console.error('Error in /api/public/store-info:', err);
+    res.status(500).json({ detail: 'Error al obtener información de la tienda' });
+  }
+});
+
+app.post('/api/public/receipt', async (req: Request, res: Response) => {
+  try {
+    const { image, customer_name, payment_method, reference, amount_usd } = req.body || {};
+    if (!image || typeof image !== 'string') {
+      res.status(400).json({ detail: 'Imagen requerida en base64' });
+      return;
+    }
+    const receiptId = 'rec_' + uuidv4().substring(0, 12);
+    const receiptData = {
+      id: receiptId,
+      dataUrl: image,
+      customerName: customer_name || 'Cliente',
+      amountUsd: typeof amount_usd === 'number' ? amount_usd : undefined,
+      paymentMethod: payment_method || 'Pago Móvil',
+      reference: reference || '',
+      createdAt: new Date().toISOString(),
+    };
+    receiptStore.set(receiptId, receiptData);
+
+    const protocol = req.headers['x-forwarded-proto'] || req.protocol || 'https';
+    const host = req.get('host') || 'localhost:3000';
+    const receiptUrl = `${protocol}://${host}/api/public/receipts/${receiptId}`;
+
+    res.json({
+      success: true,
+      receipt_id: receiptId,
+      receipt_url: receiptUrl,
+    });
+  } catch (err: any) {
+    console.error('Error uploading receipt:', err);
+    res.status(500).json({ detail: 'Error al procesar comprobante' });
+  }
+});
+
+app.get('/api/public/receipts/:id', async (req: Request, res: Response) => {
+  try {
+    const rec = receiptStore.get(req.params.id);
+    if (!rec) {
+      res.status(404).send(`
+        <!DOCTYPE html>
+        <html lang="es">
+        <head><meta charset="UTF-8"><title>Comprobante no encontrado - Lubo's Tiramisú</title>
+        <meta name="viewport" content="width=device-width, initial-scale=1.0">
+        <style>body{font-family:sans-serif;text-align:center;padding:50px;background:#FAF7F2;color:#501122;}</style>
+        </head>
+        <body>
+          <h2>Comprobante no encontrado o expirado</h2>
+          <p>Verifique el enlace o consulte directamente con Lubo's Tiramisú.</p>
+        </body>
+        </html>
+      `);
+      return;
+    }
+
+    if (req.query.raw === 'true') {
+      const matches = rec.dataUrl.match(/^data:([A-Za-z-+\/]+);base64,(.+)$/);
+      if (matches && matches.length === 3) {
+        const type = matches[1];
+        const buffer = Buffer.from(matches[2], 'base64');
+        res.setHeader('Content-Type', type);
+        res.send(buffer);
+        return;
+      }
+    }
+
+    res.send(`
+      <!DOCTYPE html>
+      <html lang="es">
+      <head>
+        <meta charset="UTF-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1.0">
+        <title>Comprobante de Pago - Lubo's Tiramisú</title>
+        <style>
+          * { box-sizing: border-box; margin: 0; padding: 0; }
+          body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #FAF7F2; color: #332427; display: flex; justify-content: center; align-items: center; min-height: 100vh; padding: 20px; }
+          .card { background: #FFFFFF; border-radius: 24px; box-shadow: 0 10px 30px rgba(80,17,34,0.08); max-width: 480px; width: 100%; border: 1px solid rgba(80,17,34,0.1); overflow: hidden; }
+          .header { background: #501122; color: white; padding: 20px; text-align: center; }
+          .header h1 { font-size: 1.3rem; letter-spacing: -0.5px; font-weight: 700; margin-bottom: 4px; }
+          .header p { font-size: 0.82rem; opacity: 0.85; }
+          .meta { padding: 14px 20px; background: #F6EFE9; border-bottom: 1px solid rgba(80,17,34,0.08); display: flex; justify-content: space-between; font-size: 0.85rem; }
+          .meta div strong { color: #501122; }
+          .img-container { padding: 20px; text-align: center; background: #FAFAFA; }
+          .img-container img { max-width: 100%; max-height: 70vh; border-radius: 14px; box-shadow: 0 4px 14px rgba(0,0,0,0.12); border: 1px solid #ECECEC; object-fit: contain; }
+          .footer { padding: 16px 20px; text-align: center; background: white; border-top: 1px solid rgba(80,17,34,0.08); }
+          .btn { display: inline-block; background: #25D366; color: white; text-decoration: none; padding: 10px 20px; border-radius: 50px; font-weight: 600; font-size: 0.88rem; box-shadow: 0 4px 12px rgba(37,211,102,0.3); }
+        </style>
+      </head>
+      <body>
+        <div class="card">
+          <div class="header">
+            <h1>Lubo's Tiramisú</h1>
+            <p>Comprobante de Pago de Cliente</p>
+          </div>
+          <div class="meta">
+            <div>Cliente: <strong>${rec.customerName || 'Cliente'}</strong></div>
+            <div>Método: <strong>${rec.paymentMethod || 'Pago Móvil'}</strong></div>
+          </div>
+          <div class="img-container">
+            <a href="${rec.dataUrl}" target="_blank" title="Clic para ampliar"><img src="${rec.dataUrl}" alt="Capture de pago"></a>
+          </div>
+          <div class="footer">
+            <a class="btn" href="https://wa.me/584124563406?text=${encodeURIComponent('Hola, estoy consultando el comprobante de ' + (rec.customerName || 'mi pedido'))}" target="_blank">💬 Contactar a Lubo's en WhatsApp</a>
+          </div>
+        </div>
+      </body>
+      </html>
+    `);
+  } catch (err: any) {
+    console.error('Error rendering receipt:', err);
+    res.status(500).send('Error');
+  }
+});
+
+app.post('/api/public/online-order', async (req: Request, res: Response) => {
+  try {
+    const data = req.body || {};
+    const {
+      customer_name,
+      customer_phone,
+      order_type = 'delivery',
+      delivery_address = '',
+      lat,
+      lng,
+      delivery_fee = 0,
+      items = [],
+      notes = '',
+      velitas = false,
+      receiver_name = '',
+      receiver_phone = '',
+      payment_method = 'pago_movil',
+      payment_bank = '',
+      payment_reference = '',
+      receipt_id = '',
+      receipt_url = '',
+    } = data;
+
+    if (!customer_name || !customer_name.trim()) {
+      res.status(400).json({ detail: 'Nombre y apellido requeridos' });
+      return;
+    }
+    if (!items || items.length === 0) {
+      res.status(400).json({ detail: 'Debe agregar al menos un tiramisú al pedido' });
+      return;
+    }
+
+    const cleanPhone = (customer_phone || '').replace(/[^0-9+]/g, '');
+    if (!cleanPhone || cleanPhone.length < 8) {
+      res.status(400).json({ detail: 'Número de teléfono celular válido requerido' });
+      return;
+    }
+
+    // Find or create customer
+    let existingCustomer = await prisma.customer.findFirst({
+      where: {
+        OR: [
+          { phone: cleanPhone },
+          { phone: cleanPhone.startsWith('+58') ? '0' + cleanPhone.slice(3) : '+58' + cleanPhone.replace(/^0/, '') },
+        ],
+      },
+    });
+
+    const isNewCustomer = !existingCustomer;
+    let customer = existingCustomer;
+
+    if (!customer) {
+      const nextNum = await getNextCustomerNumber();
+      customer = await prisma.customer.create({
+        data: {
+          id: uuidv4(),
+          customer_number: nextNum,
+          name: customer_name.trim(),
+          phone: cleanPhone,
+          order_count: 1,
+        },
+      });
+    } else {
+      await prisma.customer.update({
+        where: { id: customer.id },
+        data: {
+          order_count: customer.order_count + 1,
+          name: customer_name.trim() || customer.name,
+        },
+      });
+    }
+
+    const isDelivery = order_type === 'delivery';
+    const itemsTotal = items.reduce((sum: number, i: any) => sum + (i.quantity || 0) * (i.price_usd || 0), 0);
+    const fee = isDelivery ? Math.round(parseFloat(String(delivery_fee || 0)) * 10) / 10 : 0;
+    const totalUsd = Math.round((itemsTotal + fee) * 100) / 100;
+    const orderId = uuidv4();
+    const orderNumber = `WEB-${orderId.substring(0, 8).toUpperCase()}`;
+
+    let addressToStore = isDelivery ? (delivery_address || '') : 'Retiro en Tienda (Pickup)';
+    if (isDelivery && lat && lng && !addressToStore.includes('http')) {
+      addressToStore = `${addressToStore} (https://www.google.com/maps/?q=${lat},${lng})`.trim();
+    }
+
+    const paymentLabel = payment_method === 'binance' ? 'Binance Pay' : 'Pago Móvil';
+    const structuredNotes = [
+      `[PEDIDO EN LÍNEA - ${paymentLabel.toUpperCase()}]`,
+      payment_bank ? `Banco emisor: ${payment_bank}` : '',
+      payment_reference ? `Ref (últimos 4): ${payment_reference}` : '',
+      isNewCustomer ? `Cliente: Nuevo cliente sumándose a la BD` : `Cliente: Registrado previamente (${existingCustomer?.name}, ${existingCustomer?.order_count} pedidos)`,
+      receipt_url ? `Capture de pago: ${receipt_url}` : '',
+      notes ? `Nota cliente: ${notes}` : '',
+    ].filter(Boolean).join('\n');
+
+    const quoteDesc = `ONLINE_ORDER|BANK:${payment_bank || ''}|REF:${payment_reference || ''}|STATUS:${isNewCustomer ? 'NEW_CUSTOMER' : 'EXISTING_CUSTOMER'}|PREV_ORDERS:${existingCustomer?.order_count || 0}`;
+
+    const newOrder = await prisma.order.create({
+      data: {
+        id: orderId,
+        order_number: orderNumber,
+        customer_id: customer.id,
+        customer_name: customer_name.trim(),
+        customer_phone: cleanPhone,
+        customer_gender: customer.gender || null,
+        order_type: isDelivery ? 'delivery' : 'pickup',
+        delivery_address: addressToStore,
+        lat: isDelivery && typeof lat === 'number' ? lat : null,
+        lng: isDelivery && typeof lng === 'number' ? lng : null,
+        delivery_id: null,
+        delivery_name: isDelivery ? null : 'Pickup en tienda',
+        delivery_fee: fee,
+        status: 'sin_pagar', // For admin review in "Pedidos" tab
+        quote_description: quoteDesc,
+        is_quote: false,
+        scheduled_for: null,
+        wait_for_notice: false,
+        total_usd: totalUsd,
+        items_total: itemsTotal,
+        notes: structuredNotes,
+        velitas: Boolean(velitas),
+        receiver_name: receiver_name ? receiver_name.trim() : null,
+        receiver_phone: receiver_phone ? receiver_phone.trim() : null,
+        created_by: 'public_online',
+        created_by_name: 'Cliente Web (En Línea)',
+        paid_at: null,
+        items: {
+          create: items.map((i: any) => ({
+            id: uuidv4(),
+            flavor_id: i.flavor_id,
+            flavor_name: i.flavor_name,
+            quantity: i.quantity,
+            price_usd: i.price_usd,
+          })),
+        },
+      },
+      include: { items: true },
+    });
+
+    // Deduct flavor stock
+    for (const item of items) {
+      const flavor = await prisma.flavor.findUnique({ where: { id: item.flavor_id } });
+      if (flavor && !flavor.stock_unlimited && flavor.stock >= item.quantity) {
+        await prisma.flavor.update({
+          where: { id: item.flavor_id },
+          data: { stock: Math.max(0, flavor.stock - item.quantity) },
+        });
+      }
+    }
+
+    // Create notification for admin
+    await prisma.notification.create({
+      data: {
+        id: uuidv4(),
+        user_id: 'admin',
+        type: 'online_order',
+        order_id: newOrder.id,
+        message: `Nuevo pedido online #${orderNumber} (${customer_name.trim()})`,
+        read: false,
+      },
+    }).catch(() => {});
+
+    // Broadcast SSE to all open dashboards
+    broadcastEvent('orders_changed', { order_id: newOrder.id, action: 'create', is_online: true });
+    broadcastEvent('new_online_order', {
+      order_id: newOrder.id,
+      order_number: newOrder.order_number,
+      customer_name: newOrder.customer_name,
+      customer_phone: newOrder.customer_phone,
+      total_usd: newOrder.total_usd,
+      payment_bank: payment_bank || null,
+      payment_reference: payment_reference || null,
+      is_new_customer: isNewCustomer,
+    });
+
+    // Build WhatsApp message text
+    const itemsSummary = items.map((i: any) => `• ${i.flavor_name} x${i.quantity}`).join('\n');
+    const settings = await prisma.appSettings.findUnique({ where: { key: 'app_settings' } });
+    const bcvRate = settings?.exchange_rate_ves || 36.5;
+    const totalVes = Math.round(totalUsd * bcvRate);
+
+    let waText = `¡Hola Lubo's! Mi nombre es ${customer_name.trim()}.\n`;
+    waText += `Ya realicé mi pedido #${orderNumber} en línea.\n\n`;
+    waText += `🍰 Sabores seleccionados:\n${itemsSummary}\n\n`;
+    waText += `📍 Tipo: ${isDelivery ? 'Delivery' : 'Pickup en tienda'}\n`;
+    if (isDelivery && delivery_address) {
+      waText += `Dirección: ${delivery_address}\n`;
+    }
+    if (velitas) {
+      waText += `🕯️ Velitas para cumpleaños: Sí\n`;
+    }
+    if (receiver_name) {
+      waText += `🎁 Recibe: ${receiver_name} (${receiver_phone})\n`;
+    }
+    const cleanTotalUsd = totalUsd % 1 === 0 ? totalUsd : (totalUsd.toFixed(2).endsWith('0') ? totalUsd.toFixed(1) : totalUsd.toFixed(2));
+    waText += `\n💰 Total: $${cleanTotalUsd} (${totalVes.toLocaleString('es-VE')} Bs)\n`;
+    waText += `💳 Método: ${paymentLabel}\n`;
+    if (payment_bank) {
+      waText += `🏦 Banco emisor: ${payment_bank}\n`;
+    }
+    if (payment_reference) {
+      waText += `🔢 Ref (últimos 4): ${payment_reference}\n`;
+    }
+
+    const officialPhone = '584124563406';
+    const whatsappUrl = `https://wa.me/${officialPhone}?text=${encodeURIComponent(waText)}`;
+
+    res.json({
+      success: true,
+      order: newOrder,
+      order_number: orderNumber,
+      order_id: newOrder.id,
+      customer_name: customer_name.trim(),
+      total_usd: totalUsd,
+      total_ves: totalVes,
+      whatsapp_url: whatsappUrl,
+      whatsapp_message: waText,
+      is_new_customer: isNewCustomer,
+      existing_customer: existingCustomer,
+    });
+  } catch (err: any) {
+    console.error('Error creating online order:', err);
+    res.status(500).json({ detail: 'Error al crear pedido en línea: ' + (err.message || err) });
+  }
+});
+
+// Endpoint to assign / link order to a specific customer or merge customer history
+app.post('/api/orders/:id/assign-customer', authMiddleware, async (req: AuthRequest, res: Response) => {
+  try {
+    const { id } = req.params;
+    const { customer_id, update_customer_name } = req.body || {};
+    if (!customer_id) {
+      res.status(400).json({ detail: 'customer_id requerido' });
+      return;
+    }
+    const customer = await prisma.customer.findUnique({ where: { id: customer_id } });
+    if (!customer) {
+      res.status(404).json({ detail: 'Cliente no encontrado en base de datos' });
+      return;
+    }
+    
+    const targetOrder = await prisma.order.findUnique({ where: { id } });
+    if (!targetOrder) {
+      res.status(404).json({ detail: 'Pedido no encontrado' });
+      return;
+    }
+
+    const updatedOrder = await prisma.order.update({
+      where: { id },
+      data: {
+        customer_id: customer.id,
+        customer_name: update_customer_name ? customer.name : targetOrder.customer_name,
+        customer_phone: customer.phone,
+      },
+      include: { items: true },
+    });
+
+    // Update customer's order count if not already counted
+    if (targetOrder.customer_id !== customer.id) {
+      await prisma.customer.update({
+        where: { id: customer.id },
+        data: {
+          order_count: customer.order_count + 1,
+        },
+      });
+    }
+
+    broadcastEvent('orders_changed', { order_id: updatedOrder.id, action: 'update', self: true });
+    res.json({ success: true, order: updatedOrder, customer });
+  } catch (err: any) {
+    console.error('Error assigning customer to order:', err);
+    res.status(500).json({ detail: 'Error al vincular cliente' });
+  }
+});
+
 app.get('/api/bcv-rate', authMiddleware, async (req: Request, res: Response) => {
   try {
-    console.log('[API/BCV-RATE] Manual request received, fetching live rate...');
-    const liveRate = await fetchLiveBcvRate();
-    if (liveRate && liveRate > 0) {
-      const settings = await prisma.appSettings.upsert({
+    const isCachedOnly = req.query.cached === 'true';
+    if (isCachedOnly) {
+      const settings = await prisma.appSettings.findUnique({ where: { key: 'app_settings' } });
+      const rate = settings?.exchange_rate_ves || 36.5;
+      return res.json({ rate, tomorrowRate: scheduledNextDayBcvRate, source: 'cached', updated: false });
+    }
+
+    console.log('[API/BCV-RATE] Manual request received, resolving live rate for current date...');
+    const result = await resolveCurrentBcvRate();
+    if (result && result.activeRate > 0) {
+      const liveRate = result.activeRate;
+      await prisma.appSettings.upsert({
         where: { key: 'app_settings' },
         update: { exchange_rate_ves: liveRate },
         create: { key: 'app_settings', exchange_rate_ves: liveRate, delivery_driver_pct: 85.0 }
       });
-      console.log(`[API/BCV-RATE] Database successfully updated to live rate: ${liveRate}`);
+      console.log(`[API/BCV-RATE] Database successfully updated to active rate: ${liveRate} (${result.reason})`);
       broadcastEvent('settings_changed');
-      res.json({ rate: liveRate, source: 'bcv_official', updated: true });
+      res.json({ 
+        rate: liveRate, 
+        tomorrowRate: result.tomorrowRate, 
+        reason: result.reason, 
+        source: 'bcv_official', 
+        updated: true 
+      });
     } else {
       // Fallback to currently stored rate
       const settings = await prisma.appSettings.findUnique({ where: { key: 'app_settings' } });
@@ -1881,7 +4703,9 @@ app.get('/api/bcv-rate', authMiddleware, async (req: Request, res: Response) => 
 
 app.get('/api/finance/daily', requireRoles('admin'), async (req: Request, res: Response) => {
   try {
-    const dateStr = (req.query.date as string) || new Date().toISOString().substring(0, 10);
+    const todayVe = getVeDateStr(new Date());
+    const startDateStr = (req.query.startDate as string) || (req.query.date as string) || todayVe;
+    const endDateStr = (req.query.endDate as string) || (req.query.date as string) || startDateStr;
 
     const dbDrivers = await prisma.user.findMany({ where: { role: { in: ['repartidor', 'delivery'] } } });
 
@@ -1892,8 +4716,8 @@ app.get('/api/finance/daily', requireRoles('admin'), async (req: Request, res: R
 
     const salesOrders = allOrders.filter((o) => {
       if (o.status === 'cancelado' || o.status === 'cotizacion' || o.status === 'sin_pagar') return false;
-      const dt = (o.paid_at || o.created_at).toISOString().substring(0, 10);
-      return dt === dateStr;
+      const dt = getVeDateStr(o.paid_at || o.created_at);
+      return dt >= startDateStr && dt <= endDateStr;
     });
 
     const revenueTotal = salesOrders.reduce((sum, o) => sum + (o.total_usd || 0), 0);
@@ -1912,10 +4736,22 @@ app.get('/api/finance/daily', requireRoles('admin'), async (req: Request, res: R
       });
     });
 
+    const isNonDriverName = (n?: string | null) => {
+      if (!n) return true;
+      const clean = cleanName(n);
+      return (
+        clean.includes('venta') ||
+        clean.includes('tienda') ||
+        clean.includes('pickup') ||
+        clean.includes('retiro') ||
+        clean.includes('sin delivery')
+      );
+    };
+
     const deliveredToday = allOrders.filter((o) => {
-      if (o.status !== 'entregado' || o.order_type === 'pickup') return false;
-      const dt = (o.delivered_at || o.created_at).toISOString().substring(0, 10);
-      return dt === dateStr;
+      if (o.status !== 'entregado' || o.order_type === 'pickup' || o.order_type === 'tienda') return false;
+      const dt = getVeDateStr(o.delivered_at || o.updated_at || o.created_at);
+      return dt >= startDateStr && dt <= endDateStr;
     });
 
     // Drivers breakdown
@@ -1935,33 +4771,47 @@ app.get('/api/finance/daily', requireRoles('admin'), async (req: Request, res: R
     let pendingUnassignedAmount = 0;
     let pendingUnassignedCount = 0;
 
+    const pct = await getDeliveryDriverPct();
+    const factor = pct / 100;
+
     // Delivered orders today
     deliveredToday.forEach((o) => {
+      if (o.order_type === 'pickup' || o.order_type === 'tienda') return;
+
       let driverKey = o.delivery_id;
-      if (!driverKey && o.delivery_name) {
-        const match = dbDrivers.find((d) => d.name.toLowerCase() === o.delivery_name!.toLowerCase());
+      if (!driverKey && o.delivery_name && !isNonDriverName(o.delivery_name)) {
+        const match = dbDrivers.find((d) => cleanName(d.name) === cleanName(o.delivery_name));
         if (match) driverKey = match.id;
       }
+
+      const driverEarned = Math.round(((o.delivery_fee || 0) * factor) * 100) / 100;
 
       const orderItemData = {
         id: o.id,
         order_number: o.order_number,
         customer_name: o.customer_name,
-        delivery_fee: o.delivery_fee || 0,
-        delivered_at: o.delivered_at || o.created_at,
+        delivery_fee: driverEarned,
+        delivered_at: o.delivered_at || o.updated_at || o.created_at,
         items: (o.items || []).map((it) => ({ quantity: it.quantity, flavor_name: it.flavor_name })),
       };
 
       if (driverKey && driverMap.has(driverKey)) {
         const d = driverMap.get(driverKey)!;
-        d.earned += o.delivery_fee || 0;
+        d.earned += driverEarned;
         d.delivered_count += 1;
         d.orders.push(orderItemData);
-      } else if (o.delivery_name) {
-        const dKey = o.delivery_name;
-        if (!driverMap.has(dKey)) {
-          driverMap.set(dKey, {
-            id: dKey,
+      } else if (o.delivery_name && !isNonDriverName(o.delivery_name)) {
+        let existingKey: string | null = null;
+        for (const [k, v] of driverMap.entries()) {
+          if (cleanName(v.name) === cleanName(o.delivery_name)) {
+            existingKey = k;
+            break;
+          }
+        }
+        if (!existingKey) {
+          existingKey = o.delivery_name;
+          driverMap.set(existingKey, {
+            id: existingKey,
             name: o.delivery_name,
             earned: 0,
             delivered_count: 0,
@@ -1970,8 +4820,8 @@ app.get('/api/finance/daily', requireRoles('admin'), async (req: Request, res: R
             orders: [],
           });
         }
-        const d = driverMap.get(dKey)!;
-        d.earned += o.delivery_fee || 0;
+        const d = driverMap.get(existingKey)!;
+        d.earned += driverEarned;
         d.delivered_count += 1;
         d.orders.push(orderItemData);
       }
@@ -1979,43 +4829,72 @@ app.get('/api/finance/daily', requireRoles('admin'), async (req: Request, res: R
 
     // Pending orders on dateStr
     const pendingOrders = allOrders.filter((o) => {
-      if (o.status === 'cancelado' || o.status === 'entregado' || o.status === 'cotizacion' || o.order_type === 'pickup') return false;
-      const dt = o.created_at.toISOString().substring(0, 10);
-      return dt === dateStr;
+      if (o.status === 'cancelado' || o.status === 'entregado' || o.status === 'cotizacion' || o.order_type === 'pickup' || o.order_type === 'tienda') return false;
+      const dt = getVeDateStr(o.created_at);
+      return dt >= startDateStr && dt <= endDateStr;
     });
 
     pendingOrders.forEach((o) => {
       let driverKey = o.delivery_id;
-      if (!driverKey && o.delivery_name) {
-        const match = dbDrivers.find((d) => d.name.toLowerCase() === o.delivery_name!.toLowerCase());
+      if (!driverKey && o.delivery_name && !isNonDriverName(o.delivery_name)) {
+        const match = dbDrivers.find((d) => cleanName(d.name) === cleanName(o.delivery_name));
         if (match) driverKey = match.id;
       }
 
+      const driverPendingFee = Math.round(((o.delivery_fee || 0) * factor) * 100) / 100;
+
       if (driverKey && driverMap.has(driverKey)) {
         const d = driverMap.get(driverKey)!;
-        d.pending_amount += o.delivery_fee || 0;
+        d.pending_amount += driverPendingFee;
         d.pending_count += 1;
+      } else if (o.delivery_name && !isNonDriverName(o.delivery_name)) {
+        let existingKey: string | null = null;
+        for (const [k, v] of driverMap.entries()) {
+          if (cleanName(v.name) === cleanName(o.delivery_name)) {
+            existingKey = k;
+            break;
+          }
+        }
+        if (existingKey) {
+          const d = driverMap.get(existingKey)!;
+          d.pending_amount += driverPendingFee;
+          d.pending_count += 1;
+        } else {
+          pendingUnassignedAmount += driverPendingFee;
+          pendingUnassignedCount += 1;
+        }
       } else {
-        pendingUnassignedAmount += o.delivery_fee || 0;
+        pendingUnassignedAmount += driverPendingFee;
         pendingUnassignedCount += 1;
       }
     });
 
+    const activeDrivers = Array.from(driverMap.values())
+      .map((d) => ({
+        ...d,
+        earned: Math.round(d.earned * 100) / 100,
+        pending_amount: Math.round(d.pending_amount * 100) / 100,
+      }))
+      .filter((d) => d.delivered_count > 0 || d.pending_count > 0);
+
+    const workingDriversCount = activeDrivers.filter((d) => d.delivered_count > 0).length;
+    const totalDriverEarnings = activeDrivers.reduce((s, d) => s + d.earned, 0);
+    const avgEarningsPerDriver = workingDriversCount > 0 ? Math.round((totalDriverEarnings / workingDriversCount) * 100) / 100 : 0;
+
     res.json({
-      date: dateStr,
+      date: startDateStr === endDateStr ? startDateStr : `${startDateStr} a ${endDateStr}`,
+      startDate: startDateStr,
+      endDate: endDateStr,
       totals: {
         revenue_total: Math.round(revenueTotal * 100) / 100,
         revenue_products: Math.round(revenueProducts * 100) / 100,
         revenue_delivery: Math.round(revenueDelivery * 100) / 100,
+        total_driver_earnings: Math.round(totalDriverEarnings * 100) / 100,
+        working_drivers_count: workingDriversCount,
+        avg_driver_earnings: avgEarningsPerDriver,
       },
       flavors: Array.from(flavorMap.values()).map((f) => ({ ...f, revenue: Math.round(f.revenue * 100) / 100 })),
-      deliveries: Array.from(driverMap.values())
-        .map((d) => ({
-          ...d,
-          earned: Math.round(d.earned * 100) / 100,
-          pending_amount: Math.round(d.pending_amount * 100) / 100,
-        }))
-        .filter((d) => d.delivered_count > 0 || d.pending_count > 0),
+      deliveries: activeDrivers,
       pending_unassigned: {
         amount: Math.round(pendingUnassignedAmount * 100) / 100,
         count: pendingUnassignedCount,
@@ -2023,12 +4902,860 @@ app.get('/api/finance/daily', requireRoles('admin'), async (req: Request, res: R
       summary_orders: {
         paid_today: salesOrders.length,
         delivered_today: deliveredToday.length,
-        cancelled_today: allOrders.filter((o) => o.status === 'cancelado' && o.created_at.toISOString().substring(0, 10) === dateStr).length,
+        cancelled_today: allOrders.filter((o) => o.status === 'cancelado' && getVeDateStr(o.created_at) >= startDateStr && getVeDateStr(o.created_at) <= endDateStr).length,
       },
     });
   } catch (err: any) {
     console.error('Error getting daily finance:', err);
     res.status(500).json({ detail: 'Error al obtener finanzas diarias' });
+  }
+});
+
+// ── 7.1 FINANCIAL ACCOUNTS & MOVEMENTS (ADMIN ONLY) ──
+
+// Helper to seed initial accounts if empty
+async function ensureDefaultFinancialAccounts() {
+  const count = await prisma.financialAccount.count();
+  if (count === 0) {
+    await prisma.financialAccount.createMany({
+      data: [
+        { name: "Lubo's Banesco", type: 'banco_ves', currency: 'VES', initial_balance: 0, bank_name: 'Banesco', color: '#004F9F', is_revenue_destination: false },
+        { name: 'Pago Móvil Mercantil', type: 'banco_ves', currency: 'VES', initial_balance: 0, bank_name: 'Mercantil', color: '#002D72', is_revenue_destination: false },
+        { name: 'Jhonny Binance USDT', type: 'binance_usdt', currency: 'USDT', initial_balance: 0, bank_name: 'Binance P2P', color: '#F3BA2F', is_revenue_destination: true },
+        { name: 'Efectivo USD (Caja)', type: 'efectivo_usd', currency: 'USD', initial_balance: 0, bank_name: 'Efectivo Dólares', color: '#3F634A', is_revenue_destination: false },
+        { name: 'Efectivo Bolívares', type: 'efectivo_ves', currency: 'VES', initial_balance: 0, bank_name: 'Efectivo Bs', color: '#501122', is_revenue_destination: false },
+      ],
+    });
+  } else {
+    // Ensure at least one account is designated as revenue destination
+    const revAccount = await prisma.financialAccount.findFirst({ where: { is_revenue_destination: true, is_active: true } });
+    if (!revAccount) {
+      const firstAcc = await prisma.financialAccount.findFirst({ where: { is_active: true }, orderBy: { created_at: 'asc' } });
+      if (firstAcc) {
+        await prisma.financialAccount.update({
+          where: { id: firstAcc.id },
+          data: { is_revenue_destination: true },
+        });
+      }
+    }
+  }
+}
+
+// GET /api/finance/accounts - List all active accounts with calculated real-time balances
+app.get('/api/finance/accounts', requireRoles('admin'), async (req: Request, res: Response) => {
+  try {
+    await ensureDefaultFinancialAccounts();
+    const accounts = await prisma.financialAccount.findMany({
+      where: { is_active: true },
+      orderBy: [{ is_revenue_destination: 'desc' }, { created_at: 'asc' }],
+    });
+
+    const movements = await prisma.financialMovement.findMany({
+      orderBy: { movement_date: 'asc' },
+    });
+
+    // Calculate balances
+    const accountsWithBalance = accounts.map((acc) => {
+      let balance = acc.initial_balance || 0;
+      const isVes = acc.currency === 'VES';
+
+      movements.forEach((m) => {
+        // Outflow from this account
+        if (m.origin_account_id === acc.id) {
+          if (m.type === 'gasto' || m.type === 'transformar' || m.type === 'ajuste_salida') {
+            const outAmt = isVes ? (m.amount_ves || (m.amount_usd || 0) * (m.exchange_rate || 1)) : (m.amount_usd || 0);
+            balance -= outAmt;
+          }
+        }
+        // Inflow to this account
+        if (m.dest_account_id === acc.id) {
+          if (m.type === 'transformar' || m.type === 'ingreso_extra' || m.type === 'ajuste_entrada') {
+            const inAmt = isVes ? (m.amount_ves || (m.amount_usd || 0) * (m.exchange_rate || 1)) : (m.amount_usd || 0);
+            balance += inAmt;
+          }
+        }
+      });
+
+      return {
+        ...acc,
+        current_balance: Math.round(balance * 100) / 100,
+      };
+    });
+
+    res.json(accountsWithBalance);
+  } catch (err: any) {
+    console.error('Error fetching financial accounts:', err);
+    res.status(500).json({ detail: 'Error al obtener cuentas financieras' });
+  }
+});
+
+// POST /api/finance/accounts - Create a new account
+app.post('/api/finance/accounts', requireRoles('admin'), async (req: Request, res: Response) => {
+  try {
+    const { name, type, currency, initial_balance, account_number, bank_name, holder_name, holder_id, color, is_revenue_destination } = req.body;
+    if (!name || !name.trim()) {
+      return res.status(400).json({ detail: 'El nombre de la cuenta es requerido' });
+    }
+
+    if (is_revenue_destination) {
+      await prisma.financialAccount.updateMany({
+        data: { is_revenue_destination: false },
+      });
+    }
+
+    const created = await prisma.financialAccount.create({
+      data: {
+        name: name.trim(),
+        type: type || 'banco_ves',
+        currency: currency || (type === 'binance_usdt' ? 'USDT' : type === 'efectivo_usd' || type === 'zelle_usd' ? 'USD' : 'VES'),
+        initial_balance: parseFloat(initial_balance) || 0,
+        account_number: account_number ? account_number.trim() : null,
+        bank_name: bank_name ? bank_name.trim() : null,
+        holder_name: holder_name ? holder_name.trim() : null,
+        holder_id: holder_id ? holder_id.trim() : null,
+        color: color || '#501122',
+        is_revenue_destination: !!is_revenue_destination,
+        is_active: true,
+      },
+    });
+
+    res.status(201).json(created);
+  } catch (err: any) {
+    console.error('Error creating financial account:', err);
+    res.status(500).json({ detail: 'Error al crear cuenta financiera' });
+  }
+});
+
+// PUT /api/finance/accounts/:id - Update an account
+app.put('/api/finance/accounts/:id', requireRoles('admin'), async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    const { name, type, currency, initial_balance, account_number, bank_name, holder_name, holder_id, color, is_active, is_revenue_destination } = req.body;
+
+    if (is_revenue_destination) {
+      await prisma.financialAccount.updateMany({
+        data: { is_revenue_destination: false },
+      });
+    }
+
+    const updated = await prisma.financialAccount.update({
+      where: { id },
+      data: {
+        name: name !== undefined ? name.trim() : undefined,
+        type: type !== undefined ? type : undefined,
+        currency: currency !== undefined ? currency : undefined,
+        initial_balance: initial_balance !== undefined ? parseFloat(initial_balance) || 0 : undefined,
+        account_number: account_number !== undefined ? account_number.trim() : undefined,
+        bank_name: bank_name !== undefined ? bank_name.trim() : undefined,
+        holder_name: holder_name !== undefined ? holder_name.trim() : undefined,
+        holder_id: holder_id !== undefined ? holder_id.trim() : undefined,
+        color: color !== undefined ? color : undefined,
+        is_active: is_active !== undefined ? is_active : undefined,
+        is_revenue_destination: is_revenue_destination !== undefined ? !!is_revenue_destination : undefined,
+      },
+    });
+
+    res.json(updated);
+  } catch (err: any) {
+    console.error('Error updating financial account:', err);
+    res.status(500).json({ detail: 'Error al actualizar cuenta financiera' });
+  }
+});
+
+// PUT /api/finance/accounts/:id/set-revenue-destination - Set primary revenue destination account
+app.put('/api/finance/accounts/:id/set-revenue-destination', requireRoles('admin'), async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+
+    const target = await prisma.financialAccount.findUnique({ where: { id } });
+    if (!target) {
+      return res.status(404).json({ detail: 'Cuenta no encontrada' });
+    }
+
+    // Unset all other accounts
+    await prisma.financialAccount.updateMany({
+      data: { is_revenue_destination: false },
+    });
+
+    // Set this account as primary revenue destination
+    const updated = await prisma.financialAccount.update({
+      where: { id },
+      data: { is_revenue_destination: true, is_active: true },
+    });
+
+    res.json(updated);
+  } catch (err: any) {
+    console.error('Error setting revenue destination account:', err);
+    res.status(500).json({ detail: 'Error al establecer billetera de ganancias' });
+  }
+});
+
+// DELETE /api/finance/accounts/:id - Delete financial account
+app.delete('/api/finance/accounts/:id', requireRoles('admin'), async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+
+    // Disconnect any associated movements so foreign key checks don't block deletion
+    await prisma.financialMovement.updateMany({
+      where: { origin_account_id: id },
+      data: { origin_account_id: null },
+    });
+    await prisma.financialMovement.updateMany({
+      where: { dest_account_id: id },
+      data: { dest_account_id: null },
+    });
+
+    await prisma.financialAccount.delete({ where: { id } });
+    res.json({ message: 'Cuenta eliminada exitosamente' });
+  } catch (err: any) {
+    console.error('Error deleting financial account:', err);
+    res.status(500).json({ detail: 'Error al eliminar cuenta financiera' });
+  }
+});
+
+// ── 7.2 PROVEEDORES (SUPPLIERS) CRUD & STATS (ADMIN ONLY) ──
+
+// GET /api/finance/suppliers - List all suppliers with stats (supports optional startDate and endDate)
+app.get('/api/finance/suppliers', requireRoles('admin'), async (req: Request, res: Response) => {
+  try {
+    const { startDate, endDate } = req.query;
+    const movementWhere: any = {};
+
+    if (startDate || endDate) {
+      movementWhere.movement_date = {};
+      if (startDate) {
+        const { startUtc } = getVeStartAndEndUtc(startDate as string);
+        movementWhere.movement_date.gte = startUtc;
+      }
+      if (endDate) {
+        const { endUtc } = getVeStartAndEndUtc(endDate as string);
+        movementWhere.movement_date.lte = endUtc;
+      }
+    }
+
+    const suppliers = await prisma.financialSupplier.findMany({
+      where: { is_active: true },
+      orderBy: { name: 'asc' },
+      include: {
+        movements: {
+          where: Object.keys(movementWhere).length > 0 ? movementWhere : undefined,
+          orderBy: { movement_date: 'desc' },
+          select: {
+            id: true,
+            amount_usd: true,
+            amount_ves: true,
+            movement_date: true,
+            concept: true,
+            category: true,
+          },
+        },
+      },
+    });
+
+    const formatted = suppliers.map((sup) => {
+      const totalPaidUsd = sup.movements.reduce((sum, m) => sum + (m.amount_usd || 0), 0);
+      const totalPaidVes = sup.movements.reduce((sum, m) => sum + (m.amount_ves || 0), 0);
+      const lastPayment = sup.movements.length > 0 ? sup.movements[0].movement_date : null;
+
+      return {
+        id: sup.id,
+        name: sup.name,
+        category: sup.category || 'materia_prima',
+        phone: sup.phone,
+        rif_ci: sup.rif_ci,
+        bank_info: sup.bank_info,
+        notes: sup.notes,
+        total_paid_usd: Math.round(totalPaidUsd * 100) / 100,
+        total_paid_ves: Math.round(totalPaidVes * 100) / 100,
+        payments_count: sup.movements.length,
+        last_payment_date: lastPayment,
+        recent_movements: sup.movements.slice(0, 10),
+      };
+    });
+
+    res.json(formatted);
+  } catch (err: any) {
+    console.error('Error fetching suppliers:', err);
+    res.status(500).json({ detail: 'Error al obtener proveedores' });
+  }
+});
+
+// POST /api/finance/suppliers - Create supplier
+app.post('/api/finance/suppliers', requireRoles('admin'), async (req: Request, res: Response) => {
+  try {
+    const { name, category, phone, rif_ci, bank_info, notes } = req.body;
+    if (!name || !name.trim()) {
+      return res.status(400).json({ detail: 'El nombre del proveedor es obligatorio' });
+    }
+
+    const created = await prisma.financialSupplier.create({
+      data: {
+        name: name.trim(),
+        category: category || 'materia_prima',
+        phone: phone ? phone.trim() : null,
+        rif_ci: rif_ci ? rif_ci.trim() : null,
+        bank_info: bank_info ? bank_info.trim() : null,
+        notes: notes ? notes.trim() : null,
+        is_active: true,
+      },
+    });
+
+    res.status(201).json(created);
+  } catch (err: any) {
+    console.error('Error creating supplier:', err);
+    res.status(500).json({ detail: 'Error al registrar proveedor' });
+  }
+});
+
+// PUT /api/finance/suppliers/:id - Update supplier
+app.put('/api/finance/suppliers/:id', requireRoles('admin'), async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    const { name, category, phone, rif_ci, bank_info, notes } = req.body;
+
+    const updated = await prisma.financialSupplier.update({
+      where: { id },
+      data: {
+        name: name !== undefined ? name.trim() : undefined,
+        category: category !== undefined ? category : undefined,
+        phone: phone !== undefined ? phone.trim() : undefined,
+        rif_ci: rif_ci !== undefined ? rif_ci.trim() : undefined,
+        bank_info: bank_info !== undefined ? bank_info.trim() : undefined,
+        notes: notes !== undefined ? notes.trim() : undefined,
+      },
+    });
+
+    res.json(updated);
+  } catch (err: any) {
+    console.error('Error updating supplier:', err);
+    res.status(500).json({ detail: 'Error al actualizar proveedor' });
+  }
+});
+
+// DELETE /api/finance/suppliers/:id - Delete supplier
+app.delete('/api/finance/suppliers/:id', requireRoles('admin'), async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    await prisma.financialMovement.updateMany({
+      where: { supplier_id: id },
+      data: { supplier_id: null },
+    });
+    await prisma.financialSupplier.delete({ where: { id } });
+    res.json({ message: 'Proveedor eliminado' });
+  } catch (err: any) {
+    console.error('Error deleting supplier:', err);
+    res.status(500).json({ detail: 'Error al eliminar proveedor' });
+  }
+});
+
+// ── 7.2.1 NÓMINA & EQUIPO (TEAM MEMBERS PAYROLL) (ADMIN ONLY) ──
+
+// GET /api/finance/team-payroll - List all team members with payroll stats and payment history
+app.get('/api/finance/team-payroll', requireRoles('admin'), async (req: Request, res: Response) => {
+  try {
+    const { startDate, endDate } = req.query;
+    const movementWhere: any = {
+      category: 'nomina',
+    };
+
+    if (startDate || endDate) {
+      movementWhere.movement_date = {};
+      if (startDate) {
+        const { startUtc } = getVeStartAndEndUtc(startDate as string);
+        movementWhere.movement_date.gte = startUtc;
+      }
+      if (endDate) {
+        const { endUtc } = getVeStartAndEndUtc(endDate as string);
+        movementWhere.movement_date.lte = endUtc;
+      }
+    }
+
+    // 1. Get all system users
+    const users = await prisma.user.findMany({
+      orderBy: [{ role: 'asc' }, { name: 'asc' }],
+    });
+
+    // 2. Get all nomina/team movements for the period
+    const nominaMovements = await prisma.financialMovement.findMany({
+      where: {
+        type: 'gasto',
+        ...movementWhere,
+        OR: [
+          { category: 'nomina' },
+          { category: 'delivery_empresa' },
+          { money_register: 'repartidores' },
+        ],
+      },
+      orderBy: { movement_date: 'desc' },
+      include: {
+        origin_account: true,
+      },
+    });
+
+    // Group movements by team member name or reference
+    const formatted = users.map((u) => {
+      const uNameLower = u.name.trim().toLowerCase();
+      const userMovements = nominaMovements.filter((m) => {
+        const recip = (m.recipient_name || '').trim().toLowerCase();
+        const concept = (m.concept || '').trim().toLowerCase();
+        return recip === uNameLower || concept.includes(uNameLower);
+      });
+
+      const totalPaidUsd = userMovements.reduce((sum, m) => sum + (m.amount_usd || 0), 0);
+      const totalPaidVes = userMovements.reduce((sum, m) => sum + (m.amount_ves || 0), 0);
+      const lastPayment = userMovements.length > 0 ? userMovements[0].movement_date : null;
+
+      // Extract bank info from photo_data_url or color or notes if stored, or allow flexible fields
+      return {
+        id: u.id,
+        name: u.name,
+        username: u.username,
+        role: u.role,
+        color: u.color,
+        photo_data_url: u.photo_data_url,
+        phone: u.phone || null,
+        rif_ci: u.rif_ci || null,
+        bank_info: u.bank_info || null,
+        total_paid_usd: Math.round(totalPaidUsd * 100) / 100,
+        total_paid_ves: Math.round(totalPaidVes * 100) / 100,
+        payments_count: userMovements.length,
+        last_payment_date: lastPayment,
+        recent_movements: userMovements.slice(0, 10),
+      };
+    });
+
+    res.json(formatted);
+  } catch (err: any) {
+    console.error('Error fetching team payroll:', err);
+    res.status(500).json({ detail: 'Error al obtener nómina del equipo' });
+  }
+});
+
+// PUT /api/finance/team-payroll/:user_id/pago-movil - Update team member's Pago Móvil info
+app.put('/api/finance/team-payroll/:user_id/pago-movil', requireRoles('admin'), async (req: Request, res: Response) => {
+  try {
+    const { user_id } = req.params;
+    const { bank, rif_ci, phone, bank_info } = req.body || {};
+
+    const existing = await prisma.user.findUnique({ where: { id: user_id } });
+    if (!existing) {
+      res.status(404).json({ detail: 'Miembro del equipo no encontrado' });
+      return;
+    }
+
+    // bank_info can be passed directly or constructed as JSON or string
+    const finalBank = bank !== undefined ? (bank || '').trim() : '';
+    const finalRif = rif_ci !== undefined ? (rif_ci || '').trim() : '';
+    const finalPhone = phone !== undefined ? (phone || '').trim() : '';
+
+    let finalBankInfo = bank_info !== undefined ? bank_info : JSON.stringify({
+      bank: finalBank,
+      rif_ci: finalRif,
+      phone: finalPhone,
+    });
+
+    const updated = await prisma.user.update({
+      where: { id: user_id },
+      data: {
+        phone: finalPhone || null,
+        rif_ci: finalRif || null,
+        bank_info: finalBankInfo,
+      },
+    });
+
+    res.json({
+      id: updated.id,
+      name: updated.name,
+      phone: updated.phone,
+      rif_ci: updated.rif_ci,
+      bank_info: updated.bank_info,
+      message: 'Datos de Pago Móvil actualizados',
+    });
+  } catch (err: any) {
+    console.error('Error updating team member pago movil:', err);
+    res.status(500).json({ detail: 'Error al actualizar datos de pago móvil' });
+  }
+});
+
+// GET /api/finance/movements - List movements with flexible filters
+app.get('/api/finance/movements', requireRoles('admin'), async (req: Request, res: Response) => {
+  try {
+    const { startDate, endDate, type, category, accountId, supplierId, moneyRegister, q } = req.query;
+    const where: any = {};
+
+    if (startDate || endDate) {
+      where.movement_date = {};
+      if (startDate) {
+        const { startUtc } = getVeStartAndEndUtc(startDate as string);
+        where.movement_date.gte = startUtc;
+      }
+      if (endDate) {
+        const { endUtc } = getVeStartAndEndUtc(endDate as string);
+        where.movement_date.lte = endUtc;
+      }
+    }
+
+    if (type && type !== 'all') {
+      where.type = type;
+    }
+
+    if (category && category !== 'all') {
+      where.category = category;
+    }
+
+    if (accountId && accountId !== 'all') {
+      where.OR = [{ origin_account_id: accountId as string }, { dest_account_id: accountId as string }];
+    }
+
+    if (supplierId && supplierId !== 'all') {
+      where.supplier_id = supplierId as string;
+    }
+
+    if (moneyRegister && moneyRegister !== 'all') {
+      where.money_register = moneyRegister as string;
+    }
+
+    if (q) {
+      const searchStr = (q as string).trim();
+      where.AND = [
+        ...(where.AND || []),
+        {
+          OR: [
+            { concept: { contains: searchStr, mode: 'insensitive' } },
+            { recipient_name: { contains: searchStr, mode: 'insensitive' } },
+            { reference: { contains: searchStr, mode: 'insensitive' } },
+            { notes: { contains: searchStr, mode: 'insensitive' } },
+            { supplier: { name: { contains: searchStr, mode: 'insensitive' } } },
+          ],
+        },
+      ];
+    }
+
+    const movements = await prisma.financialMovement.findMany({
+      where,
+      include: {
+        origin_account: true,
+        dest_account: true,
+        supplier: true,
+      },
+      orderBy: { movement_date: 'desc' },
+      take: 200,
+    });
+
+    res.json(movements);
+  } catch (err: any) {
+    console.error('Error fetching financial movements:', err);
+    res.status(500).json({ detail: 'Error al obtener movimientos financieros' });
+  }
+});
+
+// POST /api/finance/movements - Record a new movement (Gasto, Transformar / Cambio de Divisa, Ingreso Extra)
+app.post('/api/finance/movements', requireRoles('admin'), async (req: Request, res: Response) => {
+  try {
+    const {
+      type,
+      category,
+      concept,
+      amount_usd,
+      amount_ves,
+      exchange_rate,
+      rate_type,
+      origin_account_id,
+      dest_account_id,
+      supplier_id,
+      recipient_name,
+      reference,
+      notes,
+      movement_date,
+      money_register,
+    } = req.body;
+
+    if (!type) {
+      return res.status(400).json({ detail: 'El tipo de movimiento es requerido' });
+    }
+
+    let resolvedRecipient = recipient_name ? recipient_name.trim() : null;
+    let resolvedSupplierId = supplier_id || null;
+
+    if (resolvedSupplierId) {
+      const sup = await prisma.financialSupplier.findUnique({ where: { id: resolvedSupplierId } });
+      if (sup && !resolvedRecipient) {
+        resolvedRecipient = sup.name;
+      }
+    }
+
+    let resolvedConcept = concept && concept.trim() ? concept.trim() : '';
+    if (!resolvedConcept) {
+      if (resolvedRecipient) {
+        resolvedConcept = `Pago a ${resolvedRecipient}`;
+      } else if (category) {
+        const catLabels: Record<string, string> = {
+          materia_prima: 'Compra de Materia Prima',
+          nomina: 'Pago de Nómina',
+          gastos_empresa: 'Gasto Operativo de Empresa',
+          delivery_empresa: 'Logística / Delivery Empresa',
+          servicios: 'Pago de Servicios',
+          empaques: 'Compra de Empaques',
+          otros: 'Gasto General',
+        };
+        resolvedConcept = catLabels[category] || 'Gasto Operativo';
+      } else {
+        resolvedConcept = type === 'transformar' ? 'Cambio de Divisa' : 'Movimiento Financiero';
+      }
+    }
+
+    const parsedUsd = amount_usd ? parseFloat(amount_usd) : 0;
+    const parsedVes = amount_ves ? parseFloat(amount_ves) : 0;
+    const parsedRate = exchange_rate ? parseFloat(exchange_rate) : null;
+
+    let finalDate = new Date();
+    if (movement_date) {
+      if (movement_date.length === 10) {
+        const { startUtc } = getVeStartAndEndUtc(movement_date);
+        finalDate = new Date(startUtc.getTime() + 12 * 3600 * 1000);
+      } else {
+        finalDate = new Date(movement_date);
+      }
+    }
+
+    const userObj = (req as any).user;
+
+    const created = await prisma.financialMovement.create({
+      data: {
+        type,
+        category: category || null,
+        concept: resolvedConcept,
+        amount_usd: isNaN(parsedUsd) ? 0 : parsedUsd,
+        amount_ves: isNaN(parsedVes) ? 0 : parsedVes,
+        exchange_rate: parsedRate && !isNaN(parsedRate) ? parsedRate : null,
+        rate_type: rate_type || 'manual',
+        origin_account_id: origin_account_id || null,
+        dest_account_id: dest_account_id || null,
+        supplier_id: resolvedSupplierId,
+        recipient_name: resolvedRecipient,
+        reference: reference ? reference.trim() : null,
+        money_register: money_register || (category === 'delivery_empresa' ? 'delivery' : 'negocio'),
+        notes: notes ? notes.trim() : null,
+        movement_date: finalDate,
+        created_by_id: userObj?.id || null,
+        created_by_name: userObj?.name || 'Administrador',
+      },
+      include: {
+        origin_account: true,
+        dest_account: true,
+        supplier: true,
+      },
+    });
+
+    res.status(201).json(created);
+  } catch (err: any) {
+    console.error('Error creating financial movement:', err);
+    res.status(500).json({ detail: 'Error al registrar movimiento financiero' });
+  }
+});
+
+// DELETE /api/finance/movements/:id - Delete a movement
+app.delete('/api/finance/movements/:id', requireRoles('admin'), async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    await prisma.financialMovement.delete({ where: { id } });
+    res.json({ message: 'Movimiento eliminado exitosamente' });
+  } catch (err: any) {
+    console.error('Error deleting financial movement:', err);
+    res.status(500).json({ detail: 'Error al eliminar movimiento financiero' });
+  }
+});
+
+// GET /api/finance/overview - Comprehensive financial control and breakdown
+app.get('/api/finance/overview', requireRoles('admin'), async (req: Request, res: Response) => {
+  try {
+    const todayVe = getVeDateStr(new Date());
+    const startDateStr = (req.query.startDate as string) || todayVe.substring(0, 7) + '-01'; // Default 1st day of current month
+    const endDateStr = (req.query.endDate as string) || todayVe;
+
+    const { startUtc } = getVeStartAndEndUtc(startDateStr);
+    const { endUtc } = getVeStartAndEndUtc(endDateStr);
+
+    const appSettings = await prisma.appSettings.findUnique({ where: { key: 'app_settings' } });
+    const currentRate = appSettings?.exchange_rate_ves || 36.5;
+    const driverPct = appSettings?.delivery_driver_pct !== undefined && appSettings?.delivery_driver_pct !== null ? appSettings.delivery_driver_pct : 85.0;
+    const companyDeliveryPct = Math.max(0, 100 - driverPct); // e.g. 15%
+
+    // 1. Fetch sales orders within range
+    const ordersInRange = await prisma.order.findMany({
+      where: {
+        is_quote: false,
+        created_at: { gte: startUtc, lte: endUtc },
+      },
+      include: { items: true },
+    });
+
+    const paidOrders = ordersInRange.filter((o) => o.status !== 'cancelado' && o.status !== 'cotizacion' && o.status !== 'sin_pagar');
+    const revenueTotal = paidOrders.reduce((s, o) => s + (o.total_usd || 0), 0);
+    const revenueDelivery = paidOrders.reduce((s, o) => s + (o.delivery_fee || 0), 0);
+    const revenueProducts = revenueTotal - revenueDelivery;
+
+    // Company's share from delivery
+    const companyDeliveryProfit = Math.round(((revenueDelivery * companyDeliveryPct) / 100) * 100) / 100;
+    const driversDeliveryTotal = Math.round(((revenueDelivery * driverPct) / 100) * 100) / 100;
+
+    // 2. Fetch financial movements within range
+    const movementsInRange = await prisma.financialMovement.findMany({
+      where: {
+        movement_date: { gte: startUtc, lte: endUtc },
+      },
+      include: {
+        origin_account: true,
+        dest_account: true,
+      },
+      orderBy: { movement_date: 'desc' },
+    });
+
+    // Expenses breakdown by category
+    const expenseCategories: Record<string, { label: string; amount_usd: number; amount_ves: number; count: number; color: string }> = {
+      materia_prima: { label: 'Materia Prima e Insumos', amount_usd: 0, amount_ves: 0, count: 0, color: '#3F634A' },
+      nomina: { label: 'Nómina y Sueldos', amount_usd: 0, amount_ves: 0, count: 0, color: '#4285F4' },
+      gastos_empresa: { label: 'Gastos de Empresa', amount_usd: 0, amount_ves: 0, count: 0, color: '#C27A29' },
+      delivery_empresa: { label: 'Delivery y Logística', amount_usd: 0, amount_ves: 0, count: 0, color: '#E3742F' },
+      servicios: { label: 'Servicios y Alquiler', amount_usd: 0, amount_ves: 0, count: 0, color: '#9C27B0' },
+      empaques: { label: 'Empaques y Cajas', amount_usd: 0, amount_ves: 0, count: 0, color: '#501122' },
+      otros: { label: 'Otros Gastos', amount_usd: 0, amount_ves: 0, count: 0, color: '#78686C' },
+    };
+
+    let totalExpensesUsd = 0;
+    let totalExpensesVes = 0;
+    let totalExtraIncomeUsd = 0;
+    let totalExtraIncomeVes = 0;
+    let deliveryRegisterExpenses = 0;
+    let driversRegisterPaid = 0;
+
+    movementsInRange.forEach((m) => {
+      const rate = m.exchange_rate || currentRate;
+      let effectiveUsd = m.amount_usd || 0;
+      let effectiveVes = m.amount_ves || 0;
+
+      if (effectiveUsd === 0 && effectiveVes > 0 && rate > 0) {
+        effectiveUsd = Math.round((effectiveVes / rate) * 100) / 100;
+      }
+      if (effectiveVes === 0 && effectiveUsd > 0 && rate > 0) {
+        effectiveVes = Math.round(effectiveUsd * rate * 100) / 100;
+      }
+
+      if (m.type === 'gasto') {
+        if (m.money_register === 'delivery') {
+          deliveryRegisterExpenses += effectiveUsd;
+        } else if (m.money_register === 'repartidores') {
+          driversRegisterPaid += effectiveUsd;
+        }
+
+        const catKey = m.category || 'otros';
+        if (!expenseCategories[catKey]) {
+          const cleanLabel = catKey.replace(/_/g, ' ').replace(/\b\w/g, (l) => l.toUpperCase());
+          expenseCategories[catKey] = {
+            label: cleanLabel,
+            amount_usd: 0,
+            amount_ves: 0,
+            count: 0,
+            color: '#501122',
+          };
+        }
+
+        expenseCategories[catKey].amount_usd += effectiveUsd;
+        expenseCategories[catKey].amount_ves += effectiveVes;
+        expenseCategories[catKey].count += 1;
+
+        totalExpensesUsd += effectiveUsd;
+        totalExpensesVes += effectiveVes;
+      } else if (m.type === 'ingreso_extra') {
+        totalExtraIncomeUsd += effectiveUsd;
+        totalExtraIncomeVes += effectiveVes;
+      }
+    });
+
+    // Net profit calculation
+    // Total income generated for company = product sales + company's delivery margin + extra incomes
+    const totalCompanyIncomeUsd = revenueProducts + companyDeliveryProfit + totalExtraIncomeUsd;
+    const netProfitUsd = totalCompanyIncomeUsd - totalExpensesUsd;
+
+    // Accounts balances
+    await ensureDefaultFinancialAccounts();
+    const allAccounts = await prisma.financialAccount.findMany({ where: { is_active: true } });
+    const allMovements = await prisma.financialMovement.findMany();
+
+    const accountsSummary = allAccounts.map((acc) => {
+      let balance = acc.initial_balance || 0;
+      const isVes = acc.currency === 'VES';
+
+      allMovements.forEach((m) => {
+        if (m.origin_account_id === acc.id) {
+          if (m.type === 'gasto' || m.type === 'transformar' || m.type === 'ajuste_salida') {
+            const outAmt = isVes ? (m.amount_ves || (m.amount_usd || 0) * (m.exchange_rate || 1)) : (m.amount_usd || 0);
+            balance -= outAmt;
+          }
+        }
+        if (m.dest_account_id === acc.id) {
+          if (m.type === 'transformar' || m.type === 'ingreso_extra' || m.type === 'ajuste_entrada') {
+            const inAmt = isVes ? (m.amount_ves || (m.amount_usd || 0) * (m.exchange_rate || 1)) : (m.amount_usd || 0);
+            balance += inAmt;
+          }
+        }
+      });
+
+      return {
+        id: acc.id,
+        name: acc.name,
+        type: acc.type,
+        currency: acc.currency,
+        color: acc.color,
+        is_revenue_destination: acc.is_revenue_destination,
+        balance: Math.round(balance * 100) / 100,
+      };
+    });
+
+    const revenueDestinationAccount = accountsSummary.find((a) => a.is_revenue_destination) || accountsSummary[0] || null;
+
+    res.json({
+      period: {
+        startDate: startDateStr,
+        endDate: endDateStr,
+      },
+      revenue_destination_account: revenueDestinationAccount,
+      income: {
+        revenue_total: Math.round(revenueTotal * 100) / 100,
+        revenue_products: Math.round(revenueProducts * 100) / 100,
+        revenue_delivery: Math.round(revenueDelivery * 100) / 100,
+        company_delivery_profit: Math.round(companyDeliveryProfit * 100) / 100,
+        company_delivery_expenses: Math.round(deliveryRegisterExpenses * 100) / 100,
+        company_delivery_net: Math.round((companyDeliveryProfit - deliveryRegisterExpenses) * 100) / 100,
+        drivers_delivery_total: Math.round(driversDeliveryTotal * 100) / 100,
+        drivers_delivery_paid: Math.round(driversRegisterPaid * 100) / 100,
+        drivers_delivery_net: Math.round((driversDeliveryTotal - driversRegisterPaid) * 100) / 100,
+        company_delivery_pct: companyDeliveryPct,
+        driver_pct: driverPct,
+        extra_income_usd: Math.round(totalExtraIncomeUsd * 100) / 100,
+        extra_income_ves: Math.round(totalExtraIncomeVes * 100) / 100,
+        total_company_income_usd: Math.round(totalCompanyIncomeUsd * 100) / 100,
+      },
+      expenses: {
+        total_usd: Math.round(totalExpensesUsd * 100) / 100,
+        total_ves: Math.round(totalExpensesVes),
+        categories: Object.entries(expenseCategories).map(([key, data]) => ({
+          key,
+          ...data,
+          amount_usd: Math.round(data.amount_usd * 100) / 100,
+          amount_ves: Math.round(data.amount_ves),
+        })),
+      },
+      net_profit: {
+        usd: Math.round(netProfitUsd * 100) / 100,
+        ves: Math.round(netProfitUsd * currentRate),
+      },
+      accounts: accountsSummary,
+      recent_movements: movementsInRange.slice(0, 15),
+    });
+  } catch (err: any) {
+    console.error('Error fetching financial overview:', err);
+    res.status(500).json({ detail: 'Error al obtener resumen de finanzas' });
   }
 });
 
@@ -2073,6 +5800,37 @@ app.get('/api/dashboard/client-stats', requireRoles('admin', 'vendedor'), async 
     }));
 
     const repeat_customers = listWithCounts.filter((c) => (c.order_count || 0) > 1).length;
+    const unassigned_gender_count = listWithCounts.filter((c) => !c.gender || (c.gender !== 'M' && c.gender !== 'F')).length;
+
+    // Distribución acumulativa de clientes por pedidos: 1+, 2+, 3+, ..., 10+ y >10
+    const order_buckets: Record<string, number> = {
+      '1': 0,
+      '2': 0,
+      '3': 0,
+      '4': 0,
+      '5': 0,
+      '6': 0,
+      '7': 0,
+      '8': 0,
+      '9': 0,
+      '10': 0,
+      '10+': 0,
+    };
+
+    listWithCounts.forEach((c) => {
+      const cnt = c.order_count || 0;
+      if (cnt >= 1) order_buckets['1']++;
+      if (cnt >= 2) order_buckets['2']++;
+      if (cnt >= 3) order_buckets['3']++;
+      if (cnt >= 4) order_buckets['4']++;
+      if (cnt >= 5) order_buckets['5']++;
+      if (cnt >= 6) order_buckets['6']++;
+      if (cnt >= 7) order_buckets['7']++;
+      if (cnt >= 8) order_buckets['8']++;
+      if (cnt >= 9) order_buckets['9']++;
+      if (cnt >= 10) order_buckets['10']++;
+      if (cnt > 10) order_buckets['10+']++;
+    });
 
     if (q) {
       const qNormalized = normalizeText(q).trim();
@@ -2083,11 +5841,19 @@ app.get('/api/dashboard/client-stats', requireRoles('admin', 'vendedor'), async 
         const nameNorm = normalizeText(c.name);
         const phoneNorm = normalizeText(c.phone || '');
         const phoneDigits = (c.phone || '').replace(/[^0-9]/g, '');
+        const numStr = c.customer_number != null ? String(c.customer_number) : '';
 
         const matchesTokens = tokens.length > 0 && tokens.every(
-          (tok) => nameNorm.includes(tok) || phoneNorm.includes(tok)
+          (tok) => {
+            const rawTok = tok.replace(/^#/, '');
+            return (
+              nameNorm.includes(tok) ||
+              phoneNorm.includes(tok) ||
+              (numStr && (numStr === rawTok || numStr.includes(rawTok)))
+            );
+          }
         );
-        const matchesDigits = !!(digits && phoneDigits.includes(digits));
+        const matchesDigits = !!(digits && (phoneDigits.includes(digits) || (numStr && numStr.includes(digits))));
 
         return matchesTokens || matchesDigits;
       });
@@ -2101,9 +5867,11 @@ app.get('/api/dashboard/client-stats', requireRoles('admin', 'vendedor'), async 
     res.json({
       total_customers,
       repeat_customers,
+      unassigned_gender_count,
       active_in_period: total_customers,
       period_revenue: 0,
       period_orders: 0,
+      order_buckets,
       customers: topCustomers,
     });
   } catch (err: any) {
@@ -2114,21 +5882,21 @@ app.get('/api/dashboard/client-stats', requireRoles('admin', 'vendedor'), async 
 
 app.get('/api/dashboard/stats', requireRoles('admin', 'vendedor'), async (req: Request, res: Response) => {
   try {
-    const total_orders = await prisma.order.count();
+    const total_orders = await prisma.order.count({ where: { is_quote: false } });
     const total_customers = await prisma.customer.count();
-    const total_pending = await prisma.order.count({ where: { status: 'pendiente' } });
+    const total_pending = await prisma.order.count({ where: { is_quote: false, status: 'pendiente' } });
 
-    const deliveredOrders = await prisma.order.findMany({
-      where: { status: { not: 'cancelado' }, is_quote: false },
-      select: { total_usd: true },
+    const revAgg = await prisma.order.aggregate({
+      where: { status: { notIn: ['cancelado', 'cotizacion', 'sin_pagar'] }, is_quote: false },
+      _sum: { total_usd: true },
     });
-    const total_revenue_usd = deliveredOrders.reduce((sum, o) => sum + (o.total_usd || 0), 0);
+    const total_revenue_usd = Math.round((revAgg._sum.total_usd || 0) * 100) / 100;
 
     res.json({
       total_orders,
       total_customers,
       total_pending,
-      total_revenue_usd: Math.round(total_revenue_usd * 100) / 100,
+      total_revenue_usd,
       daily_stats: [],
     });
   } catch (err: any) {
@@ -2137,8 +5905,17 @@ app.get('/api/dashboard/stats', requireRoles('admin', 'vendedor'), async (req: R
   }
 });
 
+// In-memory cache for dashboard records to prevent repeated heavy aggregations
+let recordsCache: { data: any; expiresAt: number } | null = null;
+
 app.get('/api/dashboard/records', requireRoles('admin', 'vendedor'), async (req: Request, res: Response) => {
   try {
+    const now = Date.now();
+    if (recordsCache && recordsCache.expiresAt > now) {
+      res.json(recordsCache.data);
+      return;
+    }
+
     const orders = await prisma.order.findMany({
       where: {
         is_quote: false,
@@ -2152,16 +5929,14 @@ app.get('/api/dashboard/records', requireRoles('admin', 'vendedor'), async (req:
 
     orders.forEach((o) => {
       const dt = o.paid_at || o.created_at;
-      const veDt = new Date(dt.toLocaleString('en-US', { timeZone: 'America/Caracas' }));
-      const dStr = veDt.toISOString().substring(0, 10);
+      const dStr = getVeDateStr(dt);
       const mStr = dStr.substring(0, 7);
 
       daysMap[dStr] = (daysMap[dStr] || 0) + (o.total_usd || 0);
       monthsMap[mStr] = (monthsMap[mStr] || 0) + (o.total_usd || 0);
     });
 
-    const veNow = new Date(new Date().toLocaleString('en-US', { timeZone: 'America/Caracas' }));
-    const todayStr = `${veNow.getFullYear()}-${String(veNow.getMonth() + 1).padStart(2, '0')}-${String(veNow.getDate()).padStart(2, '0')}`;
+    const todayStr = getVeTodayStr();
     const currentMonthStr = todayStr.substring(0, 7);
 
     const todayRev = Math.round((daysMap[todayStr] || 0) * 100) / 100;
@@ -2199,7 +5974,7 @@ app.get('/api/dashboard/records', requireRoles('admin', 'vendedor'), async (req:
     const pastMaxMonthRecordName = !isFirstMonth ? formatMonthName(pastMonthsList[0].month) : formatMonthName(currentMonthStr);
     const monthlyBroken = !isFirstMonth ? currentMonthRev > pastMaxMonthRecord : false;
 
-    res.json({
+    const result = {
       today: {
         revenue: todayRev,
         record: pastMaxDayRecord,
@@ -2214,7 +5989,10 @@ app.get('/api/dashboard/records', requireRoles('admin', 'vendedor'), async (req:
         is_first_month: isFirstMonth,
       },
       top_days,
-    });
+    };
+
+    recordsCache = { data: result, expiresAt: now + 30000 };
+    res.json(result);
   } catch (err: any) {
     console.error('Error fetching records:', err);
     res.status(500).json({ detail: 'Error al obtener records' });
@@ -2225,16 +6003,8 @@ app.get('/api/dashboard/report', requireRoles('admin'), async (req: Request, res
   try {
     const { preset = 'today', date_from, date_to, status } = req.query as Record<string, string>;
 
-    const allOrders = await prisma.order.findMany({
-      include: { items: true },
-      orderBy: { created_at: 'asc' },
-    });
-    const allCustomers = await prisma.customer.findMany();
-    const dbDrivers = await prisma.user.findMany({ where: { role: { in: ['repartidor', 'delivery'] } } });
-
     // Calculate dates in America/Caracas timezone (VE)
-    const veNow = new Date(new Date().toLocaleString('en-US', { timeZone: 'America/Caracas' }));
-    const todayStr = `${veNow.getFullYear()}-${String(veNow.getMonth() + 1).padStart(2, '0')}-${String(veNow.getDate()).padStart(2, '0')}`;
+    const todayStr = getVeTodayStr();
 
     let startDateStr = '';
     let endDateStr = '';
@@ -2243,31 +6013,25 @@ app.get('/api/dashboard/report', requireRoles('admin'), async (req: Request, res
       startDateStr = todayStr;
       endDateStr = todayStr;
     } else if (preset === 'yesterday') {
-      const y = new Date(veNow);
-      y.setDate(y.getDate() - 1);
-      startDateStr = `${y.getFullYear()}-${String(y.getMonth() + 1).padStart(2, '0')}-${String(y.getDate()).padStart(2, '0')}`;
+      const [y, m, d] = todayStr.split('-').map(Number);
+      const dt = new Date(Date.UTC(y, m - 1, d - 1, 12, 0, 0));
+      startDateStr = `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, '0')}-${String(dt.getUTCDate()).padStart(2, '0')}`;
       endDateStr = startDateStr;
     } else if (preset === 'last7') {
-      const d = new Date(veNow);
-      d.setDate(d.getDate() - 6);
-      startDateStr = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+      const [y, m, d] = todayStr.split('-').map(Number);
+      const dt = new Date(Date.UTC(y, m - 1, d - 6, 12, 0, 0));
+      startDateStr = `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, '0')}-${String(dt.getUTCDate()).padStart(2, '0')}`;
       endDateStr = todayStr;
     } else if (preset === 'this_week') {
-      const d = new Date(veNow);
-      const day = d.getDay();
-      const diff = d.getDate() - day + (day === 0 ? -6 : 1);
-      const monday = new Date(d.setDate(diff));
-      startDateStr = `${monday.getFullYear()}-${String(monday.getMonth() + 1).padStart(2, '0')}-${String(monday.getDate()).padStart(2, '0')}`;
+      startDateStr = getVeMondayStr();
       endDateStr = todayStr;
     } else if (preset === 'last_week') {
-      const d = new Date(veNow);
-      const day = d.getDay();
-      const diffToMon = d.getDate() - day + (day === 0 ? -6 : 1) - 7;
-      const lastMon = new Date(d.setDate(diffToMon));
-      const lastSun = new Date(lastMon);
-      lastSun.setDate(lastSun.getDate() + 6);
-      startDateStr = `${lastMon.getFullYear()}-${String(lastMon.getMonth() + 1).padStart(2, '0')}-${String(lastMon.getDate()).padStart(2, '0')}`;
-      endDateStr = `${lastSun.getFullYear()}-${String(lastSun.getMonth() + 1).padStart(2, '0')}-${String(lastSun.getDate()).padStart(2, '0')}`;
+      const thisMonStr = getVeMondayStr();
+      const [y, m, d] = thisMonStr.split('-').map(Number);
+      const lastMon = new Date(Date.UTC(y, m - 1, d - 7, 12, 0, 0));
+      const lastSun = new Date(Date.UTC(y, m - 1, d - 1, 12, 0, 0));
+      startDateStr = `${lastMon.getUTCFullYear()}-${String(lastMon.getUTCMonth() + 1).padStart(2, '0')}-${String(lastMon.getUTCDate()).padStart(2, '0')}`;
+      endDateStr = `${lastSun.getUTCFullYear()}-${String(lastSun.getUTCMonth() + 1).padStart(2, '0')}-${String(lastSun.getUTCDate()).padStart(2, '0')}`;
     } else if (preset === 'this_month') {
       startDateStr = `${todayStr.substring(0, 7)}-01`;
       endDateStr = todayStr;
@@ -2276,7 +6040,7 @@ app.get('/api/dashboard/report', requireRoles('admin'), async (req: Request, res
       const prevMonth = month === 1 ? 12 : month - 1;
       const prevYear = month === 1 ? year - 1 : year;
       const pStr = `${prevYear}-${String(prevMonth).padStart(2, '0')}`;
-      const lastDayNum = new Date(prevYear, prevMonth, 0).getDate();
+      const lastDayNum = new Date(Date.UTC(prevYear, prevMonth, 0)).getUTCDate();
       startDateStr = `${pStr}-01`;
       endDateStr = `${pStr}-${String(lastDayNum).padStart(2, '0')}`;
     } else if (preset === 'custom' || date_from || date_to) {
@@ -2286,14 +6050,43 @@ app.get('/api/dashboard/report', requireRoles('admin'), async (req: Request, res
 
     const statusFilterList = status && status !== 'all' ? status.split(',') : null;
 
-    const filteredOrders = allOrders.filter((o) => {
-      if (o.is_quote) return false;
-      const dt = o.created_at.toISOString().substring(0, 10);
-      if (startDateStr && dt < startDateStr) return false;
-      if (endDateStr && dt > endDateStr) return false;
-      if (statusFilterList && !statusFilterList.includes(o.status)) return false;
-      return true;
-    });
+    const whereReport: any = { is_quote: false };
+    let periodStartUtc: Date | null = null;
+    let periodEndUtc: Date | null = null;
+
+    if (startDateStr || endDateStr) {
+      whereReport.created_at = {};
+      if (startDateStr) {
+        const { startUtc } = getVeStartAndEndUtc(startDateStr);
+        whereReport.created_at.gte = startUtc;
+        periodStartUtc = startUtc;
+      }
+      if (endDateStr) {
+        const { endUtc } = getVeStartAndEndUtc(endDateStr);
+        whereReport.created_at.lte = endUtc;
+        periodEndUtc = endUtc;
+      }
+    }
+    if (statusFilterList) {
+      whereReport.status = { in: statusFilterList };
+    }
+
+    const [filteredOrders, allHistoricalOrders, dbDrivers] = await Promise.all([
+      prisma.order.findMany({
+        where: whereReport,
+        include: { items: true },
+        orderBy: { created_at: 'asc' },
+      }),
+      prisma.order.findMany({
+        where: { status: { not: 'cancelado' }, is_quote: false },
+        select: { id: true, created_at: true, customer_id: true, customer_phone: true, customer_name: true, order_type: true },
+        orderBy: { created_at: 'asc' },
+      }),
+      prisma.user.findMany({
+        where: { role: { in: ['repartidor', 'delivery'] } },
+        select: { id: true, name: true }
+      }),
+    ]);
 
     const total_orders = filteredOrders.length;
     const paidOrders = filteredOrders.filter((o) => o.status !== 'cancelado');
@@ -2318,54 +6111,93 @@ app.get('/api/dashboard/report', requireRoles('admin'), async (req: Request, res
     const tienda_revenue = Math.round(tiendaOrders.reduce((sum, o) => sum + (o.total_usd || 0), 0) * 100) / 100;
     const delivery_orders_revenue = Math.round(deliveryOrders.reduce((sum, o) => sum + (o.total_usd || 0), 0) * 100) / 100;
 
-    // Customer counts and repeat calculation (> 1 paid order)
-    const phoneMap = new Map<string, string>();
-    allCustomers.forEach((c) => {
-      const pDigits = (c.phone || '').replace(/[^0-9]/g, '');
-      if (pDigits.length >= 7) {
-        phoneMap.set(pDigits.slice(-10), c.id);
+    // Helper to identify unique customer across orders
+    const getCustKey = (o: { customer_id?: string | null; customer_phone?: string | null; customer_name?: string | null; id: string }) => {
+      const rawPhone = (o.customer_phone || '').trim();
+      const rawName = (o.customer_name || '').trim();
+      if (o.customer_id) return `id_${o.customer_id}`;
+      if (rawPhone) return `phone_${rawPhone.replace(/[^0-9]/g, '')}`;
+      if (rawName) return `name_${rawName.toLowerCase()}`;
+      return `order_${o.id}`;
+    };
+
+    // Group all historical non-cancelled orders by customer key (excluding tienda walk-ins)
+    const customerHistoryMap = new Map<string, Array<Date>>();
+    allHistoricalOrders.forEach((o) => {
+      if (o.order_type === 'tienda') return;
+      const k = getCustKey(o);
+      const list = customerHistoryMap.get(k) || [];
+      list.push(new Date(o.created_at));
+      customerHistoryMap.set(k, list);
+    });
+
+    // Customers who bought in the FILTERED PERIOD (agenda contacts)
+    const periodCustomerMap = new Map<string, { name: string; phone: string }>();
+    paidOrders.forEach((o) => {
+      if (o.order_type === 'tienda') return;
+      const rawPhone = (o.customer_phone || '').trim();
+      const rawName = (o.customer_name || '').trim();
+      const key = getCustKey(o);
+
+      if (!periodCustomerMap.has(key)) {
+        periodCustomerMap.set(key, {
+          name: rawName || 'Cliente',
+          phone: rawPhone,
+        });
       }
     });
 
-    const countsMap = new Map<string, number>();
-    const allPaidOrders = allOrders.filter((o) => o.status !== 'cancelado' && !o.is_quote);
-    allPaidOrders.forEach((o) => {
-      let cId = o.customer_id;
-      if (!cId && o.customer_phone) {
-        const oDigits = o.customer_phone.replace(/[^0-9]/g, '');
-        if (oDigits.length >= 7) cId = phoneMap.get(oDigits.slice(-10)) || null;
-      }
-      if (cId) {
-        countsMap.set(cId, (countsMap.get(cId) || 0) + 1);
-      }
-    });
-
-    const unique_customers = allCustomers.length || 1;
+    const agenda_customers = periodCustomerMap.size;
+    const tienda_customers = tiendaOrders.length;
+    const total_buyers = agenda_customers + tienda_customers;
+    const unique_customers = total_buyers;
+    let new_customers = 0;
+    let repeat_customers = 0;
     let customers_1_order = 0;
     let customers_2_orders = 0;
     let customers_3_orders = 0;
     let customers_4_plus_orders = 0;
 
-    allCustomers.forEach((c) => {
-      const cnt = countsMap.get(c.id) || 0;
-      if (cnt === 1) customers_1_order++;
-      else if (cnt === 2) customers_2_orders++;
-      else if (cnt === 3) customers_3_orders++;
-      else if (cnt >= 4) customers_4_plus_orders++;
+    periodCustomerMap.forEach((custInfo, custKey) => {
+      const history = customerHistoryMap.get(custKey) || [];
+
+      // Count orders prior to the start of this period
+      const priorCount = periodStartUtc
+        ? history.filter((d) => d < periodStartUtc!).length
+        : 0;
+
+      // Count orders up to the end of this period
+      const cumulativeCount = periodEndUtc
+        ? history.filter((d) => d <= periodEndUtc!).length
+        : history.length;
+
+      // Classification: New if 0 prior orders, Repeat if >0 prior orders
+      if (priorCount === 0) {
+        new_customers++;
+      } else {
+        repeat_customers++;
+      }
+
+      // Cumulative order count distribution at the end of this period
+      if (cumulativeCount === 1) customers_1_order++;
+      else if (cumulativeCount === 2) customers_2_orders++;
+      else if (cumulativeCount === 3) customers_3_orders++;
+      else if (cumulativeCount >= 4) customers_4_plus_orders++;
     });
 
-    const repeat_customers = customers_2_orders + customers_3_orders + customers_4_plus_orders;
-    const new_customers = customers_1_order;
-    const retention_rate = unique_customers > 0 ? Math.round((repeat_customers / unique_customers) * 100) : 0;
-    const pct_1_order = unique_customers > 0 ? Math.round((customers_1_order / unique_customers) * 100) : 0;
-    const pct_2_orders = unique_customers > 0 ? Math.round((customers_2_orders / unique_customers) * 100) : 0;
-    const pct_3_orders = unique_customers > 0 ? Math.round((customers_3_orders / unique_customers) * 100) : 0;
-    const pct_4_plus_orders = unique_customers > 0 ? Math.round((customers_4_plus_orders / unique_customers) * 100) : 0;
+    const retention_rate = agenda_customers > 0 ? Math.round((repeat_customers / agenda_customers) * 100) : 0;
+    const pct_new = total_buyers > 0 ? Math.round((new_customers / total_buyers) * 100) : 0;
+    const pct_repeat = total_buyers > 0 ? Math.round((repeat_customers / total_buyers) * 100) : 0;
+    const pct_tienda = total_buyers > 0 ? Math.round((tienda_customers / total_buyers) * 100) : 0;
+    const pct_1_order = agenda_customers > 0 ? Math.round((customers_1_order / agenda_customers) * 100) : 0;
+    const pct_2_orders = agenda_customers > 0 ? Math.round((customers_2_orders / agenda_customers) * 100) : 0;
+    const pct_3_orders = agenda_customers > 0 ? Math.round((customers_3_orders / agenda_customers) * 100) : 0;
+    const pct_4_plus_orders = agenda_customers > 0 ? Math.round((customers_4_plus_orders / agenda_customers) * 100) : 0;
 
     // Daily Chart
     const dailyMap = new Map<string, { revenue: number; orders: number }>();
     paidOrders.forEach((o) => {
-      const dStr = o.created_at.toISOString().substring(0, 10);
+      const dStr = getVeDateStr(o.created_at);
       const cur = dailyMap.get(dStr) || { revenue: 0, orders: 0 };
       cur.revenue += o.total_usd || 0;
       cur.orders += 1;
@@ -2404,7 +6236,7 @@ app.get('/api/dashboard/report', requireRoles('admin'), async (req: Request, res
     const hourCounts: Record<number, number> = {};
     for (let h = 0; h < 24; h++) hourCounts[h] = 0;
     filteredOrders.forEach((o) => {
-      const h = new Date(o.created_at).getHours();
+      const h = getVeDateTimeParts(o.created_at).hour;
       hourCounts[h] = (hourCounts[h] || 0) + 1;
     });
 
@@ -2475,6 +6307,68 @@ app.get('/api/dashboard/report', requireRoles('admin'), async (req: Request, res
       .sort((a, b) => b.quantity - a.quantity)
       .slice(0, 10);
 
+    // Top Combinations (5 most common + "Otras combinaciones")
+    const combinationStatsMap = new Map<string, { combination: string; items: Array<{ name: string; quantity: number }>; count: number; revenue: number }>();
+    let totalOrdersWithItems = 0;
+
+    paidOrders.forEach((o) => {
+      if (!o.items || o.items.length === 0) return;
+      const itemGroupMap = new Map<string, number>();
+      o.items.forEach((it) => {
+        const fName = (it.flavor_name || 'Sin sabor').trim();
+        itemGroupMap.set(fName, (itemGroupMap.get(fName) || 0) + (it.quantity || 1));
+      });
+
+      const sortedPairs = Array.from(itemGroupMap.entries()).sort((a, b) => a[0].localeCompare(b[0]));
+      if (sortedPairs.length === 0) return;
+
+      const comboKey = sortedPairs.map(([name, qty]) => `${qty}x ${name}`).join(' + ');
+      totalOrdersWithItems += 1;
+
+      const cur = combinationStatsMap.get(comboKey) || {
+        combination: comboKey,
+        items: sortedPairs.map(([name, quantity]) => ({ name, quantity })),
+        count: 0,
+        revenue: 0,
+      };
+      cur.count += 1;
+      cur.revenue += o.total_usd || 0;
+      combinationStatsMap.set(comboKey, cur);
+    });
+
+    const allSortedCombos = Array.from(combinationStatsMap.values()).sort((a, b) => {
+      if (b.count !== a.count) return b.count - a.count;
+      return b.revenue - a.revenue;
+    });
+
+    const top5Combos = allSortedCombos.slice(0, 5);
+    const otherCombos = allSortedCombos.slice(5);
+    const comboColors = ['#501122', '#C27A29', '#3F634A', '#4285F4', '#9333EA', '#E11D48'];
+
+    const top_combinations = top5Combos.map((c, idx) => ({
+      combination: c.combination,
+      items: c.items,
+      count: c.count,
+      revenue: Math.round(c.revenue * 100) / 100,
+      percentage: totalOrdersWithItems > 0 ? Math.round((c.count / totalOrdersWithItems) * 1000) / 10 : 0,
+      color: comboColors[idx % comboColors.length],
+      is_other: false,
+    }));
+
+    if (otherCombos.length > 0) {
+      const othersCount = otherCombos.reduce((sum, c) => sum + c.count, 0);
+      const othersRevenue = otherCombos.reduce((sum, c) => sum + c.revenue, 0);
+      top_combinations.push({
+        combination: 'Otras combinaciones',
+        items: [],
+        count: othersCount,
+        revenue: Math.round(othersRevenue * 100) / 100,
+        percentage: totalOrdersWithItems > 0 ? Math.round((othersCount / totalOrdersWithItems) * 1000) / 10 : 0,
+        color: '#78686C',
+        is_other: true,
+      });
+    }
+
     // Top Customers
     const customerSpentMap = new Map<string, { id: string; name: string; phone: string; total_orders: number; total_spent: number }>();
     paidOrders.forEach((o) => {
@@ -2492,7 +6386,12 @@ app.get('/api/dashboard/report', requireRoles('admin'), async (req: Request, res
     });
 
     const top_customers = Array.from(customerSpentMap.values())
-      .map((c) => ({ ...c, total_spent: Math.round(c.total_spent * 100) / 100 }))
+      .map((c) => ({
+        ...c,
+        orders: c.total_orders,
+        revenue: Math.round(c.total_spent * 100) / 100,
+        total_spent: Math.round(c.total_spent * 100) / 100,
+      }))
       .sort((a, b) => b.total_spent - a.total_spent)
       .slice(0, 5);
 
@@ -2502,27 +6401,38 @@ app.get('/api/dashboard/report', requireRoles('admin'), async (req: Request, res
       driverStatsMap.set(d.id, { id: d.id, name: d.name, delivered: 0, earnings: 0, revenue: 0, km_delivered: 0, avg_mins: 25 });
     });
 
+    const driverPct = await getDeliveryDriverPct();
+    const driverFactor = driverPct / 100;
+
     paidOrders.forEach((o) => {
       if (o.order_type === 'pickup' || o.order_type === 'tienda') return;
       let dKey = o.delivery_id;
       if (!dKey && o.delivery_name) {
-        const match = dbDrivers.find((d) => d.name.toLowerCase() === o.delivery_name!.toLowerCase());
+        const match = dbDrivers.find((d) => cleanName(d.name) === cleanName(o.delivery_name));
         if (match) dKey = match.id;
       }
+      const driverEarned = Math.round(((o.delivery_fee || 0) * driverFactor) * 100) / 100;
       if (dKey && driverStatsMap.has(dKey)) {
         const st = driverStatsMap.get(dKey)!;
         st.delivered += 1;
-        st.earnings += o.delivery_fee || 0;
+        st.earnings += driverEarned;
         st.revenue += o.total_usd || 0;
         st.km_delivered += 3.5;
       } else if (o.delivery_name) {
-        const dKey = o.delivery_name;
-        if (!driverStatsMap.has(dKey)) {
-          driverStatsMap.set(dKey, { id: dKey, name: o.delivery_name, delivered: 0, earnings: 0, revenue: 0, km_delivered: 0, avg_mins: 25 });
+        let existingKey: string | null = null;
+        for (const [k, v] of driverStatsMap.entries()) {
+          if (cleanName(v.name) === cleanName(o.delivery_name)) {
+            existingKey = k;
+            break;
+          }
         }
-        const st = driverStatsMap.get(dKey)!;
+        if (!existingKey) {
+          existingKey = o.delivery_name;
+          driverStatsMap.set(existingKey, { id: existingKey, name: o.delivery_name, delivered: 0, earnings: 0, revenue: 0, km_delivered: 0, avg_mins: 25 });
+        }
+        const st = driverStatsMap.get(existingKey)!;
         st.delivered += 1;
-        st.earnings += o.delivery_fee || 0;
+        st.earnings += driverEarned;
         st.revenue += o.total_usd || 0;
         st.km_delivered += 3.5;
       }
@@ -2595,7 +6505,7 @@ app.get('/api/dashboard/report', requireRoles('admin'), async (req: Request, res
       retention_rate: retention_rate,
       avg_days_between_orders: 6,
       avg_customer_ltv: unique_customers > 0 ? Math.round((total_revenue / unique_customers) * 100) / 100 : 0,
-      vip_customers_count: allCustomers.filter((c) => (countsMap.get(c.id) || 0) >= 3).length,
+      vip_customers_count: customers_3_orders + customers_4_plus_orders,
     };
 
     res.json({
@@ -2609,8 +6519,14 @@ app.get('/api/dashboard/report', requireRoles('admin'), async (req: Request, res
         cancellation_rate,
         avg_ticket,
         unique_customers,
+        total_buyers,
+        agenda_customers,
+        tienda_customers,
         new_customers,
         repeat_customers,
+        pct_new,
+        pct_repeat,
+        pct_tienda,
         retention_rate,
         customers_1_order,
         customers_2_orders,
@@ -2632,6 +6548,7 @@ app.get('/api/dashboard/report', requireRoles('admin'), async (req: Request, res
       peak_hours,
       status_breakdown,
       top_flavors,
+      top_combinations,
       top_customers,
       delivery_ranking,
       quote_funnel,
@@ -2791,8 +6708,10 @@ app.post('/api/dashboard/import-csv', requireRoles('admin', 'vendedor'), async (
           customerGender = existingCust.gender || null;
         } else {
           // Create new customer
+          const nextCustNum = await getNextCustomerNumber();
           const createdCust = await prisma.customer.create({
             data: {
+              customer_number: nextCustNum,
               name: cliente,
               phone: telefono || '',
               gender: null,
@@ -2861,7 +6780,7 @@ app.post('/api/dashboard/import-csv', requireRoles('admin', 'vendedor'), async (
       let orderCreatedAt = new Date();
       if (fecha && /^\d{4}-\d{2}-\d{2}$/.test(fecha)) {
         const timeStr = hora && /^\d{1,2}:\d{2}$/.test(hora) ? hora : '12:00';
-        const d = new Date(`${fecha}T${timeStr.length === 4 ? '0' + timeStr : timeStr}:00.000Z`);
+        const d = new Date(`${fecha}T${timeStr.length === 4 ? '0' + timeStr : timeStr}:00-04:00`);
         if (!isNaN(d.getTime())) {
           orderCreatedAt = d;
         }
@@ -3007,9 +6926,42 @@ app.post('/api/dashboard/import-csv', requireRoles('admin', 'vendedor'), async (
 
 // ── 8. DELIVERY & ZONES ──
 
-// ── TRACCAR CLIENT WEBHOOK ENDPOINT (GET & POST) ──
-const handleTraccarPing = async (req: Request, res: Response) => {
+// In-memory cache for user matching to avoid querying DB on every GPS ping
+let cachedUsers: any[] = [];
+let cachedUsersTime = 0;
+async function getCachedUsers() {
+  const now = Date.now();
+  if (!cachedUsers.length || now - cachedUsersTime > 45000) {
+    try {
+      cachedUsers = await prisma.user.findMany();
+      cachedUsersTime = now;
+    } catch (e) {
+      // Return previous cache if DB query fails
+    }
+  }
+  return cachedUsers;
+}
+
+// ── TRACCAR CLIENT WEBHOOK ENDPOINT (GET, POST, OPTIONS) ──
+export const handleTraccarPing = async (req: Request, res: Response) => {
   try {
+    // ── MASTER TRACKING SWITCH BYPASS ──
+    // If tracking is turned off (e.g. store is closed for the night), bypass immediately.
+    // 0 database reads, 0 database writes, 0 distance calculations, 0 SSE events.
+    const isTrackingActive = await getCachedTrackingEnabled();
+    if (!isTrackingActive) {
+      res.status(200).send('OK');
+      return;
+    }
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS, HEAD');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With');
+
+    if (req.method === 'OPTIONS') {
+      res.status(200).send('OK');
+      return;
+    }
+
     // 1. Extract params from URL search string
     const urlParamsObj: Record<string, string> = {};
     try {
@@ -3051,112 +7003,182 @@ const handleTraccarPing = async (req: Request, res: Response) => {
     const parseNum = (valStr?: string): number => {
       if (!valStr) return NaN;
       // Handle commas in Spanish decimal format e.g. "10,245523" -> "10.245523"
-      const clean = String(valStr).replace(',', '.');
+      const clean = String(valStr).replace(',', '.').trim();
       return parseFloat(clean);
     };
 
-    const rawDeviceId = getValue(['id', 'deviceid', 'deviceId', 'device_id', 'user', 'username']) || 'Víctor';
-    const latStr = getValue(['lat', 'latitude', 'location_lat']);
-    const lonStr = getValue(['lon', 'lng', 'longitude', 'location_lng']);
-    const speedStr = getValue(['speed', 'spd']);
-    const bearingStr = getValue(['bearing', 'heading', 'hdg']);
+    const rawDeviceId = getValue([
+      'id', 'deviceid', 'deviceId', 'device_id', 'uniqueId', 'uniqueid',
+      'user', 'username', 'name', 'dev_id', 'tracker_id', 'identificador',
+      'repartidor', 'driver', 'phone', 'telefono',
+    ]);
 
-    const lat = parseNum(latStr);
-    const lng = parseNum(lonStr);
+    const latStr = getValue(['lat', 'latitude', 'location_lat', 'y']);
+    const lonStr = getValue(['lon', 'lng', 'long', 'longitude', 'location_lng', 'x']);
+    const speedStr = getValue(['speed', 'spd', 'velocity']);
+    const bearingStr = getValue(['bearing', 'heading', 'hdg', 'course']);
+    const altStr = getValue(['altitude', 'alt']);
+    const battStr = getValue(['batt', 'battery', 'bat']);
+    const accStr = getValue(['acc', 'accuracy', 'hdop']);
+    const timestampStr = getValue(['timestamp', 'time', 'date', 'gpstime', 'fixtime']);
+
+    let lat = parseNum(latStr);
+    let lng = parseNum(lonStr);
     const speed = parseNum(speedStr) || 0;
     const bearing = parseNum(bearingStr) || 0;
+    const altitude = parseNum(altStr) || 0;
+    const battery = parseNum(battStr) || 0;
+    const accuracy = parseNum(accStr);
 
-    // If no coordinates provided in heartbeat, log & confirm server availability with HTTP 200
+    // If no valid numeric coordinates provided in heartbeat, confirm server availability with HTTP 200
     if (isNaN(lat) || isNaN(lng)) {
       console.log('[TRACCAR GPS HEARTBEAT] Handshake ping received:', { rawDeviceId, url: req.originalUrl });
       res.status(200).send('OK');
       return;
     }
 
-    // Accent-insensitive normalization (e.g. "Víctor" -> "victor")
-    const norm = (str: string) =>
-      str ? str.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim() : '';
-
-    const cleanDeviceId = norm(rawDeviceId);
-
-    // Fetch all users to match driver by name or username or ID
-    const allUsers = await prisma.user.findMany();
-    let driver = allUsers.find(u => {
-      const uName = norm(u.name || '');
-      const uUser = norm(u.username || '');
-      const uId = norm(u.id || '');
-      return (
-        (uName && (uName === cleanDeviceId || uName.includes(cleanDeviceId) || cleanDeviceId.includes(uName))) ||
-        (uUser && (uUser === cleanDeviceId || uUser.includes(cleanDeviceId) || cleanDeviceId.includes(uUser))) ||
-        (uId && uId === cleanDeviceId)
-      );
-    });
-
-    // Fallback 1: user with role 'delivery'
-    if (!driver) {
-      driver = allUsers.find(u => u.role === 'delivery');
+    // Filter out obvious GPS 0,0 glitches (Null Island) or out-of-world coordinates
+    if (Math.abs(lat) < 0.0001 && Math.abs(lng) < 0.0001) {
+      console.warn('[TRACCAR GPS] Ignored 0,0 null coordinates');
+      res.status(200).send('OK');
+      return;
     }
 
-    // Fallback 2: first user in database
-    if (!driver) {
+    // Check if lat/long were inverted by client (Venezuela: Lat ~ 0 to 15 North, Lng ~ -55 to -75 West)
+    if (lat < -30 && lng > 0 && lng < 30) {
+      const temp = lat;
+      lat = lng;
+      lng = temp;
+    }
+
+    // Latitude must be [-90, 90] and Longitude [-180, 180]
+    if (lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+      console.warn(`[TRACCAR GPS] Out-of-bounds coordinates ignored: lat ${lat}, lng ${lng}`);
+      res.status(200).send('OK');
+      return;
+    }
+
+    // If accuracy is provided and indicates a wildly inaccurate cell-tower triangulation (> 200m), skip updating
+    if (!isNaN(accuracy) && accuracy > 200) {
+      res.status(200).send('OK');
+      return;
+    }
+
+    // Accent-insensitive normalization (e.g. "Víctor" -> "victor")
+    const norm = (str: string) =>
+      str ? str.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]/g, '').trim() : '';
+
+    const cleanDeviceId = rawDeviceId ? norm(rawDeviceId) : '';
+
+    // Fetch users from memory cache
+    const allUsers = await getCachedUsers();
+    const deliveryDrivers = allUsers.filter(u => u.role === 'repartidor' || u.role === 'delivery');
+
+    let driver: any = null;
+
+    if (cleanDeviceId) {
+      driver = allUsers.find(u => {
+        const uName = norm(u.name || '');
+        const uUser = norm(u.username || '');
+        const uId = norm(u.id || '');
+        const uPhone = norm(u.phone || '');
+        return (
+          (uName && (uName === cleanDeviceId || uName.includes(cleanDeviceId) || cleanDeviceId.includes(uName))) ||
+          (uUser && (uUser === cleanDeviceId || uUser.includes(cleanDeviceId) || cleanDeviceId.includes(uUser))) ||
+          (uId && (uId === cleanDeviceId || uId.includes(cleanDeviceId) || cleanDeviceId.includes(uId))) ||
+          (uPhone && (uPhone === cleanDeviceId || uPhone.includes(cleanDeviceId) || cleanDeviceId.includes(uPhone)))
+        );
+      });
+
+      // If deviceId is a numeric sequence like "1", "2", "3", match the N-th driver
+      if (!driver && /^\d+$/.test(rawDeviceId) && deliveryDrivers.length > 0) {
+        const idx = parseInt(rawDeviceId, 10) - 1;
+        if (idx >= 0 && idx < deliveryDrivers.length) {
+          driver = deliveryDrivers[idx];
+        }
+      }
+    }
+
+    // If deviceId wasn't provided or didn't match and there is exactly one delivery driver, use that driver
+    if (!driver && deliveryDrivers.length === 1) {
+      driver = deliveryDrivers[0];
+    } else if (!driver && deliveryDrivers.length > 0 && !cleanDeviceId) {
+      driver = deliveryDrivers[0];
+    }
+
+    // Fallback: if only 1 user exists overall
+    if (!driver && allUsers.length === 1) {
       driver = allUsers[0];
     }
 
     if (driver) {
-      // 1. Parse incoming timestamp
-      const timestampStr = getValue(['timestamp', 'time', 'deviceTime', 'fixTime']);
-      let fixTime = new Date();
-      if (timestampStr) {
-        if (/^\d+$/.test(timestampStr)) {
-          const num = parseInt(timestampStr, 10);
-          if (num < 10000000000) {
-            fixTime = new Date(num * 1000);
-          } else {
-            fixTime = new Date(num);
+      const nowMs = Date.now();
+      const recordTime = new Date();
+
+      // Check distance to store central point
+      const central = await getCachedCentralPoint();
+      const distFromStore = calculateDistanceMeters(central.lat, central.lng, lat, lng);
+      const isCurrentlyInStore = distFromStore < 60; // Inside store zone (< 60 meters)
+
+      const prevTracking = driverGpsThrottleMap.get(driver.id);
+      let shouldWriteToDb = true;
+
+      if (prevTracking) {
+        const distMoved = calculateDistanceMeters(prevTracking.lat, prevTracking.lng, lat, lng);
+        const timeSinceDb = nowMs - prevTracking.lastDbWrite;
+
+        // ── STORE REST MODE (MODO REPOSO EN TIENDA) ──
+        if (isCurrentlyInStore && prevTracking.inStore) {
+          // If already in store and haven't moved at least 25m, throttle DB writes to every 90 seconds
+          if (distMoved < 25 && timeSinceDb < 90000) {
+            shouldWriteToDb = false;
           }
-        } else {
-          const parsed = Date.parse(timestampStr);
-          if (!isNaN(parsed)) {
-            fixTime = new Date(parsed);
-          } else {
-            const match = timestampStr.match(/^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})/);
-            if (match) {
-              const [_, y, m, d, h, min, s] = match;
-              fixTime = new Date(Date.UTC(
-                parseInt(y, 10),
-                parseInt(m, 10) - 1,
-                parseInt(d, 10),
-                parseInt(h, 10),
-                parseInt(min, 10),
-                parseInt(s, 10)
-              ));
-            }
+        } else if (!isCurrentlyInStore) {
+          // On the road: skip DB write if driver moved < 6m and stationary, unless 15s have passed
+          if (distMoved < 6 && speed < 1.5 && timeSinceDb < 15000) {
+            shouldWriteToDb = false;
           }
         }
       }
 
-      // 2. Out-of-order queue protection: check if DB already has a newer location timestamp
-      if (driver.location_updated_at) {
-        const dbTime = new Date(driver.location_updated_at);
-        if (dbTime.getTime() >= fixTime.getTime()) {
-          console.log(`[TRACCAR GPS SKIP] Stale queued position skipped for ${driver.name}. Incoming (${fixTime.toISOString()}) is older/equal to DB (${dbTime.toISOString()})`);
-          res.status(200).send('OK');
-          return;
-        }
+      if (shouldWriteToDb) {
+        try {
+          await prisma.user.update({
+            where: { id: driver.id },
+            data: {
+              location_lat: lat,
+              location_lng: lng,
+              location_updated_at: recordTime,
+            },
+          });
+        } catch (e) {}
+
+        driverGpsThrottleMap.set(driver.id, {
+          lat,
+          lng,
+          lastDbWrite: nowMs,
+          inStore: isCurrentlyInStore,
+        });
       }
 
-      await prisma.user.update({
-        where: { id: driver.id },
-        data: {
-          location_lat: lat,
-          location_lng: lng,
-          location_updated_at: fixTime,
-        },
-      });
+      const locData = {
+        driver_id: driver.id,
+        delivery_id: driver.id,
+        driver_name: driver.name || driver.username || 'Repartidor',
+        lat,
+        lng,
+        heading: bearing,
+        speed,
+        updated_at: recordTime.toISOString(),
+      };
 
+      activeDriverLocations.set(driver.id, locData);
+
+      // Broadcast real-time location update to all connected clients
       broadcastEvent('location_update', {
         driver_id: driver.id,
-        name: driver.name,
+        delivery_id: driver.id,
+        name: driver.name || driver.username || 'Repartidor',
         username: driver.username,
         color: driver.color || null,
         photo_url: driver.photo_data_url || null,
@@ -3164,12 +7186,16 @@ const handleTraccarPing = async (req: Request, res: Response) => {
         lng,
         speed,
         bearing,
-        updated_at: fixTime.toISOString(),
+        heading: bearing,
+        altitude,
+        battery,
+        accuracy: !isNaN(accuracy) ? accuracy : null,
+        updated_at: recordTime.toISOString(),
       });
 
-      console.log(`[TRACCAR GPS SUCCESS] Position updated for ${driver.name} (${rawDeviceId}): ${lat}, ${lng} at ${fixTime.toISOString()}`);
+      broadcastEvent('driver_location_changed', locData);
     } else {
-      console.warn(`[TRACCAR GPS] Received location for unknown deviceId: ${rawDeviceId}`);
+      console.warn(`[TRACCAR GPS] Received location for unknown deviceId: "${rawDeviceId}". Please register this driver in users or specify their username in Traccar Client.`);
     }
 
     res.status(200).send('OK');
@@ -3179,21 +7205,28 @@ const handleTraccarPing = async (req: Request, res: Response) => {
   }
 };
 
-app.get('/api/traccar', handleTraccarPing);
-app.post('/api/traccar', handleTraccarPing);
+// Bind all possible endpoints Traccar Client or external GPS might use
+app.all('/api/traccar', handleTraccarPing);
+app.all('/api/traccar/*', handleTraccarPing);
+app.all('/traccar', handleTraccarPing);
+app.all('/traccar/*', handleTraccarPing);
+app.all('/api/gps', handleTraccarPing);
+app.all('/gps', handleTraccarPing);
+app.all('/api/location/ping', handleTraccarPing);
 
 app.get('/api/delivery/locations', requireRoles('admin', 'vendedor', 'delivery'), async (req: Request, res: Response) => {
   try {
-    const fiveMinutesAgo = new Date(Date.now() - 5 * 60 * 1000);
+    const fifteenMinutesAgo = new Date(Date.now() - 15 * 60 * 1000);
     const active = await prisma.user.findMany({
       where: {
         location_lat: { not: null },
         location_lng: { not: null },
-        location_updated_at: { gte: fiveMinutesAgo },
+        location_updated_at: { gte: fifteenMinutesAgo },
       },
     });
     const result = active.map((u) => ({
       delivery_id: u.id,
+      driver_id: u.id,
       name: u.name || u.username,
       username: u.username,
       photo_url: u.photo_data_url || null,
@@ -3209,6 +7242,110 @@ app.get('/api/delivery/locations', requireRoles('admin', 'vendedor', 'delivery')
   }
 });
 
+// ── SALA DE ENTREGAS (MONITOR DE PANTALLA COMPLETA / SALA DE DESPACHO) ──
+app.post('/api/delivery-room/auth', async (req: Request, res: Response) => {
+  try {
+    const { password, pin } = req.body || {};
+    const inputPass = String(password || pin || '').trim();
+    if (inputPass !== '241198') {
+      return res.status(401).json({ detail: 'Contraseña de acceso incorrecta' });
+    }
+
+    const token = createToken('sala-entregas-01', 'sala_entregas', 'operador', 'Sala de Entregas');
+    return res.json({
+      success: true,
+      token,
+      user: {
+        id: 'sala-entregas-01',
+        username: 'sala_entregas',
+        role: 'operador',
+        name: 'Sala de Entregas',
+      },
+    });
+  } catch (err: any) {
+    console.error('Error in /api/delivery-room/auth:', err);
+    return res.status(500).json({ detail: 'Error en autenticación de sala de entregas' });
+  }
+});
+
+app.get('/api/delivery-room/data', async (req: Request, res: Response) => {
+  try {
+    const user = getCurrentUser(req);
+    const pinHeader = req.headers['x-delivery-pin'] as string | undefined;
+    const pinQuery = req.query.pin as string | undefined;
+    const isValidPin = pinHeader === '241198' || pinQuery === '241198';
+
+    if (!user && !isValidPin) {
+      return res.status(401).json({ detail: 'No autorizado para acceder a Sala de Entregas' });
+    }
+
+    const orders = await prisma.order.findMany({
+      where: {
+        is_quote: false,
+        order_type: 'delivery',
+        status: { in: ['en_camino', 'pendiente', 'en_preparacion', 'listo', 'sin_pagar'] },
+      },
+      include: { items: true },
+      orderBy: [{ created_at: 'desc' }],
+      take: 200,
+    });
+
+    const formattedOrders = orders.map(formatOrder);
+
+    const deliveries = await prisma.user.findMany({
+      where: { role: 'delivery' },
+      select: { id: true, photo_data_url: true, color: true, name: true }
+    });
+    const photoMap = new Map<string, string | null>();
+    const colorMap = new Map<string, string | null>();
+    deliveries.forEach((u) => {
+      photoMap.set(u.id, u.photo_data_url || null);
+      colorMap.set(u.id, u.color || null);
+    });
+
+    const ordersWithDriverInfo = formattedOrders.map((o) => ({
+      ...o,
+      delivery_photo_url: o.delivery_id ? photoMap.get(o.delivery_id) || null : null,
+      delivery_color: o.delivery_id ? colorMap.get(o.delivery_id) || null : null,
+    }));
+
+    const fifteenMinutesAgo = new Date(Date.now() - 15 * 60 * 1000);
+    const activeDrivers = await prisma.user.findMany({
+      where: {
+        location_lat: { not: null },
+        location_lng: { not: null },
+        location_updated_at: { gte: fifteenMinutesAgo },
+      },
+    });
+    const deliveryLocations = activeDrivers.map((u) => ({
+      delivery_id: u.id,
+      driver_id: u.id,
+      name: u.name || u.username,
+      username: u.username,
+      photo_url: u.photo_data_url || null,
+      color: u.color || null,
+      lat: u.location_lat!,
+      lng: u.location_lng!,
+      updated_at: u.location_updated_at ? u.location_updated_at.toISOString() : new Date().toISOString(),
+    }));
+
+    const settings = await prisma.appSettings.findUnique({ where: { key: 'app_settings' } });
+
+    return res.json({
+      orders: ordersWithDriverInfo,
+      deliveryLocations,
+      settings: settings || {},
+      centralPoint: (settings?.central_point_lat && settings?.central_point_lng)
+        ? { lat: settings.central_point_lat, lng: settings.central_point_lng }
+        : null,
+      serverTime: new Date().toISOString(),
+    });
+  } catch (err: any) {
+    console.error('Error in /api/delivery-room/data:', err);
+    return res.status(500).json({ detail: 'Error al obtener datos de la sala de entregas' });
+  }
+});
+
 app.get('/api/delivery/stats', requireRoles('delivery'), async (req: AuthRequest, res: Response) => {
   try {
     const user = req.user!;
@@ -3217,14 +7354,62 @@ app.get('/api/delivery/stats', requireRoles('delivery'), async (req: AuthRequest
     const delivered = await prisma.order.findMany({
       where: { delivery_id: user.user_id, status: 'entregado' },
     });
-    const totalEarn = delivered.reduce((sum, o) => sum + ((o.delivery_fee || 0) * factor), 0);
-    const revenue = Math.round(totalEarn * 100) / 100;
+
+    const todayStr = getVeTodayStr();
+    const thisMonthStr = todayStr.substring(0, 7);
+
+    // Last 7 days dates in YYYY-MM-DD
+    const last7Days: string[] = [];
+    const [cy, cm, cd] = todayStr.split('-').map(Number);
+    const baseUtc = new Date(Date.UTC(cy, cm - 1, cd, 12, 0, 0));
+    for (let i = 6; i >= 0; i--) {
+      const d = new Date(baseUtc.getTime() - i * 24 * 60 * 60 * 1000);
+      const y = d.getUTCFullYear();
+      const m = String(d.getUTCMonth() + 1).padStart(2, '0');
+      const day = String(d.getUTCDate()).padStart(2, '0');
+      last7Days.push(`${y}-${m}-${day}`);
+    }
+
+    const dailyMap = new Map<string, { date: string; count: number; revenue: number }>();
+    last7Days.forEach(ds => dailyMap.set(ds, { date: ds, count: 0, revenue: 0 }));
+
+    let todayDelivered = 0;
+    let todayRevenue = 0;
+    let monthDelivered = 0;
+    let monthRevenue = 0;
+    let allTimeRevenue = 0;
+
+    delivered.forEach((o) => {
+      const dtIso = o.delivered_at || o.updated_at || o.created_at;
+      const dtStr = getVeDateStr(dtIso);
+      const feeEarned = Math.round(((o.delivery_fee || 0) * factor) * 100) / 100;
+
+      allTimeRevenue += feeEarned;
+
+      if (dtStr === todayStr) {
+        todayDelivered += 1;
+        todayRevenue += feeEarned;
+      }
+      if (dtStr.startsWith(thisMonthStr)) {
+        monthDelivered += 1;
+        monthRevenue += feeEarned;
+      }
+      if (dailyMap.has(dtStr)) {
+        const item = dailyMap.get(dtStr)!;
+        item.count += 1;
+        item.revenue = Math.round((item.revenue + feeEarned) * 100) / 100;
+      }
+    });
+
+    const weekDaily = last7Days.map((ds) => dailyMap.get(ds)!);
+    const weekTotalDelivered = weekDaily.reduce((s, d) => s + d.count, 0);
+    const weekTotalRevenue = Math.round(weekDaily.reduce((s, d) => s + d.revenue, 0) * 100) / 100;
 
     res.json({
-      today: { delivered: delivered.length, revenue, pending: 0 },
-      week: { daily: [], total_delivered: delivered.length, total_revenue: revenue },
-      month: { delivered: delivered.length, revenue },
-      all_time: { delivered: delivered.length, revenue },
+      today: { delivered: todayDelivered, revenue: Math.round(todayRevenue * 100) / 100, pending: 0 },
+      week: { daily: weekDaily, total_delivered: weekTotalDelivered, total_revenue: weekTotalRevenue },
+      month: { delivered: monthDelivered, revenue: Math.round(monthRevenue * 100) / 100 },
+      all_time: { delivered: delivered.length, revenue: Math.round(allTimeRevenue * 100) / 100 },
       driver_pct: pct,
     });
   } catch (err: any) {
@@ -3236,7 +7421,7 @@ app.get('/api/delivery/stats', requireRoles('delivery'), async (req: AuthRequest
 app.get('/api/zones', requireRoles('admin', 'vendedor'), async (req: Request, res: Response) => {
   try {
     const zones = await prisma.deliveryZone.findMany({
-      orderBy: { created_at: 'asc' },
+      orderBy: [{ priority: 'desc' }, { created_at: 'asc' }],
     });
     res.json(zones.map(formatDeliveryZone));
   } catch (err: any) {
@@ -3247,18 +7432,47 @@ app.get('/api/zones', requireRoles('admin', 'vendedor'), async (req: Request, re
 
 app.post('/api/zones', requireRoles('admin'), async (req: Request, res: Response) => {
   try {
-    const { name, polygon, delivery_cost_usd, color } = req.body || {};
+    const {
+      name,
+      polygon,
+      delivery_cost_usd,
+      color,
+      rule_type,
+      multiplier,
+      fixed_cost_usd,
+      surcharge_usd,
+      is_active,
+      has_time_restriction,
+      start_time,
+      end_time,
+      days_of_week,
+      description,
+      priority,
+    } = req.body || {};
+
     if (!name || !Array.isArray(polygon) || polygon.length < 3) {
       res.status(400).json({ detail: 'El polígono requiere al menos 3 puntos' });
       return;
     }
+
     const newZone = await prisma.deliveryZone.create({
       data: {
         id: uuidv4(),
-        name,
+        name: name.trim(),
         polygon,
-        delivery_cost_usd: parseFloat(delivery_cost_usd || 0),
+        delivery_cost_usd: parseFloat(delivery_cost_usd || fixed_cost_usd || 0),
         color: color || '#501122',
+        rule_type: rule_type || 'multiplier',
+        multiplier: multiplier != null ? parseFloat(multiplier) : 1.0,
+        fixed_cost_usd: fixed_cost_usd != null ? parseFloat(fixed_cost_usd) : null,
+        surcharge_usd: surcharge_usd != null ? parseFloat(surcharge_usd) : null,
+        is_active: is_active !== false,
+        has_time_restriction: Boolean(has_time_restriction),
+        start_time: start_time || null,
+        end_time: end_time || null,
+        days_of_week: days_of_week ? String(days_of_week) : null,
+        description: description ? String(description).trim() : null,
+        priority: priority != null ? parseInt(priority, 10) : 0,
       },
     });
     res.json(formatDeliveryZone(newZone));
@@ -3276,14 +7490,42 @@ app.put('/api/zones/:zone_id', requireRoles('admin'), async (req: Request, res: 
       res.status(404).json({ detail: 'Zona no encontrada' });
       return;
     }
-    const { name, polygon, delivery_cost_usd, color } = req.body || {};
+    const {
+      name,
+      polygon,
+      delivery_cost_usd,
+      color,
+      rule_type,
+      multiplier,
+      fixed_cost_usd,
+      surcharge_usd,
+      is_active,
+      has_time_restriction,
+      start_time,
+      end_time,
+      days_of_week,
+      description,
+      priority,
+    } = req.body || {};
+
     const updated = await prisma.deliveryZone.update({
       where: { id: zone_id },
       data: {
-        ...(name !== undefined && { name }),
+        ...(name !== undefined && { name: name.trim() }),
         ...(polygon !== undefined && { polygon }),
-        ...(delivery_cost_usd !== undefined && { delivery_cost_usd: parseFloat(delivery_cost_usd) }),
+        ...(delivery_cost_usd !== undefined && { delivery_cost_usd: parseFloat(delivery_cost_usd || 0) }),
         ...(color !== undefined && { color }),
+        ...(rule_type !== undefined && { rule_type }),
+        ...(multiplier !== undefined && { multiplier: parseFloat(multiplier || 1) }),
+        ...(fixed_cost_usd !== undefined && { fixed_cost_usd: fixed_cost_usd != null ? parseFloat(fixed_cost_usd) : null }),
+        ...(surcharge_usd !== undefined && { surcharge_usd: surcharge_usd != null ? parseFloat(surcharge_usd) : null }),
+        ...(is_active !== undefined && { is_active: Boolean(is_active) }),
+        ...(has_time_restriction !== undefined && { has_time_restriction: Boolean(has_time_restriction) }),
+        ...(start_time !== undefined && { start_time: start_time || null }),
+        ...(end_time !== undefined && { end_time: end_time || null }),
+        ...(days_of_week !== undefined && { days_of_week: days_of_week ? String(days_of_week) : null }),
+        ...(description !== undefined && { description: description ? String(description).trim() : null }),
+        ...(priority !== undefined && { priority: parseInt(priority || 0, 10) }),
       },
     });
     res.json(formatDeliveryZone(updated));
@@ -3309,9 +7551,9 @@ app.delete('/api/zones/:zone_id', requireRoles('admin'), async (req: Request, re
   }
 });
 
-app.post('/api/zones/check', requireRoles('admin', 'vendedor'), async (req: Request, res: Response) => {
+async function handleZonesCheckRequest(req: Request, res: Response) {
   try {
-    let { lat, lng, url, mode } = req.body || {};
+    let { lat, lng, url, mode, target_time, target_date } = req.body || {};
     if ((lat == null || lng == null) && url) {
       const coords = parseCoordsFromUrl(url);
       if (coords) [lat, lng] = coords;
@@ -3321,53 +7563,126 @@ app.post('/api/zones/check', requireRoles('admin', 'vendedor'), async (req: Requ
       return;
     }
 
-    const zonesRaw = await prisma.deliveryZone.findMany();
+    const zonesRaw = await prisma.deliveryZone.findMany({
+      orderBy: [{ priority: 'desc' }, { created_at: 'asc' }],
+    });
     const zones = zonesRaw.map(formatDeliveryZone);
-    const matchedZone = zones.find((z) => pointInPolygon(lat, lng, z.polygon));
 
     const settings = await prisma.appSettings.findUnique({ where: { key: 'app_settings' } });
     const cpLat = settings?.central_point_lat;
     const cpLng = settings?.central_point_lng;
 
     const response: any = { lat, lng };
+    let baseDeliveryCost = 1.5;
 
     if (cpLat != null && cpLng != null) {
       if (mode === 'linear') {
         const dist = Math.round(haversineKm(cpLat, cpLng, lat, lng) * 100) / 100;
         response.distance_km = dist;
-        response.delivery_cost_usd = calcDeliveryCost(dist);
+        baseDeliveryCost = calcDeliveryCost(dist);
+        response.base_cost_usd = baseDeliveryCost;
+        response.delivery_cost_usd = baseDeliveryCost;
         response.distance_source = 'linear';
       } else {
         const [dist, src] = await roadDistanceKm(cpLat, cpLng, lat, lng);
         if (src === 'google') {
           const roundedDist = Math.round(dist * 100) / 100;
           response.distance_km = roundedDist;
-          response.delivery_cost_usd = calcDeliveryCost(roundedDist);
+          baseDeliveryCost = calcDeliveryCost(roundedDist);
+          response.base_cost_usd = baseDeliveryCost;
+          response.delivery_cost_usd = baseDeliveryCost;
           response.distance_source = 'route';
         } else {
           response.route_failed = true;
           const fallbackKm = Math.round(haversineKm(cpLat, cpLng, lat, lng) * 100) / 100;
           response.linear_distance_km = fallbackKm;
-          response.linear_cost_usd = calcDeliveryCost(fallbackKm);
+          baseDeliveryCost = calcDeliveryCost(fallbackKm);
+          response.linear_cost_usd = baseDeliveryCost;
+          response.base_cost_usd = baseDeliveryCost;
+          response.delivery_cost_usd = baseDeliveryCost;
         }
       }
       response.central_point = { lat: cpLat, lng: cpLng };
     }
 
-    if (matchedZone) {
-      response.matched = true;
-      if (!response.delivery_cost_usd) {
-        response.delivery_cost_usd = matchedZone.delivery_cost_usd;
+    // Determine target datetime to evaluate time conditions (either provided target or current time)
+    let evalDate: Date | null = null;
+    if (target_date) {
+      const parsed = new Date(target_date);
+      if (!isNaN(parsed.getTime())) evalDate = parsed;
+    }
+    const evalTime = target_time ? String(target_time).trim() : null;
+
+    response.evaluated_time = evalTime;
+    response.evaluated_date = evalDate ? evalDate.toISOString() : undefined;
+
+    // Evaluate zones in priority order
+    let matchedRuleResult: any = null;
+    let matchedInactiveScheduleZone: any = null;
+
+    for (const zone of zones) {
+      if (!zone.is_active) continue;
+      const resEval = evaluateZoneAlgorithm(baseDeliveryCost, zone, lat, lng, evalDate, evalTime);
+      if (resEval.matched && resEval.time_active) {
+        matchedRuleResult = resEval;
+        break; // Winning rule found
+      } else if (resEval.in_polygon && !resEval.time_active && !matchedInactiveScheduleZone) {
+        matchedInactiveScheduleZone = resEval;
       }
+    }
+
+    if (matchedRuleResult) {
+      response.matched = true;
+      response.in_polygon = true;
+      response.time_active = true;
+      response.blocked = matchedRuleResult.blocked;
+      response.delivery_cost_usd = matchedRuleResult.cost;
+      if (matchedRuleResult.blocked) {
+        response.blocked_reason = matchedRuleResult.explanation;
+      }
+      response.applied_rule = {
+        rule_type: matchedRuleResult.rule_type,
+        explanation: matchedRuleResult.explanation,
+        multiplier: matchedRuleResult.zone.multiplier,
+        surcharge_usd: matchedRuleResult.zone.surcharge_usd,
+        fixed_cost_usd: matchedRuleResult.zone.fixed_cost_usd,
+      };
       response.zone = {
-        id: matchedZone.id,
-        name: matchedZone.name,
-        delivery_cost_usd: response.delivery_cost_usd,
-        color: matchedZone.color,
+        id: matchedRuleResult.zone.id,
+        name: matchedRuleResult.zone.name,
+        color: matchedRuleResult.zone.color,
+        rule_type: matchedRuleResult.zone.rule_type,
+        description: matchedRuleResult.zone.description,
+        multiplier: matchedRuleResult.zone.multiplier,
+        has_time_restriction: matchedRuleResult.zone.has_time_restriction,
+        start_time: matchedRuleResult.zone.start_time,
+        end_time: matchedRuleResult.zone.end_time,
+      };
+    } else if (matchedInactiveScheduleZone) {
+      response.matched = false;
+      response.in_polygon = true;
+      response.time_active = false;
+      response.reason = 'outside_schedule';
+      response.zone_note = matchedInactiveScheduleZone.explanation;
+      response.zone = {
+        id: matchedInactiveScheduleZone.zone.id,
+        name: matchedInactiveScheduleZone.zone.name,
+        color: matchedInactiveScheduleZone.zone.color,
       };
     } else {
       response.matched = false;
+      response.in_polygon = false;
       response.reason = 'out_of_zone';
+    }
+
+    if (typeof response.delivery_cost_usd === 'number') {
+      response.delivery_cost_usd = Math.round(response.delivery_cost_usd * 10) / 10;
+    }
+    if (typeof response.base_cost_usd === 'number') {
+      response.base_cost_usd = Math.round(response.base_cost_usd * 10) / 10;
+    }
+    if (typeof response.linear_cost_usd === 'number') {
+      response.linear_cost_usd = Math.round(response.linear_cost_usd * 10) / 10;
     }
 
     res.json(response);
@@ -3375,7 +7690,10 @@ app.post('/api/zones/check', requireRoles('admin', 'vendedor'), async (req: Requ
     console.error('Error checking zone:', err);
     res.status(500).json({ detail: 'Error al verificar zona' });
   }
-});
+}
+
+app.post('/api/zones/check', requireRoles('admin', 'vendedor'), handleZonesCheckRequest);
+app.post('/api/public/zones/check', handleZonesCheckRequest);
 
 // ── 9. NOTIFICATIONS & PUSH ──
 
@@ -3460,6 +7778,941 @@ app.post('/api/push/unsubscribe', authMiddleware, async (req: AuthRequest, res: 
   }
 });
 
+// ── 9.2 PAGO MÓVIL NOTIFICATIONS & WEBHOOK ──
+
+const KNOWN_BANKS: { canonical: string; code: string; keywords: string[] }[] = [
+  {
+    canonical: 'BBVA Provincial',
+    code: '0108',
+    keywords: ['provincial', 'bbva', '0108', 'banco provincial', 'bbva provincial', 'bbva banco provincial'],
+  },
+  {
+    canonical: 'Banesco',
+    code: '0134',
+    keywords: ['banesco', '0134', 'banco banesco'],
+  },
+  {
+    canonical: 'Banco de Venezuela',
+    code: '0102',
+    keywords: ['venezuela', 'bdv', '0102', 'banco de venezuela', 'banco venezuela'],
+  },
+  {
+    canonical: 'Mercantil',
+    code: '0105',
+    keywords: ['mercantil', '0105', 'banco mercantil'],
+  },
+  {
+    canonical: 'Bancamiga',
+    code: '0172',
+    keywords: ['bancamiga', '0172', 'banco bancamiga'],
+  },
+  {
+    canonical: 'BNC',
+    code: '0191',
+    keywords: ['bnc', 'nacional de credito', 'nacional de crédito', '0191', 'banco nacional de credito'],
+  },
+  {
+    canonical: 'Banplus',
+    code: '0174',
+    keywords: ['banplus', '0174', 'banco banplus'],
+  },
+  {
+    canonical: 'Bancaribe',
+    code: '0114',
+    keywords: ['bancaribe', '0114', 'banco del caribe', 'banco caribe'],
+  },
+  {
+    canonical: 'Banco del Tesoro',
+    code: '0163',
+    keywords: ['tesoro', '0163', 'banco del tesoro'],
+  },
+  {
+    canonical: 'Banco Bicentenario',
+    code: '0175',
+    keywords: ['bicentenario', '0175', 'banco bicentenario'],
+  },
+  {
+    canonical: 'Banco Activo',
+    code: '0171',
+    keywords: ['activo', '0171', 'banco activo'],
+  },
+  {
+    canonical: 'Banco Plaza',
+    code: '0138',
+    keywords: ['plaza', '0138', 'banco plaza'],
+  },
+  {
+    canonical: '100% Banco',
+    code: '0156',
+    keywords: ['100%', '100% banco', '100banco', 'cien por ciento', '0156'],
+  },
+  {
+    canonical: 'Banco Caroní',
+    code: '0128',
+    keywords: ['caroni', 'caroní', '0128', 'banco caroni', 'banco caroní'],
+  },
+  {
+    canonical: 'Sofitasa',
+    code: '0137',
+    keywords: ['sofitasa', '0137', 'banco sofitasa'],
+  },
+  {
+    canonical: 'Delsur',
+    code: '0157',
+    keywords: ['delsur', 'del sur', '0157', 'banco delsur'],
+  },
+  {
+    canonical: 'BFC',
+    code: '0151',
+    keywords: ['bfc', 'fondo comun', 'fondo común', '0151', 'banco fondo comun'],
+  },
+  {
+    canonical: 'Venezolano de Crédito',
+    code: '0104',
+    keywords: ['venezolano de credito', 'venezolano de crédito', 'bvc', '0104'],
+  },
+  {
+    canonical: 'Bancrecer',
+    code: '0168',
+    keywords: ['bancrecer', '0168', 'banco bancrecer'],
+  },
+  {
+    canonical: 'Mi Banco',
+    code: '0169',
+    keywords: ['mi banco', 'mibanco', '0169'],
+  },
+  {
+    canonical: 'Banco Agrícola',
+    code: '0166',
+    keywords: ['agricola', 'agrícola', '0166', 'banco agricola', 'banco agrícola'],
+  },
+  {
+    canonical: 'Bangente',
+    code: '0146',
+    keywords: ['bangente', '0146'],
+  },
+  {
+    canonical: 'N58 Banco Digital',
+    code: '0178',
+    keywords: ['n58', '0178', 'n58 banco digital'],
+  },
+];
+
+function detectBankFromText(text: string): string {
+  if (!text) return 'Otro';
+
+  // Normalize text: replace html entities, clean whitespace & newlines
+  const clean = text
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\r/g, ' ')
+    .replace(/\s+/g, ' ');
+
+  const cleanLower = clean.toLowerCase();
+
+  // 1. Try to find the origin bank label specifically (handles multiline labels & table cells)
+  const originRegex = /(?:Banco\s*(?:de\s*)?Origen(?:\s+de\s+los\s+Fondos)?|Banco\s*Emisor|Entidad\s*Emisora|Banco\s*Ordenante|Banco\s*Remitente|Instituci[oó]n\s*(?:Emisora|Origen|Financiera)|Desde\s*(?:el\s*)?Banco|Banco\s*Pagador)\s*:?\s*([^.:\n\r]{2,80})/i;
+  const originMatch = clean.match(originRegex);
+
+  if (originMatch && originMatch[1]) {
+    const originSegment = originMatch[1].toLowerCase().trim();
+    for (const b of KNOWN_BANKS) {
+      if (b.keywords.some((k) => originSegment.includes(k))) {
+        return b.canonical;
+      }
+    }
+  }
+
+  // 2. Search entire text against non-exterior banks
+  for (const b of KNOWN_BANKS) {
+    if (b.keywords.some((k) => cleanLower.includes(k))) {
+      return b.canonical;
+    }
+  }
+
+  // 3. Check for same-bank transfer (Exterior a Exterior)
+  if (
+    cleanLower.includes('mismo banco') ||
+    cleanLower.includes('exterior a exterior') ||
+    cleanLower.includes('entre cuentas exterior') ||
+    cleanLower.includes('0115')
+  ) {
+    return 'Banco Exterior';
+  }
+
+  return 'Otro';
+}
+
+function extractTransactionDateTime(text: string): {
+  date?: Date;
+  dateStr?: string;
+  timeStr?: string;
+} {
+  if (!text) return {};
+
+  // Normalize spaces and dots in AM/PM (e.g. "P. M." -> "PM", "a. m." -> "AM")
+  // Matches:
+  // "el 26/09/2026 a las 15:24:02"
+  // "el 26/09/2026 a las 03:32:31 P. M."
+  // "el 26/09/2026 a las 15:24"
+  // "Fecha: 26/09/2026 ... Hora: 15:24:02"
+  const regex = /(?:el\s+|el\s+d[ií]a\s+|fecha[^\d\n\r]*)?(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})[^\d\n\r]*(?:a\s+las\s+|,\s*|\s+Hora[^\d\n\r]*|\s+)(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\s*([ap]\.?\s*m\.?))?/i;
+
+  const match = text.match(regex);
+  if (match) {
+    const [_, d, mo, y, h, min, s, ampmRaw] = match;
+    const day = parseInt(d, 10);
+    const month = parseInt(mo, 10);
+    const year = parseInt(y, 10);
+    let hour = parseInt(h, 10);
+    const minute = parseInt(min, 10);
+    const second = s ? parseInt(s, 10) : 0;
+
+    if (ampmRaw) {
+      const ampm = ampmRaw.toLowerCase().replace(/[^ap]/g, '');
+      if (ampm === 'p' && hour < 12) hour += 12;
+      else if (ampm === 'a' && hour === 12) hour = 0;
+    }
+
+    if (
+      day >= 1 && day <= 31 &&
+      month >= 1 && month <= 12 &&
+      year >= 2020 && year <= 2040 &&
+      hour >= 0 && hour <= 23 &&
+      minute >= 0 && minute <= 59 &&
+      second >= 0 && second <= 59
+    ) {
+      const pad = (n: number) => String(n).padStart(2, '0');
+      const dateStr = `${year}-${pad(month)}-${pad(day)}`;
+      const timeStr = `${pad(hour)}:${pad(minute)}:${pad(second)}`;
+      // America/Caracas (UTC-4)
+      const isoStr = `${dateStr}T${timeStr}-04:00`;
+      const dateObj = new Date(isoStr);
+      if (!isNaN(dateObj.getTime())) {
+        return { date: dateObj, dateStr, timeStr };
+      }
+    }
+  }
+
+  // Fallback: Check if there is only a date without time e.g. "el 26/09/2026"
+  const dateOnlyRegex = /(?:el\s+|el\s+d[ií]a\s+|fecha[^\d\n\r]*)(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})/i;
+  const matchDate = text.match(dateOnlyRegex);
+  if (matchDate) {
+    const day = parseInt(matchDate[1], 10);
+    const month = parseInt(matchDate[2], 10);
+    const year = parseInt(matchDate[3], 10);
+    if (day >= 1 && day <= 31 && month >= 1 && month <= 12 && year >= 2020 && year <= 2040) {
+      const pad = (n: number) => String(n).padStart(2, '0');
+      const dateStr = `${year}-${pad(month)}-${pad(day)}`;
+      return { dateStr };
+    }
+  }
+
+  return {};
+}
+
+function parsePagoMovilEmail(rawText: string, subject: string = ''): {
+  bank: string;
+  amount_ves: number;
+  reference: string;
+  phone?: string;
+  sender_name?: string;
+  is_outgoing?: boolean;
+  transaction_date?: Date;
+  transaction_date_str?: string;
+  transaction_time_str?: string;
+} {
+  const combined = `${subject}\n${rawText}`.replace(/\r\n/g, '\n');
+  const lower = combined.toLowerCase();
+
+  // 1. Detect if this is an OUTGOING payment (transferencia enviada/saliente)
+  // Email saliente de Banco Exterior dice:
+  // "ha sido efectuada una Transferencia de Crédito Inmediato desde Exterior Pago Movil"
+  // "Banco Origen de los Fondos: BANCO EXTERIOR C.A."
+  // "Titular de la Cuenta Origen: LUBO GUAUDA, JHONNY"
+  // Email entrante de Banco Exterior dice:
+  // "ha recibido una Transferencia Crédito Inmediato"
+  // "Banco Origen de los Fondos: Banesco Banco Universal, C.A."
+  // "Banco Destino de los Fondos: BANCO EXTERIOR, C.A."
+  const isOutgoing = (
+    lower.includes('ha sido efectuada una transferencia') ||
+    lower.includes('desde exterior pago movil') ||
+    lower.includes('débito en su cuenta') ||
+    /banco\s*origen[^:\n\r]*:[ \t]*banco\s*exterior/i.test(combined) ||
+    /titular\s*de\s*la\s*cuenta\s*origen[^:\n\r]*:[ \t]*[^\n\r]*(?:lubo|jhonny)/i.test(combined)
+  );
+
+  if (isOutgoing) {
+    return { bank: 'Otro', amount_ves: 0, reference: '', is_outgoing: true };
+  }
+
+  const bank = detectBankFromText(combined);
+  let amount_ves = 0;
+  let reference = '';
+  let phone = '';
+  let sender_name = '';
+
+  // 2. Reference extraction (handles "Referencia: 36871976", "No. de Referencia: 73142309")
+  const refMatches = [
+    /(?:no\.?\s*de\s*referencia|nro\.?\s*de\s*referencia|referencia|ref\.?|operaci[oó]n|aprobaci[oó]n|comprobante|secuencia|c[oó]digo)[ \t]*:?[ \t]*(\d{5,16})/i,
+    /#\s*(\d{6,16})/,
+    /\b(\d{7,14})\b/
+  ];
+  for (const regex of refMatches) {
+    const match = combined.match(regex);
+    if (match && match[1]) {
+      reference = match[1].trim();
+      break;
+    }
+  }
+
+  // 3. Amount extraction (handles "Monto: 100,00" and "Monto: Bs 100,00")
+  const amountMatches = [
+    /Monto[ \t]*:?[ \t]*(?:Bs\.?|VES)?\s*([0-9.,]+)/i,
+    /(?:monto|importe|valor|total|por\s+la\s+cantidad\s+de|por\s+un\s+monto\s+de)[^\d]{0,15}(?:bs\.?|ves\.?)?\s*([0-9.,]+)/i,
+    /(?:bs\.?|ves\.?)\s*([0-9.,]+)/i,
+  ];
+  for (const regex of amountMatches) {
+    const match = combined.match(regex);
+    if (match && match[1]) {
+      let rawNum = match[1].trim();
+      if (rawNum.includes('.') && rawNum.includes(',')) {
+        rawNum = rawNum.replace(/\./g, '').replace(',', '.');
+      } else if (rawNum.includes(',')) {
+        rawNum = rawNum.replace(',', '.');
+      }
+      const val = parseFloat(rawNum);
+      if (!isNaN(val) && val > 0) {
+        amount_ves = Math.round(val);
+        break;
+      }
+    }
+  }
+
+  // 4. Phone extraction (handles masked phone e.g. "Desde Número: 414***2966" or "04141234567")
+  const phoneMatches = [
+    /(?:Desde N[uú]mero|Desde Nro|Desde Celular|Desde Tel[eé]fono|Tlf Origen)[ \t]*:?[ \t]*([0-9*]{7,15})/i,
+    /(?:tel[eé]fono|celular|tlf|m[oó]vil|origen)?[^\d]{0,5}(04(?:14|24|12|16|26)[0-9*]{7})/i,
+    /(04(?:14|24|12|16|26)\d{7})/i,
+    /\b(4(?:14|24|12|16|26)[0-9*]{7})\b/i
+  ];
+  for (const regex of phoneMatches) {
+    const match = combined.match(regex);
+    if (match && match[1]) {
+      let matchedPhone = match[1].trim();
+      if (matchedPhone.startsWith('4') && matchedPhone.length === 10) {
+        matchedPhone = '0' + matchedPhone;
+      }
+      phone = matchedPhone;
+      break;
+    }
+  }
+
+  // 5. Sender Name (if available)
+  const nameMatch = combined.match(/(?:Sr\(a\)|Cliente|Enviado por|De:)[ \t]*:?[ \t]*([A-ZÁÉÍÓÚÑa-záéíóúñ,\s]{4,40})/i);
+  if (nameMatch && nameMatch[1]) {
+    const raw = nameMatch[1].trim().replace(/^:\s*/, '');
+    if (!raw.toLowerCase().includes('exterior') && !raw.toLowerCase().includes('lubo')) {
+      sender_name = raw;
+    }
+  }
+
+  // 6. Transaction Date and Time extraction (e.g. "el 26/09/2026 a las 15:24:02")
+  const dtInfo = extractTransactionDateTime(combined);
+
+  return {
+    bank,
+    amount_ves,
+    reference,
+    phone,
+    sender_name,
+    transaction_date: dtInfo.date,
+    transaction_date_str: dtInfo.dateStr,
+    transaction_time_str: dtInfo.timeStr,
+  };
+}
+
+// ── BANK LOGOS PERSISTENCE ──
+const BANK_LOGOS_FILE = path.join(process.cwd(), 'bank_logos.json');
+const PAGOMOVIL_STATUS_FILE = path.join(process.cwd(), 'pagomovil_status.json');
+
+interface PagoMovilStatusRecord {
+  connected: boolean;
+  status: 'connected' | 'disconnected' | 'error' | 'connecting';
+  email: string | null;
+  admin_name: string | null;
+  last_sync_at: string | null;
+  updated_at: string;
+}
+
+function getStoredPagoMovilStatus(): PagoMovilStatusRecord {
+  try {
+    if (fs.existsSync(PAGOMOVIL_STATUS_FILE)) {
+      const data = JSON.parse(fs.readFileSync(PAGOMOVIL_STATUS_FILE, 'utf-8'));
+      if (typeof data === 'object' && data !== null) {
+        // If last sync or update is older than 2 hours, mark as disconnected
+        const lastTime = new Date(data.updated_at || 0).getTime();
+        const now = Date.now();
+        // If it was marked connected but inactive for > 2.5 hours, consider disconnected
+        if (data.connected && (now - lastTime > 2.5 * 60 * 60 * 1000)) {
+          return {
+            connected: false,
+            status: 'disconnected',
+            email: data.email || null,
+            admin_name: data.admin_name || null,
+            last_sync_at: data.last_sync_at || null,
+            updated_at: new Date().toISOString(),
+          };
+        }
+        return data;
+      }
+    }
+  } catch (err) {
+    console.warn('Error reading pagomovil_status.json:', err);
+  }
+  return {
+    connected: false,
+    status: 'disconnected',
+    email: null,
+    admin_name: null,
+    last_sync_at: null,
+    updated_at: new Date().toISOString(),
+  };
+}
+
+function saveStoredPagoMovilStatus(statusData: Partial<PagoMovilStatusRecord>): PagoMovilStatusRecord {
+  const current = getStoredPagoMovilStatus();
+  const updated: PagoMovilStatusRecord = {
+    ...current,
+    ...statusData,
+    updated_at: new Date().toISOString(),
+  };
+  try {
+    fs.writeFileSync(PAGOMOVIL_STATUS_FILE, JSON.stringify(updated, null, 2), 'utf-8');
+  } catch (err) {
+    console.error('Error writing pagomovil_status.json:', err);
+  }
+  return updated;
+}
+
+app.get('/api/pagomovil/status', authMiddleware, async (_req: AuthRequest, res: Response) => {
+  try {
+    const status = getStoredPagoMovilStatus();
+    res.json({ success: true, ...status });
+  } catch (err: any) {
+    res.json({ success: true, connected: false, status: 'disconnected' });
+  }
+});
+
+app.post('/api/pagomovil/status', authMiddleware, async (req: AuthRequest, res: Response) => {
+  try {
+    const { connected, status, email, admin_name, last_sync_at } = req.body || {};
+    const effectiveStatus = status || (connected ? 'connected' : 'disconnected');
+    const updated = saveStoredPagoMovilStatus({
+      connected: Boolean(connected),
+      status: effectiveStatus,
+      email: email !== undefined ? email : null,
+      admin_name: admin_name || req.user?.name || req.user?.username || null,
+      last_sync_at: last_sync_at || (connected ? new Date().toISOString() : null),
+    });
+
+    broadcastEvent('pagomovil_status_changed', updated);
+    res.json({ success: true, ...updated });
+  } catch (err: any) {
+    console.error('Error updating pagomovil status:', err);
+    res.status(500).json({ detail: 'Error al actualizar estado central de pago móvil' });
+  }
+});
+
+app.get('/api/pagomovil/bank-logos', async (_req: Request, res: Response) => {
+  try {
+    const settings = await prisma.appSettings.findUnique({
+      where: { key: 'app_settings' },
+      select: { bank_logos: true },
+    });
+    if (settings?.bank_logos && typeof settings.bank_logos === 'object') {
+      return res.json({ success: true, logos: settings.bank_logos });
+    }
+    if (fs.existsSync(BANK_LOGOS_FILE)) {
+      const data = JSON.parse(fs.readFileSync(BANK_LOGOS_FILE, 'utf-8'));
+      return res.json({ success: true, logos: data });
+    }
+    res.json({ success: true, logos: {} });
+  } catch (err: any) {
+    res.json({ success: true, logos: {} });
+  }
+});
+
+app.put('/api/pagomovil/bank-logos', requireRoles('admin', 'operador', 'vendedor'), async (req: Request, res: Response) => {
+  try {
+    const { logos } = req.body || {};
+    if (typeof logos === 'object' && logos !== null) {
+      // 1. Guardar en Base de Datos PostgreSQL persistente
+      await prisma.appSettings.upsert({
+        where: { key: 'app_settings' },
+        update: { bank_logos: logos },
+        create: { key: 'app_settings', bank_logos: logos },
+      });
+
+      // 2. Backup en archivo local
+      try {
+        fs.writeFileSync(BANK_LOGOS_FILE, JSON.stringify(logos, null, 2), 'utf-8');
+      } catch {}
+
+      // 3. Notificar en tiempo real a todos los clientes conectados
+      broadcastEvent('bank_logos_updated', logos);
+
+      res.json({ success: true, logos });
+    } else {
+      res.status(400).json({ detail: 'Formato de logos inválido' });
+    }
+  } catch (err: any) {
+    console.error('Error saving bank logos:', err);
+    res.status(500).json({ detail: 'Error al guardar logos de bancos' });
+  }
+});
+
+// GET list of Pago Móvil notifications (supports ?date=YYYY-MM-DD or defaults to today Caracas time)
+app.get('/api/pagomovil/notifications', authMiddleware, async (req: AuthRequest, res: Response) => {
+  try {
+    if (req.user?.role === 'delivery' || req.user?.role === 'repartidor') {
+      res.status(403).json({ detail: 'Acceso no autorizado para repartidores' });
+      return;
+    }
+    const { date, all } = req.query;
+    let whereClause: any = {};
+
+    if (!all) {
+      const now = new Date();
+      let targetDateStr = typeof date === 'string' && date ? date : null;
+      if (!targetDateStr) {
+        const parts = getVeDateTimeParts(now);
+        targetDateStr = `${parts.year}-${String(parts.month).padStart(2, '0')}-${String(parts.day).padStart(2, '0')}`;
+      }
+
+      const startOfDay = new Date(`${targetDateStr}T00:00:00-04:00`);
+      const endOfDay = new Date(`${targetDateStr}T23:59:59.999-04:00`);
+
+      // Scope notifications strictly to the requested date (default: today Caracas time)
+      whereClause = {
+        created_at: { gte: startOfDay, lte: endOfDay },
+      };
+    }
+
+    const [notifications, unverifiedCount] = await Promise.all([
+      prisma.pagoMovilNotification.findMany({
+        where: whereClause,
+        orderBy: [{ created_at: 'desc' }],
+      }),
+      prisma.pagoMovilNotification.count({
+        where: {
+          ...whereClause,
+          verified: false,
+        },
+      }),
+    ]);
+
+    res.json({
+      success: true,
+      notifications,
+      unverified_count: unverifiedCount,
+    });
+  } catch (err: any) {
+    console.error('Error fetching pagomovil notifications:', err);
+    res.status(500).json({ detail: 'Error al obtener notificaciones de pago móvil' });
+  }
+});
+
+// DELETE clear all notifications
+app.delete('/api/pagomovil/notifications/all', authMiddleware, async (req: AuthRequest, res: Response) => {
+  try {
+    if (req.user?.role === 'delivery' || req.user?.role === 'repartidor') {
+      res.status(403).json({ detail: 'Acceso no autorizado' });
+      return;
+    }
+    const result = await prisma.pagoMovilNotification.deleteMany({});
+    broadcastEvent('pagomovil_cleared', {
+      deleted_count: result.count,
+      unverified_count: 0,
+    });
+    res.json({ success: true, deleted_count: result.count, unverified_count: 0 });
+  } catch (err: any) {
+    console.error('Error clearing all pagomovil notifications:', err);
+    res.status(500).json({ detail: 'Error al limpiar todas las notificaciones' });
+  }
+});
+
+// DELETE single notification by ID
+app.delete('/api/pagomovil/notifications/:id', authMiddleware, async (req: AuthRequest, res: Response) => {
+  try {
+    if (req.user?.role === 'delivery' || req.user?.role === 'repartidor') {
+      res.status(403).json({ detail: 'Acceso no autorizado' });
+      return;
+    }
+    const { id } = req.params;
+    await prisma.pagoMovilNotification.delete({ where: { id } });
+    const unverifiedCount = await prisma.pagoMovilNotification.count({
+      where: { verified: false },
+    });
+    broadcastEvent('pagomovil_cleared', { unverified_count: unverifiedCount });
+    res.json({ success: true, unverified_count: unverifiedCount });
+  } catch (err: any) {
+    console.error('Error deleting single notification:', err);
+    res.status(500).json({ detail: 'Error al eliminar notificación' });
+  }
+});
+
+// PATCH toggle verification
+app.patch('/api/pagomovil/notifications/:id/verify', authMiddleware, async (req: AuthRequest, res: Response) => {
+  try {
+    if (req.user?.role === 'delivery' || req.user?.role === 'repartidor') {
+      res.status(403).json({ detail: 'Acceso no autorizado' });
+      return;
+    }
+    const { id } = req.params;
+    const user = req.user!;
+    const existing = await prisma.pagoMovilNotification.findUnique({ where: { id } });
+    if (!existing) {
+      res.status(404).json({ detail: 'Notificación no encontrada' });
+      return;
+    }
+
+    const newVerified = !existing.verified;
+    const updated = await prisma.pagoMovilNotification.update({
+      where: { id },
+      data: {
+        verified: newVerified,
+        verified_at: newVerified ? new Date() : null,
+        verified_by: newVerified ? (user.name || user.username) : null,
+      },
+    });
+
+    const unverifiedCount = await prisma.pagoMovilNotification.count({
+      where: { verified: false },
+    });
+
+    broadcastEvent('pagomovil_updated', {
+      notification: updated,
+      unverified_count: unverifiedCount,
+    });
+
+    res.json({ success: true, notification: updated, unverified_count: unverifiedCount });
+  } catch (err: any) {
+    console.error('Error toggling pagomovil verification:', err);
+    res.status(500).json({ detail: 'Error al verificar notificación' });
+  }
+});
+
+// DELETE clear verified notifications
+app.delete('/api/pagomovil/notifications/verified', authMiddleware, async (req: AuthRequest, res: Response) => {
+  try {
+    if (req.user?.role === 'delivery' || req.user?.role === 'repartidor') {
+      res.status(403).json({ detail: 'Acceso no autorizado' });
+      return;
+    }
+    const result = await prisma.pagoMovilNotification.deleteMany({
+      where: { verified: true },
+    });
+
+    const unverifiedCount = await prisma.pagoMovilNotification.count({
+      where: { verified: false },
+    });
+
+    broadcastEvent('pagomovil_cleared', {
+      deleted_count: result.count,
+      unverified_count: unverifiedCount,
+    });
+
+    res.json({
+      success: true,
+      deleted_count: result.count,
+      unverified_count: unverifiedCount,
+    });
+  } catch (err: any) {
+    console.error('Error clearing verified pagomovil notifications:', err);
+    res.status(500).json({ detail: 'Error al limpiar notificaciones verificadas' });
+  }
+});
+
+// POST Webhook from Gmail / Apps Script / Make / Zapier / CloudMailin
+app.post('/api/webhooks/pagomovil', async (req: Request, res: Response) => {
+  try {
+    const body = req.body || {};
+    let { bank, amount_ves, reference, phone, sender_name, sender_id, raw_text, subject, secret_token } = body;
+
+    // Detect if payload comes from CloudMailin (JSON format)
+    if (body.headers || body.plain || body.html) {
+      subject = subject || body.headers?.subject || body.subject || '';
+      raw_text = raw_text || body.plain || body.html || '';
+
+      // Check if this is a Gmail Forwarding Confirmation email
+      const confirmationMatch = (subject + ' ' + raw_text).match(/(?:confirmation code|código de confirmación)[^\d]{1,10}(\d{6,12})/i) ||
+                                (raw_text).match(/\b(\d{8,10})\b/);
+      if (confirmationMatch) {
+        console.log('[CloudMailin] Gmail forwarding confirmation code detected:', confirmationMatch[1]);
+      }
+    }
+
+    const expectedToken = process.env.PAGOMOVIL_WEBHOOK_SECRET || 'lubos_pagomovil_secret';
+    const providedToken = req.headers['x-webhook-token'] || req.query.token || secret_token;
+    if (process.env.PAGOMOVIL_WEBHOOK_SECRET && providedToken !== expectedToken) {
+      res.status(401).json({ detail: 'Token de webhook inválido' });
+      return;
+    }
+
+    let parsed: any = null;
+    if (raw_text || subject) {
+      parsed = parsePagoMovilEmail(raw_text || '', subject || '');
+      if (parsed.is_outgoing) {
+        res.json({
+          success: false,
+          ignored: true,
+          detail: 'Correo ignorado: Corresponde a un pago o transferencia saliente (débito)',
+        });
+        return;
+      }
+      if (!bank || bank === 'Otro' || bank === 'Banco Exterior' || bank === 'Pago Móvil') {
+        if (parsed.bank && parsed.bank !== 'Otro') {
+          bank = parsed.bank;
+        }
+      }
+      if (!amount_ves) amount_ves = parsed.amount_ves;
+      if (!reference) reference = parsed.reference;
+      if (!phone && parsed.phone) phone = parsed.phone;
+      if (!sender_name && parsed.sender_name) sender_name = parsed.sender_name;
+    }
+
+    if (!amount_ves || !reference) {
+      // If it's a CloudMailin verification or non-pago-movil email, respond 200 so CloudMailin doesn't retry
+      if (body.headers || body.plain || body.html) {
+        res.status(200).json({
+          success: false,
+          detail: 'Correo procesado pero no contiene datos de pago móvil',
+          received_subject: subject,
+        });
+        return;
+      }
+      res.status(400).json({
+        detail: 'Faltan datos requeridos (monto o referencia)',
+        received: { bank, amount_ves, reference, phone, subject },
+      });
+      return;
+    }
+
+    // Rule: Las transacciones que no sean del día actual (hora Venezuela) no se registran en la app
+    const todayVeStr = getVeTodayStr();
+    const txDateStr = parsed?.transaction_date_str || (body.date ? getVeDateStr(body.date) : '');
+    if (txDateStr && txDateStr !== todayVeStr) {
+      console.log(`[PagoMóvil Webhook] Transacción ${parsed?.reference || reference} ignorada: fecha ${txDateStr} no corresponde al día de hoy (${todayVeStr})`);
+      res.json({
+        success: false,
+        ignored: true,
+        detail: `Transacción ignorada: la fecha (${txDateStr}) no corresponde al día de hoy (${todayVeStr})`,
+        transaction_date: txDateStr,
+      });
+      return;
+    }
+
+    const refClean = String(reference).trim();
+
+    // Check if reference already exists in last 7 days
+    const existing = await prisma.pagoMovilNotification.findFirst({
+      where: {
+        reference: refClean,
+        created_at: { gte: new Date(Date.now() - 7 * 24 * 60 * 60 * 1000) },
+      },
+    });
+
+    if (existing) {
+      res.json({
+        success: true,
+        message: 'Notificación ya registrada previamente',
+        notification: existing,
+        duplicate: true,
+      });
+      return;
+    }
+
+    const txDateObj = parsed?.transaction_date || (body.date ? new Date(body.date) : new Date());
+
+    const newNotification = await prisma.pagoMovilNotification.create({
+      data: {
+        id: uuidv4(),
+        bank: String(bank || 'Pago Móvil').trim(),
+        amount_ves: Math.round(Number(amount_ves) || 0),
+        reference: refClean,
+        phone: phone ? String(phone).trim() : null,
+        sender_name: sender_name ? String(sender_name).trim() : null,
+        sender_id: sender_id ? String(sender_id).trim() : null,
+        raw_text: raw_text ? String(raw_text).slice(0, 1000) : null,
+        verified: false,
+        created_at: txDateObj,
+      },
+    });
+
+    const unverifiedCount = await prisma.pagoMovilNotification.count({
+      where: { verified: false },
+    });
+
+    broadcastEvent('pagomovil_received', {
+      notification: newNotification,
+      unverified_count: unverifiedCount,
+    });
+
+    res.json({
+      success: true,
+      notification: newNotification,
+      unverified_count: unverifiedCount,
+    });
+  } catch (err: any) {
+    console.error('Error processing pagomovil webhook:', err);
+    res.status(500).json({ detail: 'Error al procesar webhook de pago móvil' });
+  }
+});
+
+// POST Test notification endpoint for testing UI & audio without needing an email
+app.post('/api/pagomovil/test', authMiddleware, async (req: AuthRequest, res: Response) => {
+  try {
+    const { bank, amount_ves, reference } = req.body || {};
+    const sampleBank = bank || 'Banesco';
+    const sampleAmount = amount_ves ? Math.round(Number(amount_ves)) : 2341;
+    const sampleRef = reference || String(Math.floor(100000000 + Math.random() * 900000000));
+
+    const newNotification = await prisma.pagoMovilNotification.create({
+      data: {
+        id: uuidv4(),
+        bank: sampleBank,
+        amount_ves: sampleAmount,
+        reference: sampleRef,
+        phone: '04141234567',
+        sender_name: 'Cliente Prueba',
+        raw_text: `Pago Móvil recibido por Bs. ${sampleAmount.toLocaleString('es-VE')} Ref: ${sampleRef}`,
+        verified: false,
+      },
+    });
+
+    const unverifiedCount = await prisma.pagoMovilNotification.count({
+      where: { verified: false },
+    });
+
+    broadcastEvent('pagomovil_received', {
+      notification: newNotification,
+      unverified_count: unverifiedCount,
+    });
+
+    res.json({ success: true, notification: newNotification, unverified_count: unverifiedCount });
+  } catch (err: any) {
+    console.error('Error in test notification:', err);
+    res.status(500).json({ detail: 'Error al crear notificación de prueba' });
+  }
+});
+
+// POST Batch Ingest from Gmail API directly (Frontend client sync)
+app.post('/api/pagomovil/ingest-batch', authMiddleware, async (req: AuthRequest, res: Response) => {
+  try {
+    if (req.user?.role === 'delivery' || req.user?.role === 'repartidor') {
+      res.status(403).json({ detail: 'Acceso no autorizado' });
+      return;
+    }
+    const { emails } = req.body || {};
+    if (!Array.isArray(emails) || emails.length === 0) {
+      res.json({ success: true, processed: 0, inserted: 0 });
+      return;
+    }
+
+    const insertedList: any[] = [];
+
+    for (const email of emails) {
+      // Strict filter: Only process emails from Banco Exterior (exteriornexo@bancoexterior.com)
+      if (email.from) {
+        const fromLower = String(email.from).toLowerCase();
+        if (!fromLower.includes('bancoexterior.com') && !fromLower.includes('exteriornexo')) {
+          continue;
+        }
+      }
+
+      const subject = email.subject || '';
+      const rawText = email.raw_text || email.snippet || '';
+
+      // Ensure content is actually related to Banco Exterior
+      const combined = (subject + ' ' + rawText).toLowerCase();
+      if (!combined.includes('exterior') && !email.from?.toLowerCase().includes('exterior')) {
+        continue;
+      }
+
+      const parsed = parsePagoMovilEmail(rawText, subject);
+
+      if (!parsed.amount_ves || !parsed.reference) {
+        continue;
+      }
+
+      // Rule: Las transacciones que no sean del día actual (hora Venezuela) no se registran en la app
+      const todayVeStr = getVeTodayStr();
+      const txDateStr = parsed.transaction_date_str || (email.date ? getVeDateStr(email.date) : '');
+      if (txDateStr && txDateStr !== todayVeStr) {
+        console.log(`[PagoMóvil Batch] Saltando transacción ${parsed.reference}: fecha ${txDateStr} no corresponde al día de hoy (${todayVeStr})`);
+        continue;
+      }
+
+      const refClean = String(parsed.reference).trim();
+
+      // Check if reference already exists in last 7 days
+      const existing = await prisma.pagoMovilNotification.findFirst({
+        where: {
+          reference: refClean,
+          created_at: { gte: new Date(Date.now() - 7 * 24 * 60 * 60 * 1000) },
+        },
+      });
+
+      if (existing) {
+        continue;
+      }
+
+      const txDateObj = parsed.transaction_date || (email.date ? new Date(email.date) : new Date());
+
+      const created = await prisma.pagoMovilNotification.create({
+        data: {
+          id: uuidv4(),
+          bank: parsed.bank || 'Pago Móvil',
+          amount_ves: parsed.amount_ves,
+          reference: refClean,
+          phone: parsed.phone || null,
+          sender_name: parsed.sender_name || null,
+          raw_text: rawText.slice(0, 1000),
+          verified: false,
+          created_at: txDateObj,
+        },
+      });
+
+      insertedList.push(created);
+
+      const unverifiedCount = await prisma.pagoMovilNotification.count({
+        where: { verified: false },
+      });
+
+      broadcastEvent('pagomovil_received', {
+        notification: created,
+        unverified_count: unverifiedCount,
+      });
+    }
+
+    const finalUnverifiedCount = await prisma.pagoMovilNotification.count({
+      where: { verified: false },
+    });
+
+    res.json({
+      success: true,
+      processed: emails.length,
+      inserted: insertedList.length,
+      items: insertedList,
+      unverified_count: finalUnverifiedCount,
+    });
+  } catch (err: any) {
+    console.error('Error in batch ingest pagomovil:', err);
+    res.status(500).json({ detail: 'Error al procesar lote de correos' });
+  }
+});
+
 // ── GLOBAL ERROR HANDLING MIDDLEWARE ──
 app.use((err: any, req: Request, res: Response, next: NextFunction) => {
   console.error('[Global Error Handler]:', err?.stack || err);
@@ -3471,16 +8724,34 @@ app.use((err: any, req: Request, res: Response, next: NextFunction) => {
 // ── 10. VITE / STATIC SERVING ──
 
 async function startServer() {
-  // Ensure all existing user passwords are set to '1234'
+  // Ensure the designated passwords for users are synchronized
   try {
-    const defaultHash = hashPassword('1234');
-    await prisma.user.updateMany({
-      data: { password_hash: defaultHash },
-    });
-    console.log('✅ Updated all user passwords to 1234');
+    const defaultCredentials: Record<string, string> = {
+      jhonnylubo: '9422',
+      jhonylubo: '9422',
+      ivan: '9422',
+      oscar: '9422',
+      vito: '8080',
+      joseangel: '2906',
+      joherly: '1024',
+    };
+
+    for (const [uname, pass] of Object.entries(defaultCredentials)) {
+      const u = await prisma.user.findUnique({ where: { username: uname } });
+      if (u) {
+        await prisma.user.update({
+          where: { username: uname },
+          data: { password_hash: hashPassword(pass) },
+        });
+      }
+    }
+    console.log('✅ Synchronized user credentials successfully');
   } catch (err) {
-    console.error('Error updating passwords to 1234:', err);
+    console.error('Error synchronizing user passwords:', err);
   }
+
+  // Ensure all customers have assigned identification numbers
+  await ensureAllCustomersHaveNumbers();
 
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({

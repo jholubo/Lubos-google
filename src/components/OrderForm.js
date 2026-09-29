@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import { toast } from 'sonner';
-import api, { formatUSD, formatVES } from '@/lib/api';
+import api, { formatUSD, formatDeliveryUSD, formatVES } from '@/lib/api';
 import { getLocalCache, setLocalCache } from '@/lib/cache';
 import { notifyLocalChange } from '@/lib/dataSync';
 import { Button } from '@/components/ui/button';
@@ -13,10 +13,12 @@ import { Command, CommandInput, CommandList, CommandEmpty, CommandGroup, Command
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { useBackButtonClose } from '@/hooks/useBackButtonClose';
 import { playNotificationSound } from '@/hooks/useNotifications';
-import { ShoppingBag, Phone, Minus, Plus, Check, ChevronsUpDown, ChevronDown, Truck, Store, Link2, MapPin, FileText, CalendarClock, Copy, Cake, UserRoundPlus, Hourglass, X } from 'lucide-react';
+import { ShoppingBag, Phone, Minus, Plus, Check, ChevronsUpDown, ChevronDown, Truck, Store, Link2, MapPin, FileText, CalendarClock, Copy, Cake, UserRoundPlus, Hourglass, X, AlertTriangle, AlertCircle, Loader2 } from 'lucide-react';
+import SchedulePicker from './SchedulePicker';
 import { MapBody } from './DeliveryMap';
 import { SafeMapsLoader } from '@/lib/mapsLoader';
 import { getStoredCentralPoint, saveCentralPointCoords, syncCentralPointWithBackend } from '@/lib/centralPoint';
+import { getCaracasDateParts } from '@/lib/scheduleUtils';
 
 const parseCoordsLocal = (url) => {
   if (!url) return null;
@@ -80,7 +82,7 @@ function AddressMiniMapInner({ isLoaded, addressUrl, detectedZone, centralPoint,
               <span>Distancia: {detectedZone.distance_km} km</span>
               {typeof detectedZone?.delivery_cost_usd === 'number' && (
                 <span className="bg-[#C27A29] text-white px-1.5 py-0.5 rounded-md font-extrabold text-[9px]">
-                  ${detectedZone.delivery_cost_usd.toFixed(2)}
+                  ${(Math.round(detectedZone.delivery_cost_usd * 10) / 10).toFixed(1)}
                 </span>
               )}
             </div>
@@ -184,6 +186,9 @@ export default function OrderForm({ onSuccess, initialQuote, onCancelQuote, init
   const [newCustPrefix, setNewCustPrefix] = useState('+58');
   const [newCustPhone, setNewCustPhone] = useState('');
   const [newCustGender, setNewCustGender] = useState(null);
+  const [isSavingCustomer, setIsSavingCustomer] = useState(false);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState(null);
 
   useBackButtonClose(customerOpen, () => setCustomerOpen(false));
   useBackButtonClose(showCustomerDialog, () => setShowCustomerDialog(false));
@@ -284,29 +289,95 @@ export default function OrderForm({ onSuccess, initialQuote, onCancelQuote, init
     setOrderItems(items);
     setOrderType(initialQuote.order_type || 'delivery');
     setDeliveryAddress(initialQuote.delivery_address || '');
-    setDeliveryFee(initialQuote.delivery_fee ? String(initialQuote.delivery_fee) : '');
+
+    // Restore manual coords if lat/lng were saved in quote
+    if (typeof initialQuote.lat === 'number' && typeof initialQuote.lng === 'number') {
+      setManualCoords({ lat: initialQuote.lat, lng: initialQuote.lng });
+    } else {
+      setManualCoords(null);
+    }
+
+    // Preserve custom or calculated delivery fee and mark as manually edited so background zone checks do not override it
+    if (initialQuote.delivery_fee != null && initialQuote.delivery_fee !== '') {
+      setDeliveryFee(String(initialQuote.delivery_fee));
+      setFeeManuallyEdited(true);
+    } else {
+      setDeliveryFee('');
+      setFeeManuallyEdited(false);
+    }
+
     setOrderNotes(initialQuote.notes || '');
+
+    // Restore scheduled_for in exact Caracas timezone
     if (initialQuote.scheduled_for) {
       setScheduleMode('scheduled');
-      // strip the 'Z' and seconds for datetime-local
-      try { setScheduledFor(new Date(initialQuote.scheduled_for).toISOString().slice(0, 16)); }
-      catch { setScheduledFor(''); }
+      const p = getCaracasDateParts(initialQuote.scheduled_for);
+      if (p) {
+        setScheduledFor(`${p.dateStr}T${p.timeStr}`);
+      } else {
+        setScheduledFor('');
+      }
+    } else {
+      setScheduleMode('queue');
+      setScheduledFor('');
     }
-    if (initialQuote.wait_for_notice) setWaitForNotice(true);
-    setIsQuote(!!initialQuote.is_quote);
+
+    if (initialQuote.order_type === 'delivery' && initialQuote.wait_for_notice) {
+      setWaitForNotice(true);
+    } else {
+      setWaitForNotice(false);
+    }
+
+    // Restore customer information reliably
+    if (initialQuote.customer_id) {
+      setSelectedCustomerId(initialQuote.customer_id);
+      const custObj = {
+        id: initialQuote.customer_id,
+        name: initialQuote.customer_name && initialQuote.customer_name !== '(Cotización sin cliente)' ? initialQuote.customer_name : 'Cliente',
+        phone: initialQuote.customer_phone || '',
+        gender: initialQuote.customer_gender || null,
+      };
+      setSelectedCustomerObj(custObj);
+      setCustomers(prev => {
+        const list = normalizeCustomers(prev);
+        if (!list.some(c => c && String(c.id) === String(initialQuote.customer_id))) {
+          return [custObj, ...list];
+        }
+        return list;
+      });
+      // Fetch fresh customer details in background
+      api.get(`/customers/${initialQuote.customer_id}`).then(res => {
+        if (res.data) {
+          setSelectedCustomerObj(res.data);
+          setCustomers(prev => {
+            const list = normalizeCustomers(prev);
+            return [res.data, ...list.filter(c => c && String(c.id) !== String(res.data.id))];
+          });
+        }
+      }).catch(() => {});
+      // If customer exists, default isQuote to false so user can convert to order with 1 click
+      setIsQuote(false);
+    } else {
+      setSelectedCustomerId('');
+      setSelectedCustomerObj(null);
+      setIsQuote(true);
+    }
+
     setQuoteDescription(initialQuote.quote_description || '');
-    setSelectedCustomerId(initialQuote.customer_id || '');
     setVelitas(!!initialQuote.velitas);
     if (initialQuote.receiver_name || initialQuote.receiver_phone) {
       setReceiverEnabled(true);
       setReceiverName(initialQuote.receiver_name || '');
       const rp = initialQuote.receiver_phone || '';
       if (rp.startsWith('+')) {
-        // split "+58" prefix vs the rest
         const m = rp.match(/^(\+\d{1,3})(.*)$/);
         if (m) { setReceiverPhonePrefix(m[1]); setReceiverPhoneLocal(m[2]); }
         else { setReceiverPhoneLocal(rp); }
       } else { setReceiverPhoneLocal(rp); }
+    } else {
+      setReceiverEnabled(false);
+      setReceiverName('');
+      setReceiverPhoneLocal('');
     }
   }, [initialQuote]);
 
@@ -340,23 +411,25 @@ export default function OrderForm({ onSuccess, initialQuote, onCancelQuote, init
           matched: data.matched, reason: data.reason,
           name: data.zone?.name, color: data.zone?.color,
           distance_km: data.distance_km, delivery_cost_usd: data.delivery_cost_usd,
+          base_cost_usd: data.base_cost_usd,
           distance_source: data.distance_source,
           route_failed: data.route_failed,
           linear_distance_km: data.linear_distance_km,
           linear_cost_usd: data.linear_cost_usd,
           lat: data.lat, lng: data.lng,
+          blocked: data.blocked,
+          blocked_reason: data.blocked_reason,
+          applied_rule: data.applied_rule,
         });
         if (data.delivery_cost_usd !== undefined && !feeManuallyEdited) {
-          setDeliveryFee(String(data.delivery_cost_usd));
+          const roundedCost = (Math.round(Number(data.delivery_cost_usd) * 10) / 10).toFixed(1);
+          setDeliveryFee(roundedCost);
         }
       } catch { setDetectedZone(null); }
       setZoneCheckLoading(false);
     }, 500);
     return () => clearTimeout(timer);
   }, [deliveryAddress, orderType, distanceMode, manualCoords]);
-
-  // If user pastes a new URL, discard any prior manual pin adjustment
-  useEffect(() => { setManualCoords(null); }, [deliveryAddress]);
 
   const addFlavor = (f) => {
     setOrderItems(prev => {
@@ -380,47 +453,31 @@ export default function OrderForm({ onSuccess, initialQuote, onCancelQuote, init
     if (!newCustName || !newCustPhone) { toast.error('Completa nombre y telefono'); return; }
 
     const fullPhone = `${newCustPrefix}${newCustPhone}`;
-    const tempId = `temp_${Date.now()}`;
     const name = newCustName.trim();
     const gender = newCustGender;
+    setIsSavingCustomer(true);
 
-    const tempCustomer = {
-      id: tempId,
-      name,
-      phone: fullPhone,
-      gender,
-      total_orders: 0,
-      total_spent: 0,
-      created_at: new Date().toISOString(),
-    };
-
-    // 1. INSTANT (0ms): Update local state, select customer, uncheck quote, close dialog
-    setCustomers(prev => [tempCustomer, ...normalizeCustomers(prev).filter(c => String(c.id) !== String(tempId))]);
-    setSelectedCustomerId(tempId);
-    setSelectedCustomerObj(tempCustomer);
-    setIsQuote(false);
-    setShowCustomerDialog(false);
-    setNewCustName('');
-    setNewCustPhone('');
-    setNewCustGender(null);
-    toast.success('Cliente creado');
-
-    // 2. Async persistence in background
     try {
       const { data } = await api.post('/customers', { name, phone: fullPhone, gender });
       
-      // Replace tempId with real DB object in customers array & selectedCustomerId
+      // Replace with real DB object in customers array & selectedCustomerId
       if (data && data.id) {
         setCustomers(prev => {
           const list = normalizeCustomers(prev);
-          const filtered = list.filter(c => String(c.id) !== String(tempId) && String(c.id) !== String(data.id));
+          const filtered = list.filter(c => String(c.id) !== String(data.id));
           const updated = [data, ...filtered];
           setLocalCache('customers', updated);
           return updated;
         });
 
-        setSelectedCustomerId(prevId => (String(prevId) === String(tempId) ? data.id : prevId));
+        setSelectedCustomerId(data.id);
         setSelectedCustomerObj(data);
+        setIsQuote(false);
+        setShowCustomerDialog(false);
+        setNewCustName('');
+        setNewCustPhone('');
+        setNewCustGender(null);
+        toast.success(`Cliente ${data.name} creado y seleccionado`);
         notifyLocalChange('customers_changed', { self: true });
       }
     } catch (err) {
@@ -433,12 +490,16 @@ export default function OrderForm({ onSuccess, initialQuote, onCancelQuote, init
           const existing = foundList.find(c => c.phone && c.phone.replace(/[^0-9]/g, '') === fullPhone.replace(/[^0-9]/g, ''));
           if (existing) {
             setCustomers(prev => {
-              const list = normalizeCustomers(prev).filter(c => String(c.id) !== String(tempId));
+              const list = normalizeCustomers(prev);
               return [existing, ...list.filter(c => String(c.id) !== String(existing.id))];
             });
             setSelectedCustomerId(existing.id);
             setSelectedCustomerObj(existing);
             setIsQuote(false);
+            setShowCustomerDialog(false);
+            setNewCustName('');
+            setNewCustPhone('');
+            setNewCustGender(null);
             toast.info(`Cliente existente seleccionado: ${existing.name}`);
             return;
           }
@@ -446,39 +507,65 @@ export default function OrderForm({ onSuccess, initialQuote, onCancelQuote, init
           console.warn('Failed to search existing customer:', e);
         }
       }
-      // Rollback if request fails
-      setCustomers(prev => normalizeCustomers(prev).filter(c => String(c.id) !== String(tempId)));
-      setSelectedCustomerId(prevId => (String(prevId) === String(tempId) ? '' : prevId));
-      setSelectedCustomerObj(null);
       toast.error(err.response?.data?.detail || 'Error al guardar cliente');
+    } finally {
+      setIsSavingCustomer(false);
     }
   };
 
   const effectiveIsQuote = orderType === 'tienda' ? false : isQuote;
 
   const submitOrder = async () => {
-    if (!effectiveIsQuote && orderType !== 'tienda' && !selectedCustomerId) { toast.error('Selecciona un cliente o marca como cotizacion'); return; }
+    if (isSubmitting) return;
+    setSubmitError(null);
+
+    if (!effectiveIsQuote && orderType !== 'tienda' && !selectedCustomerId) {
+      const msg = 'Debes seleccionar un cliente registrado de la lista o crearlo con el botón "+ Nuevo" antes de crear el pedido.';
+      setSubmitError(msg);
+      toast.error('⚠️ Selecciona o registra un cliente antes de crear el pedido.');
+      return;
+    }
     const items = Object.values(orderItems).filter(i => i.quantity > 0);
-    if (items.length === 0) { toast.error('Agrega al menos un sabor'); return; }
-    if (scheduleMode === 'scheduled' && !scheduledFor) { toast.error('Indica fecha y hora programada'); return; }
+    if (items.length === 0) {
+      const msg = 'Debes seleccionar al menos un sabor / producto.';
+      setSubmitError(msg);
+      toast.error('Agrega al menos un sabor');
+      return;
+    }
+    if (scheduleMode === 'scheduled' && !scheduledFor) {
+      const msg = 'Indica la fecha y hora programada para el despacho.';
+      setSubmitError(msg);
+      toast.error('Indica fecha y hora programada');
+      return;
+    }
     let scheduled_iso = null;
     if (scheduleMode === 'scheduled' && scheduledFor) {
       try {
-        const d = new Date(scheduledFor);
-        if (!isNaN(d.getTime())) {
-          scheduled_iso = d.toISOString();
+        if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(scheduledFor)) {
+          scheduled_iso = new Date(`${scheduledFor}:00-04:00`).toISOString();
         } else {
-          toast.error('Fecha programada inválida');
-          return;
+          const d = new Date(scheduledFor);
+          if (!isNaN(d.getTime())) {
+            scheduled_iso = d.toISOString();
+          } else {
+            setSubmitError('La fecha programada es inválida.');
+            toast.error('Fecha programada inválida');
+            return;
+          }
         }
       } catch {
+        setSubmitError('La fecha programada es inválida.');
         toast.error('Fecha programada inválida');
         return;
       }
     }
 
+    const selectedCustomer = selectedCustomerObj || normalizeCustomers(customers).find(c => c && String(c.id) === String(selectedCustomerId));
+
     const payload = {
       customer_id: orderType === 'tienda' ? null : (selectedCustomerId || null),
+      customer_name: selectedCustomer ? selectedCustomer.name : undefined,
+      customer_phone: selectedCustomer ? selectedCustomer.phone : undefined,
       items: items.map(i => ({ flavor_id: i.id, flavor_name: i.name, quantity: i.quantity, price_usd: i.price_usd })),
       order_type: orderType,
       delivery_address: orderType === 'delivery' ? deliveryAddress : '',
@@ -490,10 +577,10 @@ export default function OrderForm({ onSuccess, initialQuote, onCancelQuote, init
         ? (quoteDescription || '').trim()
         : (initialQuote ? (initialQuote.quote_description || 'Cotización retomada').trim() : null),
       scheduled_for: scheduled_iso,
-      wait_for_notice: waitForNotice,
-      // Manual pin override: only send when user dragged the pin on the mini-map
-      lat: orderType === 'delivery' && manualCoords ? manualCoords.lat : null,
-      lng: orderType === 'delivery' && manualCoords ? manualCoords.lng : null,
+      wait_for_notice: orderType === 'delivery' ? waitForNotice : false,
+      // Manual pin override or detected zone coords
+      lat: orderType === 'delivery' ? (manualCoords ? manualCoords.lat : (detectedZone?.lat ?? null)) : null,
+      lng: orderType === 'delivery' ? (manualCoords ? manualCoords.lng : (detectedZone?.lng ?? null)) : null,
       velitas: velitas,
       receiver_name: receiverEnabled ? (receiverName || '').trim() || null : null,
       receiver_phone: receiverEnabled && receiverPhoneLocal
@@ -501,92 +588,61 @@ export default function OrderForm({ onSuccess, initialQuote, onCancelQuote, init
         : null,
     };
 
-    const quoteToDeleteId = initialQuote ? initialQuote.id : null;
+    const quoteToDeleteId = (!effectiveIsQuote && initialQuote) ? initialQuote.id : null;
     const wasQuote = effectiveIsQuote;
     const wasInitialQuote = !!initialQuote;
     const currentOrderType = orderType;
 
-    const selectedCustomer = normalizeCustomers(customers).find(c => c && c.id === selectedCustomerId);
-    const tempId = `temp_${Date.now()}`;
-    const itemsTotal = items.reduce((sum, i) => sum + i.quantity * i.price_usd, 0);
-    const fee = currentOrderType === 'delivery' ? parseFloat(deliveryFee || 0) : 0;
-
-    const optimisticItem = {
-      id: tempId,
-      order_number: wasQuote ? 'COT-NUEVA' : 'PED-NUEVO',
-      customer_id: selectedCustomerId || null,
-      customer_name: selectedCustomer ? selectedCustomer.name : (currentOrderType === 'tienda' ? 'Venta en Tienda' : '(Cotización sin cliente)'),
-      customer_phone: selectedCustomer ? selectedCustomer.phone : (currentOrderType === 'tienda' ? 'N/A' : ''),
-      customer_gender: selectedCustomer ? selectedCustomer.gender : null,
-      items: items.map((it, idx) => ({
-        id: `item_${tempId}_${idx}`,
-        flavor_id: it.id,
-        flavor_name: it.name,
-        quantity: it.quantity,
-        price_usd: it.price_usd
-      })),
-      order_type: currentOrderType,
-      delivery_address: currentOrderType === 'delivery' ? deliveryAddress : '',
-      lat: currentOrderType === 'delivery' && manualCoords ? manualCoords.lat : null,
-      lng: currentOrderType === 'delivery' && manualCoords ? manualCoords.lng : null,
-      delivery_id: null,
-      delivery_name: currentOrderType === 'pickup' ? 'Pickup en tienda' : (currentOrderType === 'tienda' ? 'Venta en tienda' : null),
-      delivery_fee: fee,
-      status: wasQuote ? 'cotizacion' : (currentOrderType === 'tienda' ? 'entregado' : 'pendiente'),
-      is_quote: wasQuote,
-      quote_description: wasQuote ? (quoteDescription || '').trim() : null,
-      scheduled_for: scheduled_iso,
-      wait_for_notice: waitForNotice,
-      total_usd: itemsTotal + fee,
-      items_total: itemsTotal,
-      notes: orderNotes,
-      velitas: velitas,
-      receiver_name: receiverEnabled ? (receiverName || '').trim() || null : null,
-      receiver_phone: receiverEnabled && receiverPhoneLocal ? `${receiverPhonePrefix}${(receiverPhoneLocal || '').replace(/[^0-9]/g, '')}` : null,
-      created_at: new Date().toISOString(),
-      updated_at: new Date().toISOString(),
-    };
-
-    // 1. INSTANT (0ms) FEEDBACK: Sound, Toast, Reset & Optimistic UI Insertion
-    if (!wasQuote) {
-      try { playNotificationSound('new_sale'); } catch { /* ignore */ }
+    if (!wasQuote && wasInitialQuote) {
+      payload.convert_from_quote_id = initialQuote.id;
     }
-    toast.success(
-      wasQuote ? (wasInitialQuote ? 'Cotización actualizada' : 'Cotización guardada') :
-      wasInitialQuote ? 'Cotización convertida en pedido' :
-      (currentOrderType === 'tienda' ? 'Venta en tienda creada y entregada' :
-       currentOrderType === 'pickup' ? 'Pedido (pickup) creado' : 'Pedido creado')
-    );
 
-    // Reset panel inputs instantly
-    setSelectedCustomerId(''); setSelectedCustomerObj(null); setOrderItems({}); setDeliveryAddress('');
-    setSelectedDelivery(''); setDeliveryFee(''); setOrderNotes('');
-    setDetectedZone(null); setFeeManuallyEdited(false); setOutOfZoneOverride(false);
-    setManualCoords(null); setWaitForNotice(false);
-    setVelitas(false); setReceiverEnabled(false); setReceiverName(''); setReceiverPhoneLocal('');
-    setOrderType('delivery'); setIsQuote(true); setQuoteDescription('');
-    setScheduleMode('queue'); setScheduledFor('');
-
-    // Instant callback to parent with optimistic item (inserts into list at 0ms!)
-    if (onSuccess) onSuccess(optimisticItem, quoteToDeleteId);
-
-    // 2. BACKGROUND SERVER CREATION
-    (async () => {
-      try {
+    setIsSubmitting(true);
+    try {
+      let savedResult = null;
+      if (wasQuote && wasInitialQuote) {
+        const res = await api.put(`/quotes/${initialQuote.id}`, payload);
+        savedResult = res.data;
+        if (onSuccess) onSuccess(savedResult, null);
+        notifyLocalChange('orders_changed', { quote_id: savedResult.id, order: savedResult, action: 'update_quote', self: true });
+        toast.success('Cotización actualizada');
+      } else {
         const res = await api.post('/orders', payload);
-        const createdOrder = res.data;
-        if (quoteToDeleteId) {
-          try { await api.delete(`/quotes/${quoteToDeleteId}`); }
-          catch (e) { console.warn('No se pudo eliminar la cotizacion original:', e?.message || e); }
+        savedResult = res.data;
+        if (onSuccess) onSuccess(savedResult, quoteToDeleteId);
+        notifyLocalChange('orders_changed', { order: savedResult, action: 'create', self: true });
+        if (!wasQuote) {
+          try { playNotificationSound('new_sale'); } catch { /* ignore */ }
         }
-        if (onSuccess) onSuccess(createdOrder, quoteToDeleteId);
-        notifyLocalChange('orders_changed');
-        loadData();
-      } catch (err) {
-        console.error('Error al guardar el pedido en el servidor:', err);
-        toast.error(err.response?.data?.detail || 'Error al procesar el pedido en el servidor');
+        toast.success(
+          wasQuote ? 'Cotización guardada con éxito' :
+          wasInitialQuote ? `Cotización convertida en pedido ${savedResult.order_number || ''}` :
+          (currentOrderType === 'tienda' ? `Venta en tienda creada (${savedResult.order_number || ''})` :
+           currentOrderType === 'pickup' ? `Pedido Pickup creado (${savedResult.order_number || ''})` :
+           `Pedido ${savedResult.order_number || ''} creado con éxito`)
+        );
       }
-    })();
+
+      // Reset panel inputs ONLY after server confirms success
+      setSubmitError(null);
+      setSelectedCustomerId(''); setSelectedCustomerObj(null); setOrderItems({}); setDeliveryAddress('');
+      setSelectedDelivery(''); setDeliveryFee(''); setOrderNotes('');
+      setDetectedZone(null); setFeeManuallyEdited(false); setOutOfZoneOverride(false);
+      setManualCoords(null); setWaitForNotice(false);
+      setVelitas(false); setReceiverEnabled(false); setReceiverName(''); setReceiverPhoneLocal('');
+      setOrderType('delivery'); setIsQuote(true); setQuoteDescription('');
+      setScheduleMode('queue'); setScheduledFor('');
+
+      loadData();
+    } catch (err) {
+      console.error('Error al guardar el pedido en el servidor:', err);
+      const errorDetail = err.response?.data?.detail || err.message || 'Error de conexión con el servidor';
+      const fullErrorMsg = `No se pudo crear el pedido: ${errorDetail}`;
+      setSubmitError(fullErrorMsg);
+      toast.error(`❌ ATENCIÓN: El pedido NO se creó (${errorDetail}). Los datos continúan en pantalla para reintentar.`);
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   const hasItems = Object.keys(orderItems).length > 0;
@@ -656,52 +712,76 @@ export default function OrderForm({ onSuccess, initialQuote, onCancelQuote, init
               <p className="text-[10px] font-semibold uppercase tracking-[0.15em] text-[#78686C]">Resumen del pedido</p>
               <button type="button" onClick={async () => {
                 const fee = orderType === 'delivery' ? parseFloat(deliveryFee || 0) : 0;
-                const parts = [];
-                if (fee > 0) parts.push(`El delivery seria ${formatUSD(fee)}`);
-                parts.push(`de tiramisu seria ${formatUSD(itemsTotal)}`);
-                parts.push(`para un total de ${formatUSD(totalUSD)}`);
-                const line1 = parts.join(', ') + '.';
-                const msg = `${line1}\n\nEn bolivares ${formatVES(totalUSD, bcvRate)}`;
+                let line1 = '';
+                if (fee > 0) {
+                  line1 = `El delivery seria ${formatUSD(fee)}, de tiramisu serian ${formatUSD(itemsTotal)}, para un total de ${formatUSD(totalUSD)} BCV.`;
+                } else {
+                  line1 = `Serian ${formatUSD(totalUSD)} BCV.`;
+                }
+                const msg = `${line1}\n*En bolivares ${formatVES(totalUSD, bcvRate)}*`;
                 try { await navigator.clipboard.writeText(msg); toast.success('Mensaje copiado'); } catch { toast.error('No se pudo copiar'); }
               }} data-testid="of-copy-summary" title="Copiar mensaje de precios"
                 className="flex items-center gap-1 h-6 px-2 rounded-full bg-[#501122]/10 hover:bg-[#501122]/20 text-[#501122] text-[9px] font-bold uppercase tracking-wider transition-colors">
                 <Copy className="h-3 w-3" />Copiar
               </button>
             </div>
-            <div className="space-y-2">
+            <div className="space-y-1.5">
               <div className="flex justify-between items-baseline">
-                <span className="text-xs text-[#501122]/80">Productos</span>
+                <span className="text-[11px] font-medium text-[#501122]/75">Productos</span>
                 <div className="text-right">
-                  <span className="font-heading text-sm text-[#501122]" data-testid="of-subtotal-usd">{formatUSD(itemsTotal)}</span>
+                  <span className="font-heading text-xs font-bold text-[#501122]" data-testid="of-subtotal-usd">{formatUSD(itemsTotal)}</span>
                   <span className="text-[10px] text-[#78686C] ml-1.5">{formatVES(itemsTotal, bcvRate)}</span>
                 </div>
               </div>
               {orderType === 'delivery' && parseFloat(deliveryFee || 0) > 0 && (
                 <div className="flex justify-between items-baseline">
-                  <span className="text-xs text-[#501122]/80">Delivery</span>
+                  <span className="text-[11px] font-medium text-[#501122]/75">Delivery</span>
                   <div className="text-right">
-                    <span className="font-heading text-sm text-[#501122]" data-testid="of-delivery-usd">{formatUSD(parseFloat(deliveryFee || 0))}</span>
+                    <span className="font-heading text-xs font-bold text-[#501122]" data-testid="of-delivery-usd">{formatDeliveryUSD(parseFloat(deliveryFee || 0))}</span>
                     <span className="text-[10px] text-[#78686C] ml-1.5">{formatVES(parseFloat(deliveryFee || 0), bcvRate)}</span>
                   </div>
                 </div>
               )}
-              <div className="border-t border-[#501122]/15 pt-2 flex justify-between items-baseline">
-                <span className="text-[10px] font-semibold uppercase tracking-[0.1em] text-[#501122]">Total</span>
-                <div className="text-right">
-                  <p className="font-heading text-2xl text-[#501122] leading-none" data-testid="of-total">{formatUSD(totalUSD)}</p>
-                  <p className="text-[10px] text-[#78686C] mt-0.5" data-testid="of-total-ves">{formatVES(totalUSD, bcvRate)}</p>
+              <div className="border-t border-[#501122]/15 pt-2 mt-1 space-y-2">
+                <div className="flex justify-between items-center px-0.5">
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-[#501122]">Total USD</span>
+                  <p className="font-heading text-[11px] font-bold text-[#501122] leading-none" data-testid="of-total">{formatUSD(totalUSD)}</p>
+                </div>
+                <div className="bg-[#501122]/[0.08] border border-[#501122]/15 rounded-xl px-3.5 py-2.5 flex justify-between items-baseline shadow-inner">
+                  <span className="text-xs font-bold uppercase tracking-wider text-[#501122]/85">Total Bs.</span>
+                  <p className="font-heading text-2xl sm:text-3xl font-extrabold text-[#501122] leading-none" data-testid="of-total-ves">{formatVES(totalUSD, bcvRate)}</p>
                 </div>
               </div>
             </div>
           </div>
           )}
-          <Button onClick={submitOrder} disabled={!hasItems || (!effectiveIsQuote && orderType !== 'tienda' && !selectedCustomerId)}
-            className={`w-full h-12 rounded-full text-sm font-bold disabled:opacity-40 transition-all hover:-translate-y-0.5 active:scale-95 shadow-md ${
+          {submitError && (
+            <div className="bg-red-50 border-2 border-red-400/80 rounded-2xl p-3.5 space-y-1.5 shadow-sm animate-in fade-in" data-testid="of-submit-error">
+              <div className="flex items-start gap-2.5 text-red-800">
+                <AlertCircle className="w-5 h-5 shrink-0 text-red-600 mt-0.5" />
+                <div className="flex-1 min-w-0">
+                  <p className="text-xs font-bold text-red-900">⚠️ El pedido NO fue creado</p>
+                  <p className="text-[11px] text-red-700 font-medium leading-relaxed mt-0.5">{submitError}</p>
+                  <p className="text-[10px] text-red-600/80 mt-1 font-semibold">Tus selecciones y datos continúan intactos en pantalla para que no tengas que escribirlos de nuevo.</p>
+                </div>
+              </div>
+            </div>
+          )}
+
+          <Button onClick={submitOrder} disabled={isSubmitting || !hasItems || (!effectiveIsQuote && orderType !== 'tienda' && !selectedCustomerId)}
+            className={`w-full h-12 rounded-full text-sm font-bold disabled:opacity-40 transition-all hover:-translate-y-0.5 active:scale-95 shadow-md flex items-center justify-center gap-2 ${
               effectiveIsQuote
                 ? 'bg-[#501122] hover:bg-[#3D0C19] text-white'
                 : 'bg-[#3F634A] hover:bg-[#2E4A37] text-white shadow-lg shadow-[#3F634A]/25 ring-2 ring-[#3F634A]/20'
             }`} data-testid="of-submit">
-            {effectiveIsQuote ? 'Guardar Cotizacion' : (initialQuote ? 'Convertir en Pedido' : 'Crear Pedido')}
+            {isSubmitting ? (
+              <>
+                <Loader2 className="w-5 h-5 animate-spin text-white" />
+                <span>{effectiveIsQuote ? 'Guardando cotización...' : (initialQuote ? 'Convirtiendo en pedido...' : 'Creando pedido...')}</span>
+              </>
+            ) : (
+              effectiveIsQuote ? 'Guardar Cotizacion' : (initialQuote ? 'Convertir en Pedido' : 'Crear Pedido')
+            )}
           </Button>
         </div>
       </aside>
@@ -776,8 +856,18 @@ export default function OrderForm({ onSuccess, initialQuote, onCancelQuote, init
                 <PopoverTrigger asChild>
                   <Button variant="outline" role="combobox" data-testid="of-customer-select"
                     className="w-full justify-between h-12 bg-white border-[#501122]/15 text-[#1F1517] hover:bg-[#F3EBE0] rounded-2xl">
-                    <span className="truncate">
-                      {selectedCustomer ? `${selectedCustomer.name} - ${selectedCustomer.phone}` : 'Buscar cliente...'}
+                    <span className="truncate flex items-center gap-1.5">
+                      {selectedCustomer ? (
+                        <>
+                          {selectedCustomer.customer_number != null && (
+                            <span className="text-[10px] font-mono font-extrabold bg-[#501122]/10 text-[#501122] px-1.5 py-0.5 rounded">
+                              #{selectedCustomer.customer_number}
+                            </span>
+                          )}
+                          <span>{selectedCustomer.name}</span>
+                          <span className="text-xs text-[#78686C]">({selectedCustomer.phone})</span>
+                        </>
+                      ) : 'Buscar cliente por nombre, telf o #...'}
                     </span>
                     <ChevronsUpDown className="ml-2 h-4 w-4 opacity-40 shrink-0" />
                   </Button>
@@ -785,7 +875,7 @@ export default function OrderForm({ onSuccess, initialQuote, onCancelQuote, init
                 <PopoverContent className="w-[--radix-popover-trigger-width] p-0 rounded-2xl border-[#501122]/10">
                   <Command shouldFilter={false}>
                     <CommandInput
-                      placeholder="Escribir nombre o telefono..."
+                      placeholder="Escribir nombre, teléfono o # cliente..."
                       value={customerSearch}
                       onValueChange={setCustomerSearch}
                       data-testid="of-customer-search"
@@ -812,7 +902,7 @@ export default function OrderForm({ onSuccess, initialQuote, onCancelQuote, init
                         {normalizeCustomers(customers).map(c => (
                           <CommandItem
                             key={c.id}
-                            value={`${c.name} ${c.phone}`}
+                            value={`${c.customer_number ? '#' + c.customer_number : ''} ${c.name} ${c.phone}`}
                             onSelect={() => {
                               setSelectedCustomerId(c.id);
                               setSelectedCustomerObj(c);
@@ -821,7 +911,18 @@ export default function OrderForm({ onSuccess, initialQuote, onCancelQuote, init
                             }}
                           >
                             <Check className={`mr-2 h-4 w-4 ${selectedCustomerId === c.id ? 'opacity-100' : 'opacity-0'}`} />
-                            <div>{c.name}<span className="ml-2 text-xs text-[#78686C]"><Phone className="h-3 w-3 inline mr-1" />{c.phone}</span></div>
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              {c.customer_number != null && (
+                                <span className="text-[10px] font-mono font-bold bg-[#501122]/10 text-[#501122] px-1.5 py-0.5 rounded">
+                                  #{c.customer_number}
+                                </span>
+                              )}
+                              <span className="font-semibold text-[#1F1517]">{c.name}</span>
+                              <span className="text-xs text-[#78686C] flex items-center gap-1">
+                                <Phone className="h-3 w-3 inline" />
+                                {c.phone}
+                              </span>
+                            </div>
                           </CommandItem>
                         ))}
                       </CommandGroup>
@@ -938,11 +1039,11 @@ export default function OrderForm({ onSuccess, initialQuote, onCancelQuote, init
               className={`flex items-center gap-2 px-5 py-2.5 rounded-full text-sm font-semibold transition-all ${orderType === 'delivery' ? 'bg-[#501122] text-white shadow-md' : 'text-[#78686C]'}`}>
               <Truck className="h-4 w-4" />Delivery
             </button>
-            <button type="button" onClick={() => setOrderType('pickup')} data-testid="of-type-pickup"
+            <button type="button" onClick={() => { setOrderType('pickup'); setWaitForNotice(false); }} data-testid="of-type-pickup"
               className={`flex items-center gap-2 px-5 py-2.5 rounded-full text-sm font-semibold transition-all ${orderType === 'pickup' ? 'bg-[#501122] text-white shadow-md' : 'text-[#78686C]'}`}>
               <ShoppingBag className="h-4 w-4" />Pickup
             </button>
-            <button type="button" onClick={() => { setOrderType('tienda'); setIsQuote(false); }} data-testid="of-type-tienda"
+            <button type="button" onClick={() => { setOrderType('tienda'); setIsQuote(false); setWaitForNotice(false); }} data-testid="of-type-tienda"
               className={`flex items-center gap-2 px-5 py-2.5 rounded-full text-sm font-semibold transition-all ${orderType === 'tienda' ? 'bg-emerald-700 text-white shadow-md' : 'text-[#78686C]'}`}>
               <Store className="h-4 w-4" />Tienda
             </button>
@@ -977,20 +1078,67 @@ export default function OrderForm({ onSuccess, initialQuote, onCancelQuote, init
                       <p className="text-sm font-bold text-amber-800">No se pudo calcular la ruta</p>
                       <p className="text-[11px] text-amber-700">Google Maps no respondio. Cambia el toggle a <span className="font-bold">&ldquo;Linea recta&rdquo;</span> para una estimacion aproximada.</p>
                       {detectedZone?.linear_distance_km !== undefined && (
-                        <p className="text-[10px] text-amber-700">Linea recta: {detectedZone.linear_distance_km} km &middot; ~${detectedZone.linear_cost_usd?.toFixed(2)}</p>
+                        <p className="text-[10px] text-amber-700">Linea recta: {detectedZone.linear_distance_km} km &middot; ~${detectedZone.linear_cost_usd != null ? (Math.round(detectedZone.linear_cost_usd * 10) / 10).toFixed(1) : ''}</p>
                       )}
                     </div>
+                  ) : detectedZone?.blocked ? (
+                    <div className="bg-amber-50/90 border-2 border-amber-300/80 rounded-2xl p-3.5 space-y-2.5 shadow-sm" data-testid="of-zone-blocked">
+                      <div className="flex items-start gap-2.5">
+                        <div className="w-8 h-8 rounded-xl bg-amber-500/20 text-amber-900 flex items-center justify-center shrink-0 mt-0.5">
+                          <AlertTriangle className="h-4 w-4 text-amber-700" />
+                        </div>
+                        <div className="flex-1 min-w-0">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="text-xs font-bold text-amber-900">⚠️ Advertencia: Zona con Restricción</span>
+                            {detectedZone.name && (
+                              <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-200/80 text-amber-900">
+                                {detectedZone.name}
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-[11px] text-amber-800 font-medium mt-0.5">
+                            {detectedZone.blocked_reason || 'Esta ubicación se encuentra dentro de una zona marcada como bloqueada o de difícil acceso.'}
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="bg-white/80 rounded-xl p-2.5 border border-amber-200 text-xs">
+                        <div className="flex justify-between items-center text-[#501122]">
+                          <span className="text-[11px] font-medium text-[#78686C]">Tarifa base por distancia:</span>
+                          <span className="font-bold text-[#3F634A] text-sm">
+                            ${detectedZone.delivery_cost_usd != null ? (Math.round(detectedZone.delivery_cost_usd * 10) / 10).toFixed(1) : ''}
+                            {detectedZone.distance_km !== undefined && (
+                              <span className="text-[10px] text-[#78686C] font-normal ml-1">({detectedZone.distance_km} km)</span>
+                            )}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
                   ) : detectedZone?.distance_km !== undefined ? (
-                    <div className="bg-[#3F634A]/10 border border-[#3F634A]/20 rounded-2xl p-3 flex items-center gap-3">
-                      <div className="w-9 h-9 rounded-full flex items-center justify-center shrink-0 bg-[#3F634A]">
-                        <MapPin className="h-4 w-4 text-white" />
+                    <div className="bg-[#3F634A]/10 border border-[#3F634A]/20 rounded-2xl p-3 space-y-1">
+                      <div className="flex items-center gap-3">
+                        <div className="w-9 h-9 rounded-full flex items-center justify-center shrink-0 bg-[#3F634A]">
+                          <MapPin className="h-4 w-4 text-white" />
+                        </div>
+                        <div className="flex-1 min-w-0">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <p className="text-xs font-semibold text-[#501122]">Costo de delivery calculado</p>
+                            {detectedZone.name && (
+                              <span className="px-2 py-0.2 rounded-full text-[10px] font-bold bg-[#501122]/10 text-[#501122]">
+                                {detectedZone.name}
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-[10px] text-[#78686C]">
+                            {detectedZone.distance_km} km {detectedZone.distance_source === 'linear' ? '(línea recta)' : '(ruta)'} &middot; <span className="font-bold text-[#3F634A]">${detectedZone.delivery_cost_usd != null ? (Math.round(detectedZone.delivery_cost_usd * 10) / 10).toFixed(1) : ''}</span>
+                          </p>
+                        </div>
                       </div>
-                      <div className="flex-1 min-w-0">
-                        <p className="text-xs font-semibold text-[#501122]">Costo de delivery calculated</p>
-                        <p className="text-[10px] text-[#78686C]">
-                          {detectedZone.distance_km} km {detectedZone.distance_source === 'linear' ? '(linea recta)' : '(ruta)'} &middot; <span className="font-bold text-[#3F634A]">${detectedZone.delivery_cost_usd?.toFixed(2)}</span>
+                      {detectedZone.applied_rule?.explanation && (
+                        <p className="text-[10px] text-[#501122] bg-white/70 px-2 py-1 rounded-lg border border-[#501122]/10 font-medium">
+                          ✨ {detectedZone.applied_rule.explanation}
                         </p>
-                      </div>
+                      )}
                     </div>
                   ) : null}
                 </div>
@@ -999,8 +1147,8 @@ export default function OrderForm({ onSuccess, initialQuote, onCancelQuote, init
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
               <div className="space-y-2">
                 <Label className="text-xs font-semibold uppercase tracking-[0.1em] text-[#78686C]">Costo delivery (USD)</Label>
-                <Input type="number" step="0.01" value={deliveryFee} onChange={(e) => { setDeliveryFee(e.target.value); setFeeManuallyEdited(true); }}
-                  placeholder="0.00" className="bg-white border-[#501122]/15 h-12 rounded-2xl px-4" data-testid="of-fee" />
+                <Input type="number" step="0.1" value={deliveryFee} onChange={(e) => { setDeliveryFee(e.target.value); setFeeManuallyEdited(true); }}
+                  placeholder="0.0" className="bg-white border-[#501122]/15 h-12 rounded-2xl px-4" data-testid="of-fee" />
               </div>
               <div className="space-y-2">
                 <Label className="text-xs font-semibold uppercase tracking-[0.1em] text-[#78686C]">Notas (opcional)</Label>
@@ -1082,45 +1230,18 @@ export default function OrderForm({ onSuccess, initialQuote, onCancelQuote, init
             </div>
           )}
 
-          {/* Fecha de entrega (En Cola vs Programada vs De esperar aviso) */}
-          <div className="space-y-2">
-            <Label className="text-xs font-semibold uppercase tracking-[0.1em] text-[#78686C] flex items-center gap-1.5">
-              <CalendarClock className="h-3.5 w-3.5" />Fecha de entrega
-            </Label>
-          <div className="flex flex-wrap gap-2 bg-[#F0E4D8] rounded-2xl p-1.5 w-fit">
-            <button type="button" onClick={() => { setScheduleMode('queue'); setScheduledFor(''); setWaitForNotice(false); }} data-testid="of-schedule-queue"
-              className={`px-4 py-2 rounded-full text-xs font-semibold transition-all ${scheduleMode === 'queue' && !waitForNotice ? 'bg-[#501122] text-white shadow-md' : 'text-[#78686C]'}`}>
-              En cola (ASAP)
-            </button>
-            <button type="button" onClick={() => {
-              setScheduleMode('scheduled');
-              setWaitForNotice(false);
-              if (!scheduledFor) {
-                const now = new Date();
-                const pad = (n) => String(n).padStart(2, '0');
-                setScheduledFor(`${now.getFullYear()}-${pad(now.getMonth()+1)}-${pad(now.getDate())}T${pad(now.getHours())}:${pad(now.getMinutes())}`);
-              }
-            }} data-testid="of-schedule-scheduled"
-              className={`px-4 py-2 rounded-full text-xs font-semibold transition-all ${scheduleMode === 'scheduled' && !waitForNotice ? 'bg-[#501122] text-white shadow-md' : 'text-[#78686C]'}`}>
-              Programar
-            </button>
-            <button type="button" onClick={() => setWaitForNotice(v => !v)} data-testid="of-schedule-wait-notice"
-              className={`px-4 py-2 rounded-full text-xs font-bold transition-all flex items-center gap-1.5 ${waitForNotice ? 'bg-gray-700 text-white shadow-md' : 'text-[#78686C] hover:text-[#501122]'}`}>
-              <Hourglass className="h-3.5 w-3.5" />De esperar aviso
-            </button>
-          </div>
-          {scheduleMode === 'scheduled' && !waitForNotice && (
-            <Input type="datetime-local" value={scheduledFor} onChange={(e) => setScheduledFor(e.target.value)}
-              className="bg-white border-[#501122]/15 h-12 rounded-2xl px-4" data-testid="of-scheduled-input" />
-          )}
-          {waitForNotice && (
-            <div className="p-2.5 rounded-xl bg-gray-100 border border-gray-300 text-gray-700 text-xs flex items-center gap-2">
-              <Hourglass className="h-4 w-4 shrink-0 text-gray-500 animate-pulse" />
-              <span>El pedido queda registrado como <strong>esperar aviso</strong> (aparecerá apagado en gris en el mapa).</span>
-            </div>
-          )}
+          {/* Fecha de entrega (En Cola vs Programada vs De esperar aviso) con selector intuitivo de dias y horas */}
+          <SchedulePicker
+            value={scheduledFor}
+            onChange={(newVal) => setScheduledFor(newVal)}
+            scheduleMode={scheduleMode}
+            onScheduleModeChange={(newMode) => setScheduleMode(newMode)}
+            waitForNotice={waitForNotice}
+            onWaitForNoticeChange={(newWait) => setWaitForNotice(newWait)}
+            showWaitNoticeOption={orderType === 'delivery'}
+            testIdPrefix="of"
+          />
         </div>
-      </div>
       </div>
       </div>{/* /right form column */}
 
@@ -1151,7 +1272,16 @@ export default function OrderForm({ onSuccess, initialQuote, onCancelQuote, init
                 <span className="text-lg">&#9792;</span>Mujer
               </button>
             </div>
-            <Button onClick={saveNewCustomer} className="w-full bg-[#501122] hover:bg-[#3D0C19] text-white h-12 rounded-full" data-testid="of-newcust-save">Guardar</Button>
+            <Button onClick={saveNewCustomer} disabled={isSavingCustomer} className="w-full bg-[#501122] hover:bg-[#3D0C19] text-white h-12 rounded-full flex items-center justify-center gap-2" data-testid="of-newcust-save">
+              {isSavingCustomer ? (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  <span>Guardando cliente...</span>
+                </>
+              ) : (
+                'Guardar'
+              )}
+            </Button>
           </div>
         </DialogContent>
       </Dialog>

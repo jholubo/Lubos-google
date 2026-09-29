@@ -5,7 +5,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import {
-  Loader2, RefreshCw, MapPin, Truck, Radio, Smartphone, Copy, Check, Clock, QrCode
+  Loader2, RefreshCw, MapPin, Truck, Radio, Smartphone, Copy, Check, Clock, QrCode, Power, ShieldCheck, Sun, Moon, Calendar, Sparkles
 } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
 import { saveCentralPointCoords } from '@/lib/centralPoint';
@@ -13,11 +13,16 @@ import { setLocalCache } from '@/lib/cache';
 
 export default function ConfigSection({ settings, exchangeRate, setExchangeRate, onSaved }) {
   const [fetchingRate, setFetchingRate] = useState(false);
+  const [tomorrowRateInfo, setTomorrowRateInfo] = useState(null);
   const [centralPointUrl, setCentralPointUrl] = useState('');
   const [savingCentral, setSavingCentral] = useState(false);
   const [deliveryDriverPct, setDeliveryDriverPct] = useState(String(settings.delivery_driver_pct ?? 85));
   const [savingDriverPct, setSavingDriverPct] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState(false);
+  const [trackingEnabled, setTrackingEnabled] = useState(settings.tracking_enabled ?? true);
+  const [savingTracking, setSavingTracking] = useState(false);
+  const [trackingAutoSchedule, setTrackingAutoSchedule] = useState(settings.tracking_auto_schedule ?? true);
+  const [savingSchedule, setSavingSchedule] = useState(false);
 
   const traccarEndpoint = typeof window !== 'undefined' ? `${window.location.origin}/api/traccar` : 'https://.../api/traccar';
 
@@ -38,13 +43,85 @@ export default function ConfigSection({ settings, exchangeRate, setExchangeRate,
     }
   }, [settings.delivery_driver_pct]);
 
+  useEffect(() => {
+    if (settings.tracking_enabled !== undefined) {
+      setTrackingEnabled(Boolean(settings.tracking_enabled));
+    }
+  }, [settings.tracking_enabled]);
+
+  useEffect(() => {
+    if (settings.tracking_auto_schedule !== undefined) {
+      setTrackingAutoSchedule(Boolean(settings.tracking_auto_schedule));
+    }
+  }, [settings.tracking_auto_schedule]);
+
+  const handleToggleTracking = async () => {
+    const nextVal = !trackingEnabled;
+    setSavingTracking(true);
+    try {
+      const { data } = await api.put('/settings', { tracking_enabled: nextVal });
+      const updatedVal = data?.tracking_enabled !== undefined ? Boolean(data.tracking_enabled) : nextVal;
+      setTrackingEnabled(updatedVal);
+      if (updatedVal) {
+        toast.success('Rastreo GPS encendido manualmente. Los repartidores transmitirán su ubicación en vivo.');
+      } else {
+        toast.success('Rastreo GPS apagado manualmente (Modo Ahorro). Servidor protegido de consultas.');
+      }
+      onSaved && onSaved();
+    } catch (err) {
+      console.error('Error toggling GPS tracking:', err);
+      toast.error('Error al cambiar el estado del rastreo GPS');
+    } finally {
+      setSavingTracking(false);
+    }
+  };
+
+  const handleToggleAutoSchedule = async () => {
+    const nextVal = !trackingAutoSchedule;
+    setSavingSchedule(true);
+    try {
+      const { data } = await api.put('/settings', {
+        tracking_auto_schedule: nextVal,
+        tracking_auto_start: '13:00',
+        tracking_auto_end: '21:15',
+      });
+      const updatedVal = data?.tracking_auto_schedule !== undefined ? Boolean(data.tracking_auto_schedule) : nextVal;
+      setTrackingAutoSchedule(updatedVal);
+      if (updatedVal) {
+        toast.success('Horario automático activado (1:00 PM a 9:15 PM hora Venezuela)');
+      } else {
+        toast.success('Horario automático pausado. El rastreo se controlará solo de forma manual.');
+      }
+      onSaved && onSaved();
+    } catch (err) {
+      console.error('Error toggling auto schedule:', err);
+      toast.error('Error al actualizar el horario automático');
+    } finally {
+      setSavingSchedule(false);
+    }
+  };
+
+  useEffect(() => {
+    // Initial fetch of bcv status to show upcoming rate if available (cached, no live crawl)
+    api.get('/bcv-rate?cached=true').then(({ data }) => {
+      if (data.tomorrowRate?.rate) {
+        setTomorrowRateInfo(data.tomorrowRate);
+      }
+    }).catch(() => {});
+  }, []);
+
   const fetchBCVRate = async () => {
     setFetchingRate(true);
     try {
       const { data } = await api.get('/bcv-rate');
       if (data.rate) {
         setExchangeRate(String(data.rate));
-        toast.success(`Tasa actualizada: ${data.rate}`);
+        setTomorrowRateInfo(data.tomorrowRate || null);
+        if (data.tomorrowRate?.rate) {
+          toast.success(`Tasa activa del día: ${data.rate} Bs (Próxima: ${data.tomorrowRate.rate} Bs)`);
+        } else {
+          toast.success(`Tasa del día sincronizada: ${data.rate} Bs`);
+        }
         onSaved && onSaved();
       }
     } catch { toast.error('No se pudo obtener la tasa BCV'); }
@@ -119,6 +196,18 @@ export default function ConfigSection({ settings, exchangeRate, setExchangeRate,
           <div className="bg-[#F3EBE0] rounded-2xl p-4 text-sm text-[#78686C]">
             <p>Ejemplo: $10.00 = {formatVES(10, parseFloat(exchangeRate) || 0)}</p>
           </div>
+          {tomorrowRateInfo?.rate ? (
+            <div className="bg-[#3F634A]/10 border border-[#3F634A]/25 rounded-2xl p-3.5 text-xs text-[#3F634A] flex items-start gap-2.5">
+              <Clock className="h-4 w-4 shrink-0 mt-0.5 text-[#3F634A]" />
+              <div className="space-y-0.5">
+                <p className="font-bold text-[#3F634A]">Próxima tasa programada:</p>
+                <p className="text-sm font-extrabold text-[#1F1517]">{tomorrowRateInfo.rate.toFixed(4)} Bs/USD</p>
+                <p className="text-[11px] text-[#78686C] leading-snug">
+                  Fecha valor BCV: <span className="font-semibold">{tomorrowRateInfo.fechaValor}</span>. Se activará automáticamente a las 00:00 del día correspondiente.
+                </p>
+              </div>
+            </div>
+          ) : null}
           {settings.updated_at && <p className="text-[10px] text-[#78686C]">Ultima actualizacion: {new Date(settings.updated_at).toLocaleString('es-VE', { timeZone: 'America/Caracas', day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' })}</p>}
           <Button onClick={saveSettings} className="w-full bg-[#501122] hover:bg-[#3D0C19] text-white h-12 rounded-full font-semibold shadow-md" data-testid="save-settings-btn">Guardar Tasa</Button>
         </div>
@@ -241,6 +330,210 @@ export default function ConfigSection({ settings, exchangeRate, setExchangeRate,
         <p className="text-xs text-[#78686C] mb-6">
           Abre la app <strong className="text-[#501122]">Traccar Client</strong> en el teléfono del repartidor, ingresa en <strong className="text-[#501122]">Ajustes</strong>, toca el botón de <strong className="text-[#501122]">Código QR</strong> al lado de "URL del servidor" y escanea este código:
         </p>
+
+        {/* Interruptor Maestro de Rastreo en Tiempo Real (Manual) */}
+        <div
+          className={`p-4 sm:p-5 rounded-2xl border transition-all mb-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-sm ${
+            trackingEnabled
+              ? 'bg-emerald-50/70 border-emerald-300/80'
+              : 'bg-amber-50/70 border-amber-300/80'
+          }`}
+          data-testid="gps-tracking-master-switch-card"
+        >
+          <div className="space-y-1.5 max-w-xl">
+            <div className="flex flex-wrap items-center gap-2">
+              <span
+                className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold transition-colors ${
+                  trackingEnabled
+                    ? 'bg-emerald-100 text-emerald-900 border border-emerald-300'
+                    : 'bg-amber-100 text-amber-950 border border-amber-300'
+                }`}
+              >
+                <span
+                  className={`w-2 h-2 rounded-full ${
+                    trackingEnabled ? 'bg-emerald-500 animate-ping' : 'bg-amber-500'
+                  }`}
+                />
+                {trackingEnabled ? 'Rastreo en Vivo: ENCENDIDO' : 'Rastreo en Vivo: APAGADO (Modo Ahorro)'}
+              </span>
+              <span className="text-[11px] font-semibold text-[#78686C] flex items-center gap-1">
+                <Power className="w-3.5 h-3.5 text-[#501122]" /> Control Manual Inmediato
+              </span>
+            </div>
+            <p className="text-xs text-[#1F1517] leading-relaxed">
+              {trackingEnabled ? (
+                <>
+                  Los repartidores transmiten coordenadas en tiempo real al mapa. Puedes <strong className="text-[#501122]">apagarlo manualmente</strong> aquí en cualquier momento cuando desees pausar la transmisión.
+                </>
+              ) : (
+                <>
+                  <strong className="text-amber-900">Rastreo pausado.</strong> El servidor descarta los pings de los repartidores sin escribir en la base de datos (0 consumo de recursos). Puedes <strong className="text-emerald-800">encenderlo manualmente</strong> cuando lo requieras.
+                </>
+              )}
+            </p>
+          </div>
+
+          <div className="flex items-center gap-3 shrink-0 self-start sm:self-center bg-white/90 border border-black/5 rounded-2xl px-4 py-2.5 shadow-inner">
+            <div className="text-right">
+              <p className="text-xs font-bold text-[#501122]">
+                {trackingEnabled ? 'En servicio' : 'Tienda cerrada'}
+              </p>
+              <p className="text-[10px] text-[#78686C]">
+                {trackingEnabled ? 'Transmitiendo GPS' : 'Ahorro activo'}
+              </p>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={trackingEnabled}
+              onClick={handleToggleTracking}
+              disabled={savingTracking}
+              className={`relative inline-flex h-8 w-14 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-[#501122] focus:ring-offset-2 ${
+                trackingEnabled ? 'bg-emerald-600' : 'bg-gray-300'
+              } ${savingTracking ? 'opacity-60 cursor-wait' : ''}`}
+              title={trackingEnabled ? 'Haga clic para apagar el rastreo manualmente' : 'Haga clic para encender el rastreo manualmente'}
+              data-testid="toggle-gps-tracking-btn"
+            >
+              <span
+                aria-hidden="true"
+                className={`pointer-events-none inline-block h-7 w-7 transform rounded-full bg-white shadow-md ring-0 transition duration-200 ease-in-out flex items-center justify-center ${
+                  trackingEnabled ? 'translate-x-6' : 'translate-x-0'
+                }`}
+              >
+                {savingTracking ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[#501122]" />
+                ) : trackingEnabled ? (
+                  <Power className="h-3.5 w-3.5 text-emerald-600" />
+                ) : (
+                  <Power className="h-3.5 w-3.5 text-gray-400" />
+                )}
+              </span>
+            </button>
+          </div>
+        </div>
+
+        {/* Tarjeta de Encendido y Apagado Automático por Horario (Venezuela) */}
+        <div
+          className="p-4 sm:p-5 rounded-2xl border border-[#501122]/15 bg-gradient-to-br from-[#FFFDF9] via-[#FAF5EE] to-[#F3EBE0]/80 mb-6 shadow-sm"
+          data-testid="gps-tracking-auto-schedule-card"
+        >
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-3.5 border-b border-[#501122]/10">
+            <div className="flex items-center gap-2.5">
+              <div className="w-9 h-9 rounded-xl bg-[#501122]/10 border border-[#501122]/20 flex items-center justify-center text-[#501122] shrink-0">
+                <Clock className="w-5 h-5 text-[#501122]" />
+              </div>
+              <div>
+                <div className="flex items-center gap-2">
+                  <h4 className="text-sm font-bold text-[#501122]">
+                    Encendido y Apagado Automático (Horario Venezuela)
+                  </h4>
+                  <span className="text-[10px] font-extrabold uppercase px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 border border-amber-200">
+                    VET (Caracas)
+                  </span>
+                </div>
+                <p className="text-xs text-[#78686C] mt-0.5">
+                  El servidor gestiona automáticamente el estado del GPS sin necesidad de intervención manual diaria.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-3 shrink-0 self-start sm:self-center bg-white border border-[#501122]/15 rounded-2xl px-3.5 py-2 shadow-sm">
+              <div className="text-right">
+                <p className="text-xs font-bold text-[#501122]">
+                  {trackingAutoSchedule ? 'Horario Automático' : 'Solo Manual'}
+                </p>
+                <p className="text-[10px] text-[#78686C]">
+                  {trackingAutoSchedule ? 'Activado' : 'Desactivado'}
+                </p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={trackingAutoSchedule}
+                onClick={handleToggleAutoSchedule}
+                disabled={savingSchedule}
+                className={`relative inline-flex h-7 w-12 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-[#501122] focus:ring-offset-2 ${
+                  trackingAutoSchedule ? 'bg-[#501122]' : 'bg-gray-300'
+                } ${savingSchedule ? 'opacity-60 cursor-wait' : ''}`}
+                title={trackingAutoSchedule ? 'Haga clic para desactivar el horario automático' : 'Haga clic para activar el horario automático'}
+                data-testid="toggle-auto-schedule-btn"
+              >
+                <span
+                  aria-hidden="true"
+                  className={`pointer-events-none inline-block h-6 w-6 transform rounded-full bg-white shadow-md ring-0 transition duration-200 ease-in-out flex items-center justify-center ${
+                    trackingAutoSchedule ? 'translate-x-5' : 'translate-x-0'
+                  }`}
+                >
+                  {savingSchedule ? (
+                    <Loader2 className="h-3 w-3 animate-spin text-[#501122]" />
+                  ) : trackingAutoSchedule ? (
+                    <Sparkles className="h-3 w-3 text-[#501122]" />
+                  ) : (
+                    <Clock className="h-3 w-3 text-gray-400" />
+                  )}
+                </span>
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mt-3.5">
+            {/* Box 1: Encendido 1:00 PM */}
+            <div className="bg-white/90 border border-emerald-200 rounded-xl p-3 flex items-start gap-3 shadow-xs">
+              <div className="w-8 h-8 rounded-lg bg-emerald-100 border border-emerald-300 flex items-center justify-center text-emerald-800 shrink-0 mt-0.5">
+                <Sun className="w-4 h-4 text-emerald-700" />
+              </div>
+              <div className="flex-1 min-w-0">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-emerald-900">
+                    Encendido Automático
+                  </span>
+                  <span className="text-xs font-black font-mono text-emerald-800 bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200">
+                    1:00 PM
+                  </span>
+                </div>
+                <p className="text-[11px] text-[#78686C] mt-1 leading-snug">
+                  A las <strong>13:00 hrs</strong> (Caracas) el rastreo se activa solo para el inicio de despachos de la tarde.
+                </p>
+              </div>
+            </div>
+
+            {/* Box 2: Apagado 9:15 PM */}
+            <div className="bg-white/90 border border-amber-200 rounded-xl p-3 flex items-start gap-3 shadow-xs">
+              <div className="w-8 h-8 rounded-lg bg-amber-100 border border-amber-300 flex items-center justify-center text-amber-800 shrink-0 mt-0.5">
+                <Moon className="w-4 h-4 text-amber-800" />
+              </div>
+              <div className="flex-1 min-w-0">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-amber-950">
+                    Apagado Automático
+                  </span>
+                  <span className="text-xs font-black font-mono text-amber-900 bg-amber-50 px-2 py-0.5 rounded border border-amber-200">
+                    9:15 PM
+                  </span>
+                </div>
+                <p className="text-[11px] text-[#78686C] mt-1 leading-snug">
+                  A las <strong>21:15 hrs</strong> (Caracas) pasa al Modo Ahorro, protegiendo al servidor de pings nocturnos.
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <div className="mt-3.5 flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-[#501122]/10 text-xs">
+            <div className="flex items-center gap-1.5 text-[#501122] font-medium">
+              <ShieldCheck className="w-4 h-4 text-emerald-600" />
+              <span>
+                {trackingAutoSchedule
+                  ? 'Programación en funcionamiento: Si necesitas cambiar el estado antes o después de estas horas, usa el interruptor manual.'
+                  : 'Programación pausada: El estado del rastreo permanece fijo hasta que lo cambies manualmente.'}
+              </span>
+            </div>
+            {settings.ve_current_time && (
+              <span className="font-mono text-[11px] text-[#78686C] bg-white px-2 py-0.5 rounded-md border border-[#501122]/10">
+                Hora VET actual: <strong>{settings.ve_current_time}</strong>
+              </span>
+            )}
+          </div>
+        </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
           {/* QR Server URL */}

@@ -26,50 +26,76 @@ export default function RecordsBar({ collapsed = false }) {
   const load = useCallback(async () => {
     // Instant cache read
     const cRec = getLocalCache('dashboard_records');
-    if (cRec && !data) setData(cRec);
+    if (cRec && typeof cRec === 'object' && cRec.today && cRec.month) {
+      setData((prev) => prev || cRec);
+    }
 
     try {
       const r = await api.get('/dashboard/records');
       const d = r.data;
-      setLocalCache('dashboard_records', d);
-      // On the very first load, just initialize refs without celebration.
-      if (!initializedRef.current) {
-        lastDailyBrokenRef.current = !!d?.today?.broken;
-        lastMonthlyBrokenRef.current = !!d?.month?.broken;
-        initializedRef.current = true;
-      } else {
-        if (d?.today?.broken && !lastDailyBrokenRef.current) fireConfetti('blue');
-        if (d?.month?.broken && !lastMonthlyBrokenRef.current) fireConfetti('purple');
-        lastDailyBrokenRef.current = !!d?.today?.broken;
-        lastMonthlyBrokenRef.current = !!d?.month?.broken;
+      if (d && typeof d === 'object' && d.today && d.month) {
+        setLocalCache('dashboard_records', d);
+        // On the very first load, just initialize refs without celebration.
+        if (!initializedRef.current) {
+          lastDailyBrokenRef.current = Boolean(d.today?.broken);
+          lastMonthlyBrokenRef.current = Boolean(d.month?.broken);
+          initializedRef.current = true;
+        } else {
+          if (d.today?.broken && !lastDailyBrokenRef.current) fireConfetti('blue');
+          if (d.month?.broken && !lastMonthlyBrokenRef.current) fireConfetti('purple');
+          lastDailyBrokenRef.current = Boolean(d.today?.broken);
+          lastMonthlyBrokenRef.current = Boolean(d.month?.broken);
+        }
+        setData(d);
       }
-      setData(d);
     } catch { /* keep last data */ }
-  }, [data]);
+  }, []);
 
   useEffect(() => {
-    load();
-    const id = setInterval(load, 30000);
-    const onVis = () => { if (document.visibilityState === 'visible') load(); };
-    document.addEventListener('visibilitychange', onVis);
-    window.addEventListener('lubos:orders-changed', load);
+    // If initially expanded, do one initial load
+    if (!collapsed) {
+      load();
+    }
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // When expanding sidebar via arrow toggle button or prop change
+  const prevCollapsedRef = useRef(collapsed);
+  useEffect(() => {
+    if (prevCollapsedRef.current === true && collapsed === false) {
+      load();
+    }
+    prevCollapsedRef.current = collapsed;
+  }, [collapsed, load]);
+
+  useEffect(() => {
+    // Trigger update specifically when the user clicks the sidebar arrow to expand
+    const onToggle = (e) => {
+      if (e.detail === false) {
+        load();
+      }
+    };
+    window.addEventListener('lubos:sidebar-toggle', onToggle);
     return () => {
-      clearInterval(id);
-      document.removeEventListener('visibilitychange', onVis);
-      window.removeEventListener('lubos:orders-changed', load);
+      window.removeEventListener('lubos:sidebar-toggle', onToggle);
     };
   }, [load]);
 
-  if (!data) return null;
-  const { today, month } = data;
+  if (!data || !data.today || !data.month) return null;
+  const today = data.today || { record: 0, revenue: 0, broken: false };
+  const month = data.month || { record: 0, revenue: 0, broken: false, is_first_month: true };
 
-  const dailyPct = today.record > 0 ? Math.min(100, (today.revenue / today.record) * 100) : 100;
-  const monthlyPct = month.is_first_month ? 100 : (month.record > 0 ? Math.min(100, (month.revenue / month.record) * 100) : 100);
-  const dailyBroken = today.broken;
-  const monthlyBroken = month.broken;
+  const todayRecord = Number(today.record) || 0;
+  const todayRevenue = Number(today.revenue) || 0;
+  const monthRecord = Number(month.record) || 0;
+  const monthRevenue = Number(month.revenue) || 0;
 
-  const todayTooltip = `Hoy: ${formatUSD(today.revenue)} / ${today.record > 0 ? formatUSD(today.record) : '--'} (${Math.round(dailyPct)}%)`;
-  const monthTooltip = `Mes: ${formatUSD(month.revenue)} / ${month.is_first_month ? 'definiendo' : formatUSD(month.record)} (${Math.round(monthlyPct)}%)`;
+  const dailyPct = todayRecord > 0 ? Math.min(100, (todayRevenue / todayRecord) * 100) : 100;
+  const monthlyPct = month.is_first_month ? 100 : (monthRecord > 0 ? Math.min(100, (monthRevenue / monthRecord) * 100) : 100);
+  const dailyBroken = Boolean(today.broken);
+  const monthlyBroken = Boolean(month.broken);
+
+  const todayTooltip = `Hoy: ${formatUSD(todayRevenue)} / ${todayRecord > 0 ? formatUSD(todayRecord) : '--'} (${Math.round(dailyPct)}%)`;
+  const monthTooltip = `Mes: ${formatUSD(monthRevenue)} / ${month.is_first_month ? 'definiendo' : formatUSD(monthRecord)} (${Math.round(monthlyPct)}%)`;
 
   // Collapsed Sidebar View: Sleek Vertical Bars
   if (collapsed) {
@@ -139,8 +165,8 @@ export default function RecordsBar({ collapsed = false }) {
             )}
           </span>
           <span className="font-bold text-[#1F1517] tabular-nums">
-            {formatUSD(today.revenue)}
-            <span className="text-[10px] text-[#78686C] font-normal"> / {today.record > 0 ? formatUSD(today.record) : '--'}</span>
+            {formatUSD(todayRevenue)}
+            <span className="text-[10px] text-[#78686C] font-normal"> / {todayRecord > 0 ? formatUSD(todayRecord) : '--'}</span>
           </span>
         </div>
         <div className="w-full h-1.5 bg-[#501122]/10 rounded-full overflow-hidden">
@@ -163,8 +189,8 @@ export default function RecordsBar({ collapsed = false }) {
             )}
           </span>
           <span className="font-bold text-[#1F1517] tabular-nums">
-            {formatUSD(month.revenue)}
-            <span className="text-[10px] text-[#78686C] font-normal"> / {month.is_first_month ? '---' : formatUSD(month.record)}</span>
+            {formatUSD(monthRevenue)}
+            <span className="text-[10px] text-[#78686C] font-normal"> / {month.is_first_month ? '---' : formatUSD(monthRecord)}</span>
           </span>
         </div>
         <div className="w-full h-1.5 bg-[#501122]/10 rounded-full overflow-hidden">

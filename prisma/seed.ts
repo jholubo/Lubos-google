@@ -119,7 +119,7 @@ async function main() {
     data: {
       id: 'u-jhonnylubo-admin',
       username: 'jhonnylubo',
-      password_hash: hashPassword('241198'),
+      password_hash: hashPassword('9422'),
       name: 'Jhonny lubo',
       role: 'admin',
     },
@@ -129,18 +129,19 @@ async function main() {
     data: {
       id: 'u-ivan-admin',
       username: 'ivan',
-      password_hash: hashPassword('1234'),
+      password_hash: hashPassword('9422'),
       name: 'Ivan',
       role: 'admin',
     },
   });
 
   const driversToEnsure = [
-    { username: 'joseangel', name: 'Jose Angel', role: 'repartidor' },
-    { username: 'victor', name: 'Victor', role: 'repartidor' },
-    { username: 'oscar', name: 'Oscar', role: 'repartidor' },
-    { username: 'ezequiel', name: 'Ezequiel', role: 'repartidor' },
-    { username: 'axel', name: 'Axel', role: 'repartidor' },
+    { username: 'joseangel', name: 'Jose Angel', role: 'repartidor', pass: '2906' },
+    { username: 'vito', name: 'Victor Manrique', role: 'delivery', pass: '8080' },
+    { username: 'oscar', name: 'Oscar', role: 'delivery', pass: '9422' },
+    { username: 'joherly', name: 'Joherly Pinilla', role: 'operador', pass: '1024' },
+    { username: 'ezequiel', name: 'Ezequiel', role: 'delivery', pass: '1234' },
+    { username: 'axel', name: 'Axel', role: 'delivery', pass: '1234' },
   ];
 
   const driverUserMap = new Map<string, string>();
@@ -148,7 +149,7 @@ async function main() {
     const u = await prisma.user.create({
       data: {
         username: d.username,
-        password_hash: hashPassword('1234'),
+        password_hash: hashPassword(d.pass || '1234'),
         name: d.name,
         role: d.role,
       },

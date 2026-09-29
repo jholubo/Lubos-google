@@ -29,9 +29,9 @@ const memoryStore: {
   users: [
     {
       id: 'u-jhonny-001',
-      username: 'jhonny',
-      password_hash: hashPassword('jhonny123'),
-      name: 'Jhonny',
+      username: 'jhonnylubo',
+      password_hash: hashPassword('9422'),
+      name: 'Jhonny lubo',
       role: 'admin',
       photo_data_url: null,
       location_lat: null,
@@ -42,9 +42,9 @@ const memoryStore: {
     {
       id: 'u-ivan-002',
       username: 'ivan',
-      password_hash: hashPassword('ivan123'),
-      name: 'Ivan',
-      role: 'vendedor',
+      password_hash: hashPassword('9422'),
+      name: 'Ivan Ochoa',
+      role: 'admin',
       photo_data_url: null,
       location_lat: null,
       location_lng: null,
@@ -54,9 +54,45 @@ const memoryStore: {
     {
       id: 'u-oscar-003',
       username: 'oscar',
-      password_hash: hashPassword('oscar123'),
-      name: 'Oscar',
+      password_hash: hashPassword('9422'),
+      name: 'Oscar Ochoa',
       role: 'delivery',
+      photo_data_url: null,
+      location_lat: null,
+      location_lng: null,
+      location_updated_at: null,
+      created_at: new Date('2024-01-01'),
+    },
+    {
+      id: 'u-vito-004',
+      username: 'vito',
+      password_hash: hashPassword('8080'),
+      name: 'Victor Manrique',
+      role: 'delivery',
+      photo_data_url: null,
+      location_lat: null,
+      location_lng: null,
+      location_updated_at: null,
+      created_at: new Date('2024-01-01'),
+    },
+    {
+      id: 'u-joseangel-005',
+      username: 'joseangel',
+      password_hash: hashPassword('2906'),
+      name: 'Jose Angel',
+      role: 'delivery',
+      photo_data_url: null,
+      location_lat: null,
+      location_lng: null,
+      location_updated_at: null,
+      created_at: new Date('2024-01-01'),
+    },
+    {
+      id: 'u-joherly-006',
+      username: 'joherly',
+      password_hash: hashPassword('1024'),
+      name: 'Joherly Pinilla',
+      role: 'operador',
       photo_data_url: null,
       location_lat: null,
       location_lng: null,
@@ -351,6 +387,7 @@ const memoryStore: {
       secondary_color: '#FBF7F0',
       app_title: "Lubo's Tiramisú",
       app_subtitle: 'Gestión y Logística',
+      tracking_enabled: true,
       updated_at: new Date(),
     },
   ],
@@ -598,9 +635,13 @@ export interface User {
   username: string;
   password_hash: string;
   name: string;
-  role: 'admin' | 'vendedor' | 'delivery' | string;
+  role: 'admin' | 'operador' | 'vendedor' | 'delivery' | string;
+  allowed_panels?: string[];
   photo_data_url?: string | null;
   color?: string | null;
+  phone?: string | null;
+  rif_ci?: string | null;
+  bank_info?: string | null;
   location?: {
     lat: number;
     lng: number;
@@ -611,6 +652,7 @@ export interface User {
 
 export interface Customer {
   id: string;
+  customer_number?: number | null;
   name: string;
   phone: string;
   gender?: string | null;
@@ -626,6 +668,7 @@ export interface Flavor {
   stock: number;
   stock_unlimited?: boolean;
   image?: string | null;
+  description?: string | null;
   sort_order?: number;
   created_at: string;
 }
@@ -706,6 +749,17 @@ export interface DeliveryZone {
   polygon: number[][];
   delivery_cost_usd: number;
   color: string;
+  rule_type: string; // 'multiplier' | 'fixed' | 'surcharge' | 'blocked'
+  multiplier: number;
+  fixed_cost_usd?: number | null;
+  surcharge_usd?: number | null;
+  is_active: boolean;
+  has_time_restriction: boolean;
+  start_time?: string | null;
+  end_time?: string | null;
+  days_of_week?: string | null;
+  description?: string | null;
+  priority: number;
   created_at: string;
 }
 
@@ -722,14 +776,36 @@ export interface Settings {
 // Helpers to format Prisma objects to frontend expectations
 export function formatUser(u: any): User {
   if (!u) return u;
+  let allowedPanels: string[] | undefined = undefined;
+  if (u.allowed_panels) {
+    if (Array.isArray(u.allowed_panels)) {
+      allowedPanels = u.allowed_panels;
+    } else if (typeof u.allowed_panels === 'string') {
+      try {
+        const parsed = JSON.parse(u.allowed_panels);
+        allowedPanels = Array.isArray(parsed) ? parsed : [parsed];
+      } catch {
+        allowedPanels = u.allowed_panels.split(',').map((s: string) => s.trim()).filter(Boolean);
+      }
+    }
+  } else if (u.role === 'operador' || u.role === 'vendedor') {
+    allowedPanels = ['nuevo-pedido', 'pedidos', 'clientes', 'formulas'];
+  } else if (u.role === 'admin') {
+    allowedPanels = ['resumen', 'pedidos', 'nuevo-pedido', 'finanzas', 'clientes', 'produccion', 'formulas'];
+  }
+
   return {
     id: u.id,
     username: u.username,
     password_hash: u.password_hash,
     name: u.name,
     role: u.role,
+    allowed_panels: allowedPanels,
     photo_data_url: u.photo_data_url,
     color: u.color,
+    phone: u.phone || null,
+    rif_ci: u.rif_ci || null,
+    bank_info: u.bank_info || null,
     location: u.location_lat != null && u.location_lng != null
       ? {
           lat: u.location_lat,
@@ -745,6 +821,7 @@ export function formatCustomer(c: any): Customer {
   if (!c) return c;
   return {
     id: c.id,
+    customer_number: c.customer_number != null ? Number(c.customer_number) : null,
     name: c.name,
     phone: c.phone,
     gender: c.gender,
@@ -763,6 +840,7 @@ export function formatFlavor(f: any): Flavor {
     stock: f.stock,
     stock_unlimited: f.stock_unlimited,
     image: f.image,
+    description: f.description || null,
     sort_order: f.sort_order ?? 0,
     created_at: f.created_at ? new Date(f.created_at).toISOString() : new Date().toISOString(),
   };
@@ -837,8 +915,19 @@ export function formatDeliveryZone(z: any): DeliveryZone {
     id: z.id,
     name: z.name,
     polygon: typeof z.polygon === 'string' ? JSON.parse(z.polygon) : (z.polygon || []),
-    delivery_cost_usd: z.delivery_cost_usd,
-    color: z.color,
+    delivery_cost_usd: z.delivery_cost_usd ?? 0,
+    color: z.color || '#501122',
+    rule_type: z.rule_type || 'multiplier',
+    multiplier: z.multiplier != null ? Number(z.multiplier) : 1.0,
+    fixed_cost_usd: z.fixed_cost_usd != null ? Number(z.fixed_cost_usd) : null,
+    surcharge_usd: z.surcharge_usd != null ? Number(z.surcharge_usd) : null,
+    is_active: z.is_active !== false,
+    has_time_restriction: Boolean(z.has_time_restriction),
+    start_time: z.start_time || null,
+    end_time: z.end_time || null,
+    days_of_week: z.days_of_week || null,
+    description: z.description || null,
+    priority: z.priority != null ? Number(z.priority) : 0,
     created_at: z.created_at ? new Date(z.created_at).toISOString() : new Date().toISOString(),
   };
 }

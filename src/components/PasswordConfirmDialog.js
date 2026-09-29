@@ -19,7 +19,10 @@ export default function PasswordConfirmDialog({ open, onOpenChange, onConfirm, t
   const handleConfirm = async () => {
     if (pwd !== ADMIN_PASS) { setError('Contrasena incorrecta'); return; }
     setBusy(true);
-    try { await onConfirm(); onOpenChange(false); }
+    try {
+      onOpenChange(false);
+      await onConfirm();
+    }
     catch (e) { setError(e?.message || 'Error al ejecutar'); }
     finally { setBusy(false); }
   };

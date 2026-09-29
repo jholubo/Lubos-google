@@ -2,14 +2,17 @@ import { useState, useMemo, useCallback, useEffect, useRef, memo } from 'react';
 import { GoogleMap, Marker, OverlayViewF, Polyline } from '@react-google-maps/api';
 import { SafeMapsLoader, DEFAULT_CENTER, DEFAULT_ZOOM, MAP_STYLES } from '@/lib/mapsLoader';
 import { Loader2, Maximize2, MapPin, Home, Crosshair, Frame, Package } from 'lucide-react';
+import { formatMapScheduleLabel, getCalendarDayDiff } from '@/lib/scheduleUtils';
 
 const STATUS_COLOR = {
-  pendiente: '#C27A29',  // amber
+  pendiente: '#C27A29',  // amber / amarillo normal
+  preparando: '#C27A29',
+  listo: '#C27A29',
   en_camino: '#4285F4',  // blue
 };
 
 // Deterministic hue per delivery id. Same delivery → same color, always.
-function deliveryColor(id) {
+export function deliveryColor(id) {
   const s = String(id || 'x');
   let h = 0;
   for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
@@ -17,24 +20,28 @@ function deliveryColor(id) {
   return `hsl(${hue}, 78%, 44%)`;
 }
 
-// Order pin color helper: when status is "en_camino" and assigned to driver, use driver's distinct color
-function getOrderPinColor(o, deliveryLocations = []) {
+// Order pin color helper:
+// When assigned to a driver (delivery_id), the pin immediately adopts that driver's color.
+// When unassigned (or removed), it reverts to its normal yellow/amber status color.
+export function getOrderPinColor(o, deliveryLocations = []) {
   if (o.wait_for_notice) return '#808080';
 
+  if (o.delivery_id) {
+    const driver = (deliveryLocations || []).find(dl => String(dl.delivery_id) === String(o.delivery_id));
+    if (driver?.color) return driver.color;
+    if (o.delivery_color) return o.delivery_color;
+    return deliveryColor(o.delivery_id);
+  }
+
   if (o.status === 'en_camino') {
-    if (o.delivery_id) {
-      const driver = (deliveryLocations || []).find(dl => String(dl.delivery_id) === String(o.delivery_id));
-      if (driver?.color) return driver.color;
-      return deliveryColor(o.delivery_id);
-    }
     return STATUS_COLOR.en_camino;
   }
 
-  return STATUS_COLOR[o.status] || '#501122';
+  return STATUS_COLOR[o.status] || '#C27A29';
 }
 
 // Distance calculation in meters between two lat/lng pairs
-function getDistanceMeters(lat1, lon1, lat2, lon2) {
+export function getDistanceMeters(lat1, lon1, lat2, lon2) {
   if (lat1 === lat2 && lon1 === lon2) return 0;
   const R = 6371000;
   const dLat = (lat2 - lat1) * Math.PI / 180;
@@ -47,7 +54,7 @@ function getDistanceMeters(lat1, lon1, lat2, lon2) {
 }
 
 // Pin SVG path
-const buildPinIcon = (color, opacity = 1) => ({
+export const buildPinIcon = (color, opacity = 1) => ({
   path: 'M12 2C8.13 2 5 5.13 5 9c0 5.25 7 13 7 13s7-7.75 7-13c0-3.87-3.13-7-7-7zm0 9.5a2.5 2.5 0 0 1 0-5 2.5 2.5 0 0 1 0 5z',
   fillColor: color,
   fillOpacity: opacity,
@@ -58,7 +65,7 @@ const buildPinIcon = (color, opacity = 1) => ({
 });
 
 // Memoized custom Overlay component for live delivery drivers to prevent flickering on position changes
-const LiveDriverOverlay = memo(({ d, position, pixelOffsetX, pixelOffsetY, color, isInactive }) => {
+export const LiveDriverOverlay = memo(({ d, position, pixelOffsetX, pixelOffsetY, color, isInactive }) => {
   const posLat = position?.lat;
   const posLng = position?.lng;
   const stablePosition = useMemo(() => ({ lat: posLat, lng: posLng }), [posLat, posLng]);
@@ -99,7 +106,25 @@ const LiveDriverOverlay = memo(({ d, position, pixelOffsetX, pixelOffsetY, color
   );
 });
 
-export function MapBody({ orders, height, centralPoint, centerRequestId = 0, defaultZoom = DEFAULT_ZOOM, hideCentralPin = false, draggablePinId = null, onPinDragEnd = null, showRoute = false, onRouteStatus = null, fitAllRequestId = 0, deliveryLocations = [], userPanned, setUserPanned }) {
+export function MapBody({ 
+  orders, 
+  height, 
+  centralPoint, 
+  centerRequestId = 0, 
+  defaultZoom = DEFAULT_ZOOM, 
+  hideCentralPin = false, 
+  draggablePinId = null, 
+  onPinDragEnd = null, 
+  showRoute = false, 
+  onRouteStatus = null, 
+  fitAllRequestId = 0, 
+  deliveryLocations = [], 
+  userPanned, 
+  setUserPanned, 
+  interactive = true, 
+  autoFitAll = false, 
+  fitPadding = null,
+}) {
   const [localUserPanned, setLocalUserPanned] = useState(false);
   const isPanned = userPanned !== undefined ? userPanned : localUserPanned;
   const setPanned = setUserPanned !== undefined ? setUserPanned : setLocalUserPanned;
@@ -110,10 +135,25 @@ export function MapBody({ orders, height, centralPoint, centerRequestId = 0, def
   const [now, setNow] = useState(Date.now());
 
   useEffect(() => {
-    const interval = setInterval(() => {
-      setNow(Date.now());
-    }, 15000);
-    return () => clearInterval(interval);
+    const updateNow = () => setNow(Date.now());
+    const interval = setInterval(updateNow, 60000);
+
+    const onVisibilityChange = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        updateNow();
+      }
+    };
+
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('focus', updateNow);
+    window.addEventListener('lubos:tab_visible', updateNow);
+
+    return () => {
+      clearInterval(interval);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('focus', updateNow);
+      window.removeEventListener('lubos:tab_visible', updateNow);
+    };
   }, []);
 
   const hasCentral = centralPoint && typeof centralPoint.lat === 'number' && typeof centralPoint.lng === 'number';
@@ -152,8 +192,7 @@ export function MapBody({ orders, height, centralPoint, centerRequestId = 0, def
         let scheduleLabel = null;
         if (o.scheduled_for) {
           try {
-            const d = new Date(o.scheduled_for);
-            scheduleLabel = d.toLocaleTimeString('es-VE', { hour: '2-digit', minute: '2-digit', hour12: true }).replace(/^0/, '');
+            scheduleLabel = formatMapScheduleLabel(o.scheduled_for);
           } catch (_) { /* ignore */ }
         }
         return { ...o, scheduleLabel };
@@ -242,13 +281,15 @@ export function MapBody({ orders, height, centralPoint, centerRequestId = 0, def
   useEffect(() => {
     if (!mapInstance || !window.google?.maps) return;
 
-    const isManualClick = fitAllRequestId > 0 && fitAllRequestId !== lastFitAllIdRef.current;
-    if (isManualClick) {
-      setPanned(false);
-      lastFitAllIdRef.current = fitAllRequestId;
-    } else {
-      if (fitAllRequestId <= 0) return;
-      if (isPanned) return;
+    if (!autoFitAll) {
+      const isManualClick = fitAllRequestId > 0 && fitAllRequestId !== lastFitAllIdRef.current;
+      if (isManualClick) {
+        setPanned(false);
+        lastFitAllIdRef.current = fitAllRequestId;
+      } else {
+        if (fitAllRequestId <= 0) return;
+        if (isPanned) return;
+      }
     }
 
     const pts = [];
@@ -268,18 +309,19 @@ export function MapBody({ orders, height, centralPoint, centerRequestId = 0, def
     try {
       const bounds = new window.google.maps.LatLngBounds();
       pts.forEach(p => bounds.extend(p));
-      mapInstance.fitBounds(bounds, 80);
+      const padding = fitPadding || 80;
+      mapInstance.fitBounds(bounds, padding);
     } catch { /* ignore */ }
-  }, [fitAllRequestId, isPanned, setPanned, mapInstance, hasCentral, centralPoint, orderPoints, deliveryLocations]);
+  }, [fitAllRequestId, autoFitAll, fitPadding, isPanned, setPanned, mapInstance, hasCentral, centralPoint, orderPoints, deliveryLocations]);
 
-  // Filter active live delivery drivers (seen in last 5 minutes)
+  // Filter active live delivery drivers (seen in last 15 minutes, matching server threshold)
   const activeDrivers = useMemo(() => {
     return (deliveryLocations || []).filter(d => {
       if (typeof d.lat !== 'number' || typeof d.lng !== 'number') return false;
       if (d.updated_at) {
         const updatedMs = new Date(d.updated_at).getTime();
-        const fiveMinutesAgo = now - 5 * 60 * 1000;
-        if (updatedMs < fiveMinutesAgo) return false;
+        const fifteenMinutesAgo = now - 15 * 60 * 1000;
+        if (updatedMs < fifteenMinutesAgo) return false;
       }
       return true;
     });
@@ -355,19 +397,36 @@ export function MapBody({ orders, height, centralPoint, centerRequestId = 0, def
     return { driversAtStore: storeDrivers, roadDriverMarkers: markers };
   }, [activeDrivers, hasCentral, centralPoint]);
 
+  const mapOptions = useMemo(() => {
+    const base = {
+      styles: MAP_STYLES,
+      streetViewControl: false,
+      mapTypeControl: false,
+      fullscreenControl: false,
+    };
+    if (interactive === false) {
+      return {
+        ...base,
+        gestureHandling: 'none',
+        draggable: false,
+        zoomControl: false,
+        scrollwheel: false,
+        disableDoubleClickZoom: true,
+        keyboardShortcuts: false,
+        clickableIcons: false,
+      };
+    }
+    return base;
+  }, [interactive]);
+
   return (
     <GoogleMap
       mapContainerStyle={{ width: '100%', height }}
       zoom={defaultZoom}
       onLoad={handleLoad}
       onZoomChanged={onZoomChanged}
-      onDragStart={() => setPanned(true)}
-      options={{
-        styles: MAP_STYLES,
-        streetViewControl: false,
-        mapTypeControl: false,
-        fullscreenControl: false,
-      }}
+      onDragStart={interactive !== false ? () => setPanned(true) : undefined}
+      options={mapOptions}
     >
       {routePath && (
         <>
@@ -408,7 +467,7 @@ export function MapBody({ orders, height, centralPoint, centerRequestId = 0, def
               >
                 <div className="flex items-center -space-x-1">
                   {driversAtStore.map((d) => {
-                    const isInactive = d.updated_at ? (now - new Date(d.updated_at).getTime() > 1 * 60 * 1000) : false;
+                    const isInactive = d.updated_at ? (now - new Date(d.updated_at).getTime() > 3 * 60 * 1000) : false;
                     const color = isInactive ? '#9CA3AF' : (d.color || deliveryColor(d.delivery_id));
                     return (
                       <span
@@ -492,7 +551,7 @@ export function MapBody({ orders, height, centralPoint, centerRequestId = 0, def
 
       {/* Ubicacion en vivo de los repartidores en ruta */}
       {roadDriverMarkers.map(({ driver: d, position, pixelOffsetX, pixelOffsetY }) => {
-        const isInactive = d.updated_at ? (now - new Date(d.updated_at).getTime() > 1 * 60 * 1000) : false;
+        const isInactive = d.updated_at ? (now - new Date(d.updated_at).getTime() > 3 * 60 * 1000) : false;
         const color = isInactive ? '#9CA3AF' : (d.color || deliveryColor(d.delivery_id));
         return (
           <LiveDriverOverlay
@@ -513,18 +572,29 @@ export function MapBody({ orders, height, centralPoint, centerRequestId = 0, def
 export function isScheduledForFutureDay(scheduledForStr) {
   if (!scheduledForStr) return false;
   try {
-    const nowVE = new Date(new Date().toLocaleString('en-US', { timeZone: 'America/Caracas' }));
-    const sched = new Date(scheduledForStr);
-    const schedVE = new Date(sched.toLocaleString('en-US', { timeZone: 'America/Caracas' }));
-    const todayStart = new Date(nowVE.getFullYear(), nowVE.getMonth(), nowVE.getDate()).getTime();
-    const schedStart = new Date(schedVE.getFullYear(), schedVE.getMonth(), schedVE.getDate()).getTime();
-    return schedStart > todayStart;
+    return getCalendarDayDiff(scheduledForStr) > 0;
   } catch (_) {
     return false;
   }
 }
 
-function DeliveryMapInner({ isLoaded, loadError, orders, title = 'Mapa de Entregas', subtitle, testId = 'delivery-map', hideFutureDays = true, centralPoint = null, expandHref = null, defaultHeight = 320, minimal = false, deliveryLocations = [], showRoute = false }) {
+function DeliveryMapInner({
+  isLoaded,
+  loadError,
+  orders,
+  allOrders,
+  users,
+  title = 'Mapa de Entregas',
+  subtitle,
+  testId = 'delivery-map',
+  hideFutureDays = true,
+  centralPoint = null,
+  expandHref = null,
+  defaultHeight = 320,
+  minimal = false,
+  deliveryLocations = [],
+  showRoute = false,
+}) {
   const [centerRequestId, setCenterRequestId] = useState(0);
   const [fitAllRequestId, setFitAllRequestId] = useState(0);
   const [userPanned, setUserPanned] = useState(false);
@@ -545,8 +615,12 @@ function DeliveryMapInner({ isLoaded, loadError, orders, title = 'Mapa de Entreg
     [deliveryLocations]
   );
 
-  const hasCentral = centralPoint && typeof centralPoint.lat === 'number' && typeof centralPoint.lng === 'number';
-  const showMap = validCount > 0 || activeDeliveriesCount > 0 || hasCentral;
+  const effectiveCentralPoint = useMemo(() => {
+    if (centralPoint && typeof centralPoint.lat === 'number' && typeof centralPoint.lng === 'number') {
+      return centralPoint;
+    }
+    return DEFAULT_CENTER;
+  }, [centralPoint]);
 
   // JS-based resizable wrapper (CSS `resize` is not supported on divs in Safari).
   // Users can drag the bottom edge/handle to grow the map up to viewport height.
@@ -594,8 +668,8 @@ function DeliveryMapInner({ isLoaded, loadError, orders, title = 'Mapa de Entreg
   }, [onDragMove, onDragEnd]);
 
   return (
-    <div className={`bg-white rounded-[1.5rem] border border-[#501122]/10 shadow-[0_8px_30px_rgba(80,17,34,0.03)] overflow-hidden ${minimal ? 'h-full flex flex-col' : ''}`} data-testid={testId}>
-      <div className={minimal ? 'flex-1 min-h-0 relative' : 'relative'}>
+    <div className={`bg-white rounded-[1.5rem] border border-[#501122]/10 shadow-[0_8px_30px_rgba(80,17,34,0.03)] overflow-hidden ${minimal ? 'h-full flex flex-col min-h-[340px]' : ''}`} data-testid={testId}>
+      <div className={minimal ? 'flex-1 min-h-[340px] relative' : 'relative'}>
         {loadError && (
           <p className="text-center py-10 text-[#78686C] text-sm">
             {loadError.message === 'GOOGLE_MAPS_KEY_MISSING'
@@ -606,24 +680,23 @@ function DeliveryMapInner({ isLoaded, loadError, orders, title = 'Mapa de Entreg
         {!isLoaded && !loadError && (
           <div className="flex justify-center py-10"><Loader2 className="h-5 w-5 animate-spin text-[#501122]" /></div>
         )}
-        {isLoaded && !showMap && (
-          <p className="text-center py-10 text-[#78686C] text-sm">No hay pedidos con ubicacion para mostrar</p>
-        )}
-        {isLoaded && showMap && (
+        {isLoaded && (
           <div
             ref={wrapperRef}
-            className={minimal ? 'w-full h-full relative' : 'min-h-[240px] relative'}
+            className={minimal ? 'w-full h-full min-h-[340px] relative' : 'min-h-[240px] relative'}
             style={{ height: minimal ? '100%' : `${mapHeight}px`, touchAction: draggingRef.current ? 'none' : undefined }}
             data-testid={`${testId}-resizable`}
           >
             {/* Top Center Floating Queue Badge */}
-            <div className="pointer-events-none absolute top-3 left-1/2 -translate-x-1/2 z-10 flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-white/95 backdrop-blur-md border border-[#501122]/15 shadow-md text-xs font-bold text-[#501122] select-none">
-              <Package className="h-4 w-4 text-[#C27A29]" />
-              <span>{validCount} {validCount === 1 ? 'pedido en cola' : 'pedidos en cola'}</span>
+            <div className="pointer-events-none absolute top-3 left-1/2 -translate-x-1/2 z-10 flex flex-col items-center gap-1.5 max-w-[92%] select-none">
+              <div className="flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-white/95 backdrop-blur-md border border-[#501122]/15 shadow-md text-xs font-bold text-[#501122]">
+                <Package className="h-4 w-4 text-[#C27A29]" />
+                <span>{validCount > 0 ? `${validCount} ${validCount === 1 ? 'pedido en cola' : 'pedidos en cola'}` : 'Sin entregas pendientes'}</span>
+              </div>
             </div>
 
             <div className="w-full h-full">
-              <MapBody orders={visibleOrders} height="100%" centralPoint={centralPoint} centerRequestId={centerRequestId} fitAllRequestId={fitAllRequestId} deliveryLocations={deliveryLocations} showRoute={showRoute} userPanned={userPanned} setUserPanned={setUserPanned} />
+              <MapBody orders={visibleOrders} height="100%" centralPoint={effectiveCentralPoint} centerRequestId={centerRequestId} fitAllRequestId={fitAllRequestId} deliveryLocations={deliveryLocations} showRoute={showRoute} userPanned={userPanned} setUserPanned={setUserPanned} />
             </div>
 
             {/* Bottom Center Floating Encuadrar Button */}

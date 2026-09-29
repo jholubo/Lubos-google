@@ -9,6 +9,7 @@ body {
   font-family: 'Inter', sans-serif;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
+  background-color: #FBF6CA;
 }
 
 .font-heading {
@@ -16,9 +17,28 @@ body {
   font-weight: 700;
 }
 
+@keyframes whatsappPop {
+  0% {
+    opacity: 0;
+    transform: scale(0.6) translateY(8px);
+  }
+  60% {
+    opacity: 1;
+    transform: scale(1.08) translateY(-2px);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+.animate-whatsapp-pop {
+  animation: whatsappPop 0.5s cubic-bezier(0.34, 1.56, 0.64, 1) both;
+}
+
 @layer base {
   :root {
-    --background: 35 42% 96%;
+    --background: 54 84% 89%;
     --foreground: 344 65% 19%;
     --card: 0 0% 100%;
     --card-foreground: 344 65% 19%;
@@ -116,3 +136,32 @@ body {
   transform: translateY(-2px);
   transition: all 0.4s ease;
 }
+
+/* ── GOOGLE MAPS CLEAN STYLES: HIDE TERMS, MAP DATA, AND REPORT ERROR ── */
+.gm-style-cc,
+.gm-style-mtc,
+.gmnoprint a,
+.gmnoprint span,
+a[href*="maps.google.com"],
+a[href*="google.com/intl"],
+a[title="Report errors in the road map or imagery to Google"],
+a[title*="Report errors"],
+a[title*="Términos de uso"],
+a[title*="Condiciones"],
+a[title*="Notificar un error"],
+.gm-bundled-control-on-bottom {
+  display: none !important;
+}
+
+/* ── HIDE SCROLLBAR UTILITY ── */
+.no-scrollbar::-webkit-scrollbar {
+  display: none !important;
+  width: 0 !important;
+  height: 0 !important;
+}
+
+.no-scrollbar {
+  -ms-overflow-style: none !important;
+  scrollbar-width: none !important;
+}
+

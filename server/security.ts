@@ -1,6 +1,6 @@
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
-import { Request, Response, NextFunction } from 'express';
+import type { Request, Response, NextFunction } from 'express';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'lubos_secret_key_123';
 
@@ -60,9 +60,14 @@ export function requireRoles(...roles: string[]) {
       return;
     }
     (req as any).user = user;
-    if (roles.length > 0 && !roles.includes(user.role)) {
-      res.status(403).json({ detail: 'Sin permisos suficientes' });
-      return;
+    if (roles.length > 0) {
+      const allowed = new Set(roles);
+      if (allowed.has('vendedor')) allowed.add('operador');
+      if (allowed.has('operador')) allowed.add('vendedor');
+      if (!allowed.has(user.role)) {
+        res.status(403).json({ detail: 'Sin permisos suficientes' });
+        return;
+      }
     }
     next();
   };

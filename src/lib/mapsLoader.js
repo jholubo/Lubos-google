@@ -3,8 +3,11 @@ import { useJsApiLoader } from '@react-google-maps/api';
 import { getLocalCache, setLocalCache } from '@/lib/cache';
 
 // Shared loader config so the Google Maps script is loaded once across the app
-export const GOOGLE_MAPS_LIBRARIES = ['visualization', 'geometry'];
-export const BUILD_TIME_KEY = (typeof process !== 'undefined' && process.env && process.env.REACT_APP_GOOGLE_MAPS_KEY) || '';
+export const GOOGLE_MAPS_LIBRARIES = ['geometry'];
+export const BUILD_TIME_KEY =
+  (typeof process !== 'undefined' && process.env && (process.env.REACT_APP_GOOGLE_MAPS_KEY || process.env.GOOGLE_MAPS_KEY)) ||
+  (typeof import.meta !== 'undefined' && import.meta.env && (import.meta.env.VITE_GOOGLE_MAPS_KEY || import.meta.env.REACT_APP_GOOGLE_MAPS_KEY)) ||
+  '';
 
 // Maracay, Aragua, Venezuela
 export const DEFAULT_CENTER = { lat: 10.2469, lng: -67.5958 };

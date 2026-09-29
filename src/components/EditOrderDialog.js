@@ -4,11 +4,12 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
 import { Label } from '@/components/ui/label';
-import { Pencil, MapPin, CalendarClock, DollarSign, FileText, Hourglass, Truck, ShoppingBag, Store, Sparkles, Loader2, CheckCircle2 } from 'lucide-react';
+import { Pencil, MapPin, CalendarClock, DollarSign, FileText, Hourglass, Truck, ShoppingBag, Store, Sparkles, Loader2, CheckCircle2, Clock, Calendar, Check } from 'lucide-react';
 import api from '@/lib/api';
 import { toast } from 'sonner';
 import { AddressMiniMap } from '@/components/OrderForm';
 import { getStoredCentralPoint, syncCentralPointWithBackend } from '@/lib/centralPoint';
+import { formatScheduledDate, getRemainingDaysOfWeek, getCaracasDateParts } from '@/lib/scheduleUtils';
 
 export default function EditOrderDialog({ order, open, onOpenChange, onSaved }) {
   const [form, setForm] = useState({
@@ -42,13 +43,10 @@ export default function EditOrderDialog({ order, open, onOpenChange, onSaved }) 
     if (!order) return;
     let sched = '';
     if (order.scheduled_for) {
-      try {
-        const d = new Date(order.scheduled_for);
-        if (!isNaN(d.getTime())) {
-          const pad = (n) => String(n).padStart(2, '0');
-          sched = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
-        }
-      } catch { sched = ''; }
+      const p = getCaracasDateParts(order.scheduled_for);
+      if (p) {
+        sched = `${p.dateStr}T${p.timeStr}`;
+      }
     }
     const oType = order.order_type || 'delivery';
     setForm({
@@ -79,11 +77,17 @@ export default function EditOrderDialog({ order, open, onOpenChange, onSaved }) 
         if (typeof res.data.lat === 'number' && typeof res.data.lng === 'number') {
           setDetectedCoords({ lat: res.data.lat, lng: res.data.lng });
         }
-        const cost = res.data.delivery_cost_usd ?? res.data.linear_cost_usd;
+        const rawCost = res.data.delivery_cost_usd ?? res.data.linear_cost_usd;
+        const cost = rawCost != null ? (Math.round(Number(rawCost) * 10) / 10).toFixed(1) : null;
         if (cost != null) {
-          setForm(prev => ({ ...prev, delivery_fee: String(cost) }));
+          setForm(prev => ({ ...prev, delivery_fee: cost }));
           setCalcSuccess(true);
-          toast.success(`Costo calculado: $${cost}`);
+        }
+        if (res.data.blocked) {
+          toast.warning(`⚠️ Advertencia: ${res.data.blocked_reason || 'Zona con restricción de acceso'}. Tarifa calculada: $${cost != null ? cost : '0.0'}. Consulta con el repartidor.`);
+        } else if (cost != null) {
+          const extra = res.data.applied_rule?.explanation ? ` (${res.data.applied_rule.explanation})` : '';
+          toast.success(`Costo calculado: $${cost}${extra}`);
         } else {
           toast.info('Coordenadas detectadas. Ingresa el costo de delivery si aplica.');
         }
@@ -104,11 +108,17 @@ export default function EditOrderDialog({ order, open, onOpenChange, onSaved }) 
         if (typeof res.data.lat === 'number' && typeof res.data.lng === 'number') {
           setDetectedCoords({ lat: res.data.lat, lng: res.data.lng });
         }
-        const cost = res.data.delivery_cost_usd ?? res.data.linear_cost_usd;
+        const rawCost = res.data.delivery_cost_usd ?? res.data.linear_cost_usd;
+        const cost = rawCost != null ? (Math.round(Number(rawCost) * 10) / 10).toFixed(1) : null;
         if (cost != null) {
-          setForm(prev => ({ ...prev, delivery_fee: String(cost) }));
+          setForm(prev => ({ ...prev, delivery_fee: cost }));
           setCalcSuccess(true);
-          toast.success(`Costo recalculado por posición: $${cost}`);
+        }
+        if (res.data.blocked) {
+          toast.warning(`⚠️ Advertencia: ${res.data.blocked_reason || 'Zona con restricción de acceso'}. Tarifa calculada: $${cost != null ? cost : '0.0'}. Consulta con el repartidor.`);
+        } else if (cost != null) {
+          const extra = res.data.applied_rule?.explanation ? ` (${res.data.applied_rule.explanation})` : '';
+          toast.success(`Costo recalculado por posición: $${cost}${extra}`);
         }
       }
     } catch (err) {
@@ -125,6 +135,7 @@ export default function EditOrderDialog({ order, open, onOpenChange, onSaved }) 
         ...prev,
         order_type: newType,
         delivery_fee: '0',
+        wait_for_notice: false,
       }));
       setDetectedCoords(null);
       setCalcSuccess(false);
@@ -144,13 +155,23 @@ export default function EditOrderDialog({ order, open, onOpenChange, onSaved }) 
     setBusy(true);
     try {
       const isDelivery = form.order_type === 'delivery';
+      let scheduled_iso = null;
+      if (form.scheduled_for) {
+        if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(form.scheduled_for)) {
+          scheduled_iso = new Date(`${form.scheduled_for}:00-04:00`).toISOString();
+        } else {
+          const d = new Date(form.scheduled_for);
+          if (!isNaN(d.getTime())) scheduled_iso = d.toISOString();
+        }
+      }
+
       const payload = {
         order_type: form.order_type,
         delivery_address: isDelivery ? (form.delivery_address || '') : '',
         delivery_fee: isDelivery ? parseFloat(form.delivery_fee || 0) : 0,
-        scheduled_for: form.scheduled_for && !isNaN(new Date(form.scheduled_for).getTime()) ? new Date(form.scheduled_for).toISOString() : null,
+        scheduled_for: scheduled_iso,
         notes: form.notes || '',
-        wait_for_notice: form.wait_for_notice,
+        wait_for_notice: isDelivery ? form.wait_for_notice : false,
       };
       if (isDelivery && detectedCoords) {
         payload.lat = detectedCoords.lat;
@@ -168,8 +189,8 @@ export default function EditOrderDialog({ order, open, onOpenChange, onSaved }) 
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="bg-white border-[#501122]/10 rounded-[1.5rem] max-w-lg" data-testid="edit-order-dialog">
-        <DialogHeader>
+      <DialogContent className="bg-white border-[#501122]/10 rounded-[1.5rem] max-w-lg max-h-[92vh] flex flex-col p-0 overflow-hidden" data-testid="edit-order-dialog">
+        <DialogHeader className="p-5 pb-3 border-b border-[#501122]/10 shrink-0">
           <DialogTitle className="text-[#501122] font-heading flex items-center gap-2">
             <Pencil className="h-4 w-4" />Editar pedido {order?.order_number}
           </DialogTitle>
@@ -177,7 +198,7 @@ export default function EditOrderDialog({ order, open, onOpenChange, onSaved }) 
             Modifica tipo de entrega, dirección, costo de delivery, horario o notas.
           </DialogDescription>
         </DialogHeader>
-        <div className="space-y-3.5">
+        <div className="space-y-3.5 overflow-y-auto px-5 py-4 flex-1">
           {/* Tipo de Pedido (Delivery vs Pickup) */}
           <div className="space-y-1.5">
             <Label className="text-xs font-semibold uppercase tracking-[0.1em] text-[#78686C]">
@@ -294,10 +315,10 @@ export default function EditOrderDialog({ order, open, onOpenChange, onSaved }) 
                 </Label>
                 <Input
                   type="number"
-                  step="0.01"
+                  step="0.1"
                   value={form.delivery_fee}
                   onChange={(e) => setForm({ ...form, delivery_fee: e.target.value })}
-                  placeholder="0.00"
+                  placeholder="0.0"
                   className="bg-[#F3EBE0] border-[#501122]/10 h-11 rounded-2xl px-3"
                   data-testid="edit-order-fee"
                 />
@@ -314,53 +335,100 @@ export default function EditOrderDialog({ order, open, onOpenChange, onSaved }) 
             )}
 
             <div className="space-y-2">
-              <Label className="text-xs font-semibold uppercase tracking-[0.1em] text-[#78686C] flex items-center gap-1.5">
-                <CalendarClock className="h-3.5 w-3.5" />Fecha programada
-              </Label>
-              <div className="flex gap-1.5">
-                <Input
-                  type="datetime-local"
-                  value={form.scheduled_for}
-                  onChange={(e) => setForm({ ...form, scheduled_for: e.target.value })}
-                  className="bg-[#F3EBE0] border-[#501122]/10 h-11 rounded-2xl px-2.5 flex-1 text-xs"
-                  data-testid="edit-order-schedule"
-                />
-                <button
-                  type="button"
-                  onClick={() => {
-                    const now = new Date();
-                    const pad = (n) => String(n).padStart(2, '0');
-                    setForm({ ...form, scheduled_for: `${now.getFullYear()}-${pad(now.getMonth()+1)}-${pad(now.getDate())}T${pad(now.getHours())}:${pad(now.getMinutes())}` });
-                  }}
-                  className="px-2.5 h-11 rounded-2xl bg-[#501122]/10 hover:bg-[#501122]/20 text-[#501122] text-[11px] font-bold whitespace-nowrap"
-                  data-testid="edit-order-schedule-now"
-                >
-                  Ahora
-                </button>
+              <div className="flex items-center justify-between">
+                <Label className="text-xs font-semibold uppercase tracking-[0.1em] text-[#78686C] flex items-center gap-1.5">
+                  <CalendarClock className="h-3.5 w-3.5" />Fecha programada
+                </Label>
+                {form.scheduled_for && (
+                  <button
+                    type="button"
+                    onClick={() => setForm({ ...form, scheduled_for: '' })}
+                    className="text-[10px] text-red-600 hover:underline font-semibold"
+                  >
+                    Quitar programación
+                  </button>
+                )}
+              </div>
+              <div className="space-y-2 bg-[#F3EBE0]/60 border border-[#501122]/10 rounded-2xl p-2.5">
+                {/* Day selector pills */}
+                <div className="flex flex-wrap gap-1">
+                  {getRemainingDaysOfWeek().map((opt) => {
+                    const currentP = getCaracasDateParts(form.scheduled_for);
+                    const isSelected = currentP && currentP.dateStr === opt.dateStr;
+                    return (
+                      <button
+                        key={opt.dateStr}
+                        type="button"
+                        onClick={() => {
+                          const curTime = currentP ? currentP.timeStr : '09:00';
+                          setForm({ ...form, scheduled_for: `${opt.dateStr}T${curTime}` });
+                        }}
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-all ${
+                          isSelected
+                            ? 'bg-[#501122] text-white border-[#501122] shadow-sm'
+                            : 'bg-white text-[#501122] border-[#501122]/15 hover:bg-[#F3EBE0]'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="flex gap-1.5">
+                  <Input
+                    type="datetime-local"
+                    value={form.scheduled_for}
+                    onChange={(e) => setForm({ ...form, scheduled_for: e.target.value })}
+                    className="bg-white border-[#501122]/15 h-10 rounded-xl px-2.5 flex-1 text-xs"
+                    data-testid="edit-order-schedule"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const now = new Date();
+                      const pad = (n) => String(n).padStart(2, '0');
+                      setForm({ ...form, scheduled_for: `${now.getFullYear()}-${pad(now.getMonth()+1)}-${pad(now.getDate())}T${pad(now.getHours())}:${pad(now.getMinutes())}` });
+                    }}
+                    className="px-2.5 h-10 rounded-xl bg-[#501122]/10 hover:bg-[#501122]/20 text-[#501122] text-[11px] font-bold whitespace-nowrap"
+                    data-testid="edit-order-schedule-now"
+                  >
+                    Ahora
+                  </button>
+                </div>
+
+                {form.scheduled_for && (
+                  <p className="text-[11px] font-bold text-[#501122] flex items-center gap-1">
+                    <CalendarClock className="h-3 w-3" />
+                    <span>{formatScheduledDate(form.scheduled_for)}</span>
+                  </p>
+                )}
               </div>
             </div>
           </div>
 
-          {/* Esperar aviso toggle */}
-          <div className="flex items-center justify-between p-3 rounded-2xl bg-[#F3EBE0]/60 border border-[#501122]/10">
-            <div className="flex items-center gap-2">
-              <Hourglass className={`h-4 w-4 ${form.wait_for_notice ? 'text-gray-700' : 'text-[#78686C]'}`} />
-              <div>
-                <p className="text-xs font-bold text-[#501122]">Esperar aviso del cliente</p>
-                <p className="text-[10px] text-[#78686C]">El mapa mostrará el pedido apagado en gris.</p>
+          {/* Esperar aviso toggle (solo delivery) */}
+          {form.order_type === 'delivery' && (
+            <div className="flex items-center justify-between p-3 rounded-2xl bg-[#F3EBE0]/60 border border-[#501122]/10">
+              <div className="flex items-center gap-2">
+                <Hourglass className={`h-4 w-4 ${form.wait_for_notice ? 'text-gray-700' : 'text-[#78686C]'}`} />
+                <div>
+                  <p className="text-xs font-bold text-[#501122]">Esperar aviso del cliente</p>
+                  <p className="text-[10px] text-[#78686C]">El mapa mostrará el pedido apagado en gris.</p>
+                </div>
               </div>
+              <button
+                type="button"
+                onClick={() => setForm({ ...form, wait_for_notice: !form.wait_for_notice })}
+                data-testid="edit-order-wait-notice-toggle"
+                className={`h-8 px-3 rounded-full text-xs font-bold transition-all flex items-center gap-1 ${
+                  form.wait_for_notice ? 'bg-gray-700 text-white shadow-sm' : 'bg-white border border-[#501122]/15 text-[#78686C]'
+                }`}
+              >
+                {form.wait_for_notice ? 'Activado' : 'Desactivado'}
+              </button>
             </div>
-            <button
-              type="button"
-              onClick={() => setForm({ ...form, wait_for_notice: !form.wait_for_notice })}
-              data-testid="edit-order-wait-notice-toggle"
-              className={`h-8 px-3 rounded-full text-xs font-bold transition-all flex items-center gap-1 ${
-                form.wait_for_notice ? 'bg-gray-700 text-white shadow-sm' : 'bg-white border border-[#501122]/15 text-[#78686C]'
-              }`}
-            >
-              {form.wait_for_notice ? 'Activado' : 'Desactivado'}
-            </button>
-          </div>
+          )}
 
           {/* Notas */}
           <div className="space-y-2">
@@ -376,26 +444,26 @@ export default function EditOrderDialog({ order, open, onOpenChange, onSaved }) 
               data-testid="edit-order-notes"
             />
           </div>
+        </div>
 
-          {/* Botones */}
-          <div className="flex gap-2 pt-2">
-            <Button
-              variant="outline"
-              onClick={() => onOpenChange(false)}
-              className="flex-1 border-[#501122]/15 text-[#501122] rounded-full h-11"
-              data-testid="edit-order-cancel"
-            >
-              Cancelar
-            </Button>
-            <Button
-              onClick={handleSave}
-              disabled={busy}
-              className="flex-1 bg-[#501122] hover:bg-[#3D0C19] text-white rounded-full h-11 font-semibold"
-              data-testid="edit-order-save"
-            >
-              {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : 'Guardar'}
-            </Button>
-          </div>
+        {/* Botones - Fijos al pie del modal siempre visibles */}
+        <div className="p-4 border-t border-[#501122]/10 bg-[#FAF7F2] shrink-0 flex gap-2">
+          <Button
+            variant="outline"
+            onClick={() => onOpenChange(false)}
+            className="flex-1 border-[#501122]/15 text-[#501122] rounded-full h-11 hover:bg-white"
+            data-testid="edit-order-cancel"
+          >
+            Cancelar
+          </Button>
+          <Button
+            onClick={handleSave}
+            disabled={busy}
+            className="flex-1 bg-[#501122] hover:bg-[#3D0C19] text-white rounded-full h-11 font-semibold shadow-md"
+            data-testid="edit-order-save"
+          >
+            {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : 'Guardar'}
+          </Button>
         </div>
       </DialogContent>
     </Dialog>

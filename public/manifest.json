@@ -20,7 +20,7 @@
   "display": "standalone",
   "theme_color": "#501122",
   "background_color": "#FBF7F0",
-  "orientation": "portrait",
+  "orientation": "any",
   "categories": ["business", "food", "productivity"]
 }
 
