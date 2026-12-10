@@ -59,6 +59,13 @@ import {
   evaluateZoneAlgorithm,
 } from './server/geo.ts';
 
+import {
+  uploadBase64ToSupabaseStorage,
+  uploadNestedBase64Images,
+  isBase64ImageString,
+  isSupabaseStorageConfigured,
+} from './server/supabaseStorage.ts';
+
 import axios from 'axios';
 import {
   getGoogleContactsSyncConfig,
@@ -734,7 +741,7 @@ app.get('/api/users/deliveries', requireRoles('admin', 'operador', 'vendedor'), 
 app.post('/api/users', requireRoles('admin'), async (req: Request, res: Response) => {
   try {
     await ensureUserWhatsappAccessColumn();
-    const { username, password, name, role, color, allowed_panels, phone, rif_ci, bank_info, whatsapp_access } = req.body || {};
+    const { username, password, name, role, color, allowed_panels, phone, rif_ci, bank_info, whatsapp_access, photo_data_url } = req.body || {};
     if (!username || !password || !name) {
       res.status(400).json({ detail: 'Faltan campos requeridos' });
       return;
@@ -748,9 +755,13 @@ app.post('/api/users', requireRoles('admin'), async (req: Request, res: Response
       ? (typeof allowed_panels === 'string' ? allowed_panels : JSON.stringify(allowed_panels))
       : null;
     const whatsappAccessBool = Boolean(whatsapp_access);
+    const newUserId = uuidv4();
+    const resolvedPhotoUrl = photo_data_url
+      ? await uploadBase64ToSupabaseStorage(photo_data_url, 'users', `user-${newUserId}`)
+      : null;
     const newUser = await prisma.user.create({
       data: {
-        id: uuidv4(),
+        id: newUserId,
         username,
         password_hash: hashPassword(password),
         name,
@@ -760,6 +771,7 @@ app.post('/api/users', requireRoles('admin'), async (req: Request, res: Response
         phone: phone || null,
         rif_ci: rif_ci || null,
         bank_info: bank_info || null,
+        photo_data_url: resolvedPhotoUrl || null,
         whatsapp_access: whatsappAccessBool,
       },
     });
@@ -816,7 +828,10 @@ async function handleUpdateUser(req: Request, res: Response) {
       updateData.password_hash = hashPassword(password);
     }
     if (photo_data_url !== undefined) {
-      updateData.photo_data_url = photo_data_url || null;
+      const uploadedPhoto = photo_data_url
+        ? await uploadBase64ToSupabaseStorage(photo_data_url, 'users', `user-${user_id}`)
+        : null;
+      updateData.photo_data_url = uploadedPhoto || null;
     }
     if (color !== undefined) {
       updateData.color = color || null;
@@ -1646,15 +1661,19 @@ app.post('/api/flavors', requireRoles('admin'), async (req: Request, res: Respon
       res.status(400).json({ detail: 'Nombre y precio USD requeridos' });
       return;
     }
+    const newFlavorId = uuidv4();
+    const uploadedFlavorImg = image
+      ? await uploadBase64ToSupabaseStorage(image, 'flavors', `flavor-${newFlavorId}`)
+      : null;
     const newFlavor = await prisma.flavor.create({
       data: {
-        id: uuidv4(),
+        id: newFlavorId,
         name,
         price_usd: parseFloat(price_usd),
         available: available ?? true,
         stock: parseInt(stock || '0', 10),
         stock_unlimited: Boolean(stock_unlimited),
-        image: image || null,
+        image: uploadedFlavorImg || null,
         description: description || null,
       },
     });
@@ -1698,6 +1717,10 @@ app.put('/api/flavors/:flavor_id', requireRoles('admin'), async (req: Request, r
       return;
     }
     const { name, price_usd, available, stock, stock_unlimited, image, description } = req.body || {};
+    const uploadedFlavorImg =
+      image !== undefined
+        ? (image ? await uploadBase64ToSupabaseStorage(image, 'flavors', `flavor-${flavor_id}`) : null)
+        : undefined;
     const updated = await prisma.flavor.update({
       where: { id: flavor_id },
       data: {
@@ -1706,7 +1729,7 @@ app.put('/api/flavors/:flavor_id', requireRoles('admin'), async (req: Request, r
         ...(available !== undefined && { available: Boolean(available) }),
         ...(stock !== undefined && { stock: parseInt(stock, 10) }),
         ...(stock_unlimited !== undefined && { stock_unlimited: Boolean(stock_unlimited) }),
-        ...(image !== undefined && { image }),
+        ...(uploadedFlavorImg !== undefined && { image: uploadedFlavorImg }),
         ...(description !== undefined && { description }),
       },
     });
@@ -4767,8 +4790,16 @@ app.put('/api/settings', requireRoles('admin'), async (req: Request, res: Respon
     }
     if (exchange_rate_ves !== undefined) updateData.exchange_rate_ves = parseFloat(exchange_rate_ves);
     if (delivery_driver_pct !== undefined) updateData.delivery_driver_pct = parseFloat(delivery_driver_pct);
-    if (logo_url !== undefined) updateData.logo_url = logo_url;
-    if (favicon_url !== undefined) updateData.favicon_url = favicon_url;
+    if (logo_url !== undefined) {
+      updateData.logo_url = logo_url
+        ? await uploadBase64ToSupabaseStorage(logo_url, 'branding', 'logo')
+        : logo_url;
+    }
+    if (favicon_url !== undefined) {
+      updateData.favicon_url = favicon_url
+        ? await uploadBase64ToSupabaseStorage(favicon_url, 'branding', 'favicon')
+        : favicon_url;
+    }
     if (font_family !== undefined) updateData.font_family = font_family;
     if (primary_color !== undefined) updateData.primary_color = primary_color;
     if (secondary_color !== undefined) updateData.secondary_color = secondary_color;
@@ -5523,9 +5554,20 @@ async function getPersistedSalesWebConfig(): Promise<Record<string, any>> {
   return salesWebConfigInFlightPromise;
 }
 
-async function savePersistedSalesWebConfig(config: Record<string, any>) {
+async function savePersistedSalesWebConfig(config: Record<string, any>): Promise<Record<string, any>> {
   const sanitized = sanitizeCacaoDensoInValue(config);
-  const finalConfig = sanitized.value;
+  const { value: uploadedConfig } = await uploadNestedBase64Images(
+    sanitized.value,
+    'sales-web',
+    'web'
+  );
+  const finalConfig = uploadedConfig;
+  // Mutate input reference so callers using `data` after awaiting receive the public URLs immediately
+  if (config && typeof config === 'object') {
+    for (const k of Object.keys(finalConfig)) {
+      config[k] = finalConfig[k];
+    }
+  }
   publicStoreInfoCache = null;
   cachedSalesWebConfigMemory = { data: finalConfig, expiresAt: Date.now() + 1800000 };
   try {
@@ -5543,6 +5585,7 @@ async function savePersistedSalesWebConfig(config: Record<string, any>) {
   } catch {}
 
   void syncHistoricalOrderItemFlavorNames();
+  return finalConfig;
 }
 
 // ── CANONICAL INTERNAL VS CUSTOMER WEB FLAVOR NAME RESOLUTION (0 EXTRA DB QUERIES) ──
@@ -6440,13 +6483,14 @@ app.post('/api/public/receipt', async (req: Request, res: Response) => {
   try {
     const { image, customer_name, payment_method, reference, amount_usd } = req.body || {};
     if (!image || typeof image !== 'string') {
-      res.status(400).json({ detail: 'Imagen requerida en base64' });
+      res.status(400).json({ detail: 'Imagen requerida en base64 o URL' });
       return;
     }
     const receiptId = 'rec_' + uuidv4().substring(0, 12);
+    const storedImageUrl = (await uploadBase64ToSupabaseStorage(image, 'receipts', receiptId)) || image;
     const receiptData = {
       id: receiptId,
-      dataUrl: image,
+      dataUrl: storedImageUrl,
       customerName: customer_name || 'Cliente',
       amountUsd: typeof amount_usd === 'number' ? amount_usd : undefined,
       paymentMethod: payment_method || 'Pago Móvil',
@@ -6463,6 +6507,7 @@ app.post('/api/public/receipt', async (req: Request, res: Response) => {
       success: true,
       receipt_id: receiptId,
       receipt_url: receiptUrl,
+      public_image_url: storedImageUrl.startsWith('http') ? storedImageUrl : receiptUrl,
     });
   } catch (err: any) {
     console.error('Error uploading receipt:', err);
@@ -6491,6 +6536,10 @@ app.get('/api/public/receipts/:id', async (req: Request, res: Response) => {
     }
 
     if (req.query.raw === 'true') {
+      if (rec.dataUrl.startsWith('http://') || rec.dataUrl.startsWith('https://')) {
+        res.redirect(302, rec.dataUrl);
+        return;
+      }
       const matches = rec.dataUrl.match(/^data:([A-Za-z-+\/]+);base64,(.+)$/);
       if (matches && matches.length === 3) {
         const type = matches[1];
@@ -11725,22 +11774,30 @@ app.put('/api/pagomovil/bank-logos', requireRoles('admin', 'operador', 'vendedor
   try {
     const { logos } = req.body || {};
     if (typeof logos === 'object' && logos !== null) {
-      // 1. Guardar en Base de Datos PostgreSQL persistente
+      const { value: uploadedLogos } = await uploadNestedBase64Images(
+        logos,
+        'bank-logos',
+        'bank'
+      );
+      bankLogosMemCache = { logos: uploadedLogos, expiresAt: Date.now() + 300000 };
+      publicStoreInfoCache = null;
+
+      // 1. Guardar en Base de Datos PostgreSQL persistente (solo URLs públicas si Supabase Storage está activo)
       await prisma.appSettings.upsert({
         where: { key: 'app_settings' },
-        update: { bank_logos: logos },
-        create: { key: 'app_settings', bank_logos: logos },
+        update: { bank_logos: uploadedLogos },
+        create: { key: 'app_settings', bank_logos: uploadedLogos },
       });
 
       // 2. Backup en archivo local
       try {
-        fs.writeFileSync(BANK_LOGOS_FILE, JSON.stringify(logos, null, 2), 'utf-8');
+        fs.writeFileSync(BANK_LOGOS_FILE, JSON.stringify(uploadedLogos, null, 2), 'utf-8');
       } catch {}
 
       // 3. Notificar en tiempo real a todos los clientes conectados
-      broadcastEvent('bank_logos_updated', logos);
+      broadcastEvent('bank_logos_updated', uploadedLogos);
 
-      res.json({ success: true, logos });
+      res.json({ success: true, logos: uploadedLogos });
     } else {
       res.status(400).json({ detail: 'Formato de logos inválido' });
     }
@@ -12683,6 +12740,399 @@ async function injectSocialMetaIntoHtml(html: string, req: Request): Promise<str
   }
 }
 
+// ── FULL DATABASE BACKUP ENDPOINT (JSON & SQL) FOR MIGRATION ──
+function escapeSqlLiteral(val: any, dataType?: string): string {
+  if (val === null || val === undefined) return 'NULL';
+  if (typeof val === 'boolean') return val ? 'TRUE' : 'FALSE';
+  if (typeof val === 'number') return Number.isFinite(val) ? String(val) : 'NULL';
+  if (val instanceof Date) return `'${val.toISOString().replace(/'/g, "''")}'`;
+  if (typeof val === 'object') {
+    const jsonStr = JSON.stringify(val).replace(/'/g, "''");
+    return dataType === 'json' ? `'${jsonStr}'::json` : `'${jsonStr}'::jsonb`;
+  }
+  const str = String(val).replace(/'/g, "''");
+  return `'${str}'`;
+}
+
+app.get('/api/admin/backup-full', async (req: Request, res: Response) => {
+  try {
+    // 1. Authenticate admin via Bearer header, ?token= query param, or ?username=&password= query params
+    let isAuthorizedAdmin = false;
+
+    const queryToken = String(req.query.token || '').trim();
+    if (!req.headers.authorization && queryToken) {
+      req.headers.authorization = `Bearer ${queryToken}`;
+    }
+
+    if (req.headers.authorization) {
+      const currentUser = await getCurrentUser(req);
+      if (currentUser && currentUser.role === 'admin') {
+        isAuthorizedAdmin = true;
+      }
+    }
+
+    if (!isAuthorizedAdmin && req.query.username && req.query.password) {
+      const uname = String(req.query.username).trim();
+      const pass = String(req.query.password);
+      const u = await prisma.user.findFirst({
+        where: {
+          OR: [
+            { username: { equals: uname, mode: 'insensitive' } },
+            ...(uname.toLowerCase() === 'jhonny' ? [{ username: 'jhonnylubo' }] : []),
+          ],
+        },
+      });
+      if (u && u.role === 'admin' && verifyPassword(pass, u.password_hash)) {
+        isAuthorizedAdmin = true;
+      }
+    }
+
+    if (!isAuthorizedAdmin) {
+      res.status(401).json({
+        detail:
+          'No autorizado. Envía tu token JWT de admin (?token=TU_TOKEN o header Authorization: Bearer) o tus credenciales de admin (?username=jhonnylubo&password=TU_CLAVE).',
+      });
+      return;
+    }
+
+    const format = String(req.query.format || 'json').toLowerCase();
+    const metaOnly = String(req.query.meta_only || '') === '1';
+
+    // Inspect DATABASE_URL host structure safely (without leaking raw password)
+    const rawDbUrl = process.env.DATABASE_URL || '';
+    let dbLocationInfo = {
+      has_env_database_url: Boolean(process.env.DATABASE_URL),
+      host: 'unknown',
+      port: '5432',
+      database: 'unknown',
+      is_internal_or_unix_socket: false,
+      connection_type: 'unknown',
+    };
+    try {
+      if (rawDbUrl) {
+        const parsed = new URL(rawDbUrl);
+        const socketHost = parsed.searchParams.get('host') || '';
+        const hostName = parsed.hostname || socketHost || 'localhost';
+        const isInternal =
+          hostName === 'localhost' ||
+          hostName === '127.0.0.1' ||
+          hostName.startsWith('/cloudsql/') ||
+          socketHost.startsWith('/cloudsql/') ||
+          hostName.endsWith('.internal') ||
+          /^10\.|^172\.(1[6-9]|2[0-9]|3[0-1])\.|^192\.168\./.test(hostName);
+        dbLocationInfo = {
+          has_env_database_url: true,
+          host: socketHost || hostName,
+          port: parsed.port || '5432',
+          database: (parsed.pathname || '').replace(/^\//, '') || 'postgres',
+          is_internal_or_unix_socket: isInternal,
+          connection_type: socketHost.startsWith('/cloudsql/')
+            ? 'Google Cloud SQL Unix Socket (interno al contenedor)'
+            : isInternal
+            ? 'Red interna / Local al contenedor'
+            : 'Servidor PostgreSQL externo accesible por red',
+        };
+      }
+    } catch {
+      // ignore URL parse error
+    }
+
+    // Preferred table order to respect foreign key dependencies on restore
+    const preferredOrder = [
+      'User',
+      'Customer',
+      'Flavor',
+      'StockMovement',
+      'Order',
+      'OrderItem',
+      'Notification',
+      'DeliveryZone',
+      'AppSettings',
+      'WidgetSettings',
+      'PushSubscription',
+      'FinancialAccount',
+      'FinancialSupplier',
+      'FinancialMovement',
+      'InventoryItem',
+      'InventoryDeductionRule',
+      'InventoryMovement',
+      'Recipe',
+      'RecipeIngredient',
+      'ProductionFormula',
+      'PagoMovilNotification',
+      'DailyProduction',
+      'DailySalesClose',
+    ];
+
+    const tableRowsResult: Array<{ table_name: string }> = await prisma.$queryRawUnsafe(`
+      SELECT table_name
+      FROM information_schema.tables
+      WHERE table_schema = 'public'
+        AND table_type = 'BASE TABLE'
+        AND table_name != '_prisma_migrations'
+      ORDER BY table_name;
+    `);
+
+    const discoveredTables = tableRowsResult.map((r) => r.table_name);
+    const orderedTables = [
+      ...preferredOrder.filter((t) => discoveredTables.includes(t)),
+      ...discoveredTables.filter((t) => !preferredOrder.includes(t)),
+    ];
+
+    if (metaOnly) {
+      const counts: Record<string, number> = {};
+      for (const tbl of orderedTables) {
+        const cntRes: Array<{ cnt: number }> = await prisma.$queryRawUnsafe(
+          `SELECT COUNT(*)::int AS cnt FROM "${tbl}"`
+        );
+        counts[tbl] = cntRes[0]?.cnt ?? 0;
+      }
+      res.json({
+        db_location: dbLocationInfo,
+        tables: orderedTables,
+        row_counts: counts,
+      });
+      return;
+    }
+
+    // Fetch column data types so SQL generator casts JSON/JSONB columns properly
+    const colTypesResult: Array<{ table_name: string; column_name: string; data_type: string }> =
+      await prisma.$queryRawUnsafe(`
+        SELECT table_name, column_name, data_type
+        FROM information_schema.columns
+        WHERE table_schema = 'public';
+      `);
+    const colTypeMap = new Map<string, string>();
+    for (const c of colTypesResult) {
+      colTypeMap.set(`${c.table_name}.${c.column_name}`, c.data_type);
+    }
+
+    const tablesData: Record<string, any[]> = {};
+    const rowCounts: Record<string, number> = {};
+
+    for (const tbl of orderedTables) {
+      const rows: any[] = await prisma.$queryRawUnsafe(`SELECT * FROM "${tbl}"`);
+      tablesData[tbl] = rows;
+      rowCounts[tbl] = rows.length;
+    }
+
+    // Also include auxiliary JSON files stored on disk if present
+    let pageVisitsDisk: any = null;
+    try {
+      const pvPath = path.join(process.cwd(), 'page_visits.json');
+      if (fs.existsSync(pvPath)) {
+        pageVisitsDisk = JSON.parse(fs.readFileSync(pvPath, 'utf-8'));
+      }
+    } catch {}
+
+    const dateStamp = getVeTodayStr();
+
+    if (format === 'sql') {
+      const sqlLines: string[] = [];
+      sqlLines.push(`-- ============================================================================`);
+      sqlLines.push(`-- LUBOS TIRAMISU - RESPALDO COMPLETO POSTGRESQL (${new Date().toISOString()})`);
+      sqlLines.push(`-- Tablas incluidas: ${orderedTables.join(', ')}`);
+      sqlLines.push(`-- Instrucción de restauración:`);
+      sqlLines.push(`--   1. En el nuevo servidor ejecuta: npx prisma db push`);
+      sqlLines.push(`--   2. Luego importa este archivo: psql "$DATABASE_URL" -f lubos-backup-full-${dateStamp}.sql`);
+      sqlLines.push(`-- ============================================================================`);
+      sqlLines.push(`BEGIN;`);
+      sqlLines.push(`SET session_replication_role = 'replica';`);
+      sqlLines.push(``);
+      sqlLines.push(`ALTER TABLE "User" ADD COLUMN IF NOT EXISTS whatsapp_access BOOLEAN NOT NULL DEFAULT false;`);
+      sqlLines.push(`ALTER TABLE "Customer" ADD COLUMN IF NOT EXISTS "saved_locations" JSONB DEFAULT '[]'::jsonb;`);
+      sqlLines.push(`ALTER TABLE "PagoMovilNotification" ADD COLUMN IF NOT EXISTS verified_source TEXT;`);
+      sqlLines.push(``);
+
+      for (const tbl of orderedTables) {
+        const rows = tablesData[tbl] || [];
+        sqlLines.push(`-- Tabla: "${tbl}" (${rows.length} registros)`);
+        if (rows.length === 0) continue;
+
+        for (const row of rows) {
+          const cols = Object.keys(row);
+          const colNamesSql = cols.map((c) => `"${c}"`).join(', ');
+          const colValsSql = cols
+            .map((c) => escapeSqlLiteral(row[c], colTypeMap.get(`${tbl}.${c}`)))
+            .join(', ');
+          sqlLines.push(
+            `INSERT INTO "${tbl}" (${colNamesSql}) VALUES (${colValsSql}) ON CONFLICT DO NOTHING;`
+          );
+        }
+        sqlLines.push(``);
+      }
+
+      sqlLines.push(`SET session_replication_role = 'origin';`);
+      sqlLines.push(`COMMIT;`);
+
+      const sqlPayload = sqlLines.join('\n');
+      res.setHeader('Content-Type', 'application/sql; charset=utf-8');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="lubos-backup-full-${dateStamp}.sql"`
+      );
+      res.status(200).send(sqlPayload);
+      return;
+    }
+
+    // Default: Complete JSON backup
+    const backupPayload = {
+      backup_version: '1.0',
+      generated_at: new Date().toISOString(),
+      timezone: 'America/Caracas',
+      db_location: dbLocationInfo,
+      row_counts: rowCounts,
+      tables: tablesData,
+      disk_files: {
+        page_visits: pageVisitsDisk,
+      },
+    };
+
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="lubos-backup-full-${dateStamp}.json"`
+    );
+    res.status(200).send(JSON.stringify(backupPayload, null, 2));
+  } catch (err: any) {
+    console.error('Error generating full backup:', err);
+    res.status(500).json({ detail: 'Error al generar el respaldo completo', error: err?.message });
+  }
+});
+
+async function migrateExistingBase64ImagesToSupabase() {
+  if (!isSupabaseStorageConfigured()) {
+    return {
+      configured: false,
+      migrated: { users: 0, flavors: 0, settings_branding: 0, bank_logos: 0, sales_web_config: 0 },
+    };
+  }
+
+  const migrated = {
+    users: 0,
+    flavors: 0,
+    settings_branding: 0,
+    bank_logos: 0,
+    sales_web_config: 0,
+  };
+
+  try {
+    // 1. Migrate User.photo_data_url
+    const users = await prisma.user.findMany({
+      select: { id: true, photo_data_url: true },
+    });
+    for (const u of users) {
+      if (isBase64ImageString(u.photo_data_url)) {
+        const publicUrl = await uploadBase64ToSupabaseStorage(u.photo_data_url, 'users', `user-${u.id}`);
+        if (publicUrl && publicUrl !== u.photo_data_url) {
+          await prisma.user.update({
+            where: { id: u.id },
+            data: { photo_data_url: publicUrl },
+          });
+          migrated.users++;
+        }
+      }
+    }
+
+    // 2. Migrate Flavor.image
+    const flavors = await prisma.flavor.findMany({
+      select: { id: true, image: true },
+    });
+    for (const f of flavors) {
+      if (isBase64ImageString(f.image)) {
+        const publicUrl = await uploadBase64ToSupabaseStorage(f.image, 'flavors', `flavor-${f.id}`);
+        if (publicUrl && publicUrl !== f.image) {
+          await prisma.flavor.update({
+            where: { id: f.id },
+            data: { image: publicUrl },
+          });
+          migrated.flavors++;
+        }
+      }
+    }
+
+    // 3. Migrate AppSettings (logo_url, favicon_url, bank_logos, sales_web_config)
+    const settings = await prisma.appSettings.findUnique({
+      where: { key: 'app_settings' },
+    });
+    if (settings) {
+      const updatePayload: Record<string, any> = {};
+
+      if (isBase64ImageString(settings.logo_url)) {
+        const publicLogo = await uploadBase64ToSupabaseStorage(settings.logo_url, 'branding', 'logo');
+        if (publicLogo && publicLogo !== settings.logo_url) {
+          updatePayload.logo_url = publicLogo;
+          migrated.settings_branding++;
+        }
+      }
+
+      if (isBase64ImageString(settings.favicon_url)) {
+        const publicFavicon = await uploadBase64ToSupabaseStorage(settings.favicon_url, 'branding', 'favicon');
+        if (publicFavicon && publicFavicon !== settings.favicon_url) {
+          updatePayload.favicon_url = publicFavicon;
+          migrated.settings_branding++;
+        }
+      }
+
+      if (settings.bank_logos && typeof settings.bank_logos === 'object') {
+        const { value: nextBankLogos, uploadedCount } = await uploadNestedBase64Images(
+          settings.bank_logos,
+          'bank-logos',
+          'bank'
+        );
+        if (uploadedCount > 0) {
+          updatePayload.bank_logos = nextBankLogos;
+          migrated.bank_logos += uploadedCount;
+          bankLogosMemCache = { logos: nextBankLogos as Record<string, any>, expiresAt: Date.now() + 300000 };
+        }
+      }
+
+      if (settings.sales_web_config && typeof settings.sales_web_config === 'object') {
+        const { value: nextSalesWebConfig, uploadedCount } = await uploadNestedBase64Images(
+          settings.sales_web_config,
+          'sales-web',
+          'web'
+        );
+        if (uploadedCount > 0) {
+          updatePayload.sales_web_config = nextSalesWebConfig;
+          migrated.sales_web_config += uploadedCount;
+          cachedSalesWebConfigMemory = {
+            data: nextSalesWebConfig as Record<string, any>,
+            expiresAt: Date.now() + 1800000,
+          };
+        }
+      }
+
+      if (Object.keys(updatePayload).length > 0) {
+        await prisma.appSettings.update({
+          where: { key: 'app_settings' },
+          data: updatePayload,
+        });
+        publicStoreInfoCache = null;
+      }
+    }
+  } catch (err: any) {
+    console.warn('[SupabaseStorageMigration] Error no fatal migrando imágenes existentes:', err?.message || err);
+  }
+
+  return {
+    configured: true,
+    migrated,
+  };
+}
+
+app.post('/api/admin/migrate-images-to-supabase', requireRoles('admin'), async (_req: Request, res: Response) => {
+  try {
+    const result = await migrateExistingBase64ImagesToSupabase();
+    res.json({
+      success: true,
+      ...result,
+    });
+  } catch (err: any) {
+    res.status(500).json({ detail: 'Error migrando imágenes a Supabase Storage', error: err?.message });
+  }
+});
+
 async function startServer() {
   app.use('/sw.js', (_req, res, next) => {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
@@ -12823,6 +13273,18 @@ async function startServer() {
         await syncHistoricalOrderItemFlavorNames();
       } catch (err) {
         console.error('Error syncing historical flavor names:', err);
+      }
+
+      try {
+        if (isSupabaseStorageConfigured()) {
+          const migResult = await migrateExistingBase64ImagesToSupabase();
+          const totalMigrated = Object.values(migResult.migrated).reduce((a, b) => a + b, 0);
+          if (totalMigrated > 0) {
+            console.log('✅ Migradas imágenes Base64 existentes a Supabase Storage:', migResult.migrated);
+          }
+        }
+      } catch (err) {
+        console.warn('Error en migración automática de imágenes a Supabase Storage:', err);
       }
     })();
   });

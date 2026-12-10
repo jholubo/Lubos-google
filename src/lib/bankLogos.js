@@ -294,7 +294,15 @@ export async function saveCustomBankLogo(bankId, imageUrl) {
   window.dispatchEvent(new CustomEvent('lubos:bank_logos_updated', { detail: current }));
 
   try {
-    await api.put('/pagomovil/bank-logos', { logos: current });
+    const res = await api.put('/pagomovil/bank-logos', { logos: current });
+    if (res?.data?.logos && typeof res.data.logos === 'object') {
+      memoryBankLogos = res.data.logos;
+      try {
+        localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(res.data.logos));
+      } catch {}
+      window.dispatchEvent(new CustomEvent('lubos:bank_logos_updated', { detail: res.data.logos }));
+      return res.data.logos;
+    }
   } catch (err) {
     console.warn('Could not sync bank logos with server:', err);
   }

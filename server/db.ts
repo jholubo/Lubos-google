@@ -638,11 +638,21 @@ function matchesWhere(item: any, where: any): boolean {
 
 // Transparent Prisma Proxy that attempts DB queries and falls back seamlessly if DB is offline
 export const prisma: any = new Proxy(rawPrisma, {
-  get(target, modelName: string) {
+  get(target, modelName: string | symbol) {
     if (modelName === '$connect' || modelName === '$disconnect') {
       return async () => {};
     }
     const modelObj = (target as any)[modelName];
+    if (
+      typeof modelName === 'symbol' ||
+      String(modelName).startsWith('$') ||
+      String(modelName).startsWith('_')
+    ) {
+      return typeof modelObj === 'function' ? modelObj.bind(target) : modelObj;
+    }
+    if (modelObj === null || (typeof modelObj !== 'object' && typeof modelObj !== 'function')) {
+      return modelObj;
+    }
     return new Proxy(modelObj || {}, {
       get(mTarget, methodName: string) {
         return async (...args: any[]) => {
@@ -651,10 +661,10 @@ export const prisma: any = new Proxy(rawPrisma, {
               return await mTarget[methodName](...args);
             }
           } catch (err: any) {
-            console.warn(`[Prisma DB Offline/Fallback] ${modelName}.${methodName}:`, err?.message || err);
-            return executeMemoryMethod(modelName, methodName, args[0]);
+            console.warn(`[Prisma DB Offline/Fallback] ${String(modelName)}.${methodName}:`, err?.message || err);
+            return executeMemoryMethod(String(modelName), methodName, args[0]);
           }
-          return executeMemoryMethod(modelName, methodName, args[0]);
+          return executeMemoryMethod(String(modelName), methodName, args[0]);
         };
       },
     });
