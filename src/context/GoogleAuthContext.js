@@ -42,23 +42,39 @@ export function GoogleAuthProvider({ children }) {
     }
   }, []);
 
-  // Fetch initial central status from server on mount if user is logged in
+  // Hydrate central status from bootstrap payload (or fallback on non-bootstrap staff routes)
   useEffect(() => {
     const token = typeof window !== 'undefined' ? localStorage.getItem('token') : null;
     if (!token) return;
 
-    api.get('/pagomovil/status')
-      .then(({ data }) => {
-        if (data?.success) {
-          setSharedServerStatus(data);
-          // If local client doesn't have token but server reports connected, adopt the shared connected status
-          const hasLocal = Boolean(getStoredAccessToken() && getStoredGoogleUser());
-          if (!hasLocal) {
-            setConnectionStatus(data.status || (data.connected ? 'connected' : 'disconnected'));
-          }
-        }
-      })
-      .catch(() => {});
+    const path = typeof window !== 'undefined' ? window.location.pathname.toLowerCase() : '';
+    const isPublicOrRoom =
+      path === '/' ||
+      path === '/lubos' ||
+      path.startsWith('/lubos/') ||
+      path === '/pedir' ||
+      path === '/ordenar' ||
+      path.startsWith('/mapaentregas') ||
+      path.startsWith('/mapa-entregas') ||
+      path.startsWith('/salaentregas');
+    if (isPublicOrRoom) return;
+
+    const applyStatus = (statusObj) => {
+      if (!statusObj) return;
+      setSharedServerStatus(statusObj);
+      const hasLocal = Boolean(getStoredAccessToken() && getStoredGoogleUser());
+      if (!hasLocal) {
+        setConnectionStatus(statusObj.status || (statusObj.connected ? 'connected' : 'disconnected'));
+      }
+    };
+
+    const onBootstrap = (e) => {
+      if (e.detail?.pagomovil?.status) {
+        applyStatus(e.detail.pagomovil.status);
+      }
+    };
+    window.addEventListener('lubos:bootstrap-ready', onBootstrap);
+    return () => window.removeEventListener('lubos:bootstrap-ready', onBootstrap);
   }, []);
 
   // Listen to SSE / broadcast events for central status changes (propagated instantly from whichever admin connects/disconnects)
@@ -202,13 +218,16 @@ export function GoogleAuthProvider({ children }) {
     }
   }, [accessToken, attemptSilentTokenRefresh, googleUser, notifyServerStatus, sharedServerStatus?.connected]);
 
-  // No automatic periodic popup refreshes
+  // Initial one-time silent check when local accessToken is active (zero background polling; real-time arrives via CloudMailin webhook + SSE)
   useEffect(() => {
-    // Keep reference clean
-    return () => {
-      if (refreshIntervalRef.current) clearInterval(refreshIntervalRef.current);
-    };
-  }, []);
+    if (refreshIntervalRef.current) {
+      clearInterval(refreshIntervalRef.current);
+      refreshIntervalRef.current = null;
+    }
+    if (!accessToken) return;
+
+    syncPayments(accessToken, true);
+  }, [accessToken, syncPayments]);
 
   const connectGoogle = async () => {
     setIsLoggingIn(true);

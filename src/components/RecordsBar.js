@@ -3,6 +3,7 @@ import { Trophy } from 'lucide-react';
 import confetti from 'canvas-confetti';
 import api, { formatUSD } from '@/lib/api';
 import { getLocalCache, setLocalCache } from '@/lib/cache';
+import { useAuth } from '@/contexts/AuthContext';
 
 const fireConfetti = (color) => {
   const end = Date.now() + 2000;
@@ -17,14 +18,33 @@ const fireConfetti = (color) => {
 };
 
 export default function RecordsBar({ collapsed = false }) {
+  const { user } = useAuth();
+  const isAdmin = user?.role === 'admin';
   const [data, setData] = useState(null);
   // Track previous broken state so we trigger the confetti ONLY on the transition.
   const lastDailyBrokenRef = useRef(false);
   const lastMonthlyBrokenRef = useRef(false);
   const initializedRef = useRef(false);
 
+  const applyRecordsData = useCallback((d) => {
+    if (d && typeof d === 'object' && d.today && d.month) {
+      setLocalCache('dashboard_records', d);
+      if (!initializedRef.current) {
+        lastDailyBrokenRef.current = Boolean(d.today?.broken);
+        lastMonthlyBrokenRef.current = Boolean(d.month?.broken);
+        initializedRef.current = true;
+      } else {
+        if (d.today?.broken && !lastDailyBrokenRef.current) fireConfetti('blue');
+        if (d.month?.broken && !lastMonthlyBrokenRef.current) fireConfetti('purple');
+        lastDailyBrokenRef.current = Boolean(d.today?.broken);
+        lastMonthlyBrokenRef.current = Boolean(d.month?.broken);
+      }
+      setData(d);
+    }
+  }, []);
+
   const load = useCallback(async () => {
-    // Instant cache read
+    if (!isAdmin) return;
     const cRec = getLocalCache('dashboard_records');
     if (cRec && typeof cRec === 'object' && cRec.today && cRec.month) {
       setData((prev) => prev || cRec);
@@ -32,31 +52,24 @@ export default function RecordsBar({ collapsed = false }) {
 
     try {
       const r = await api.get('/dashboard/records');
-      const d = r.data;
-      if (d && typeof d === 'object' && d.today && d.month) {
-        setLocalCache('dashboard_records', d);
-        // On the very first load, just initialize refs without celebration.
-        if (!initializedRef.current) {
-          lastDailyBrokenRef.current = Boolean(d.today?.broken);
-          lastMonthlyBrokenRef.current = Boolean(d.month?.broken);
-          initializedRef.current = true;
-        } else {
-          if (d.today?.broken && !lastDailyBrokenRef.current) fireConfetti('blue');
-          if (d.month?.broken && !lastMonthlyBrokenRef.current) fireConfetti('purple');
-          lastDailyBrokenRef.current = Boolean(d.today?.broken);
-          lastMonthlyBrokenRef.current = Boolean(d.month?.broken);
-        }
-        setData(d);
-      }
+      applyRecordsData(r.data);
     } catch { /* keep last data */ }
-  }, []);
+  }, [applyRecordsData, isAdmin]);
 
   useEffect(() => {
-    // If initially expanded, do one initial load
-    if (!collapsed) {
-      load();
+    if (!isAdmin) return;
+    const cRec = getLocalCache('dashboard_records');
+    if (cRec && typeof cRec === 'object' && cRec.today && cRec.month) {
+      setData(cRec);
     }
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+    const onBootstrap = (e) => {
+      if (e.detail?.records) {
+        applyRecordsData(e.detail.records);
+      }
+    };
+    window.addEventListener('lubos:bootstrap-ready', onBootstrap);
+    return () => window.removeEventListener('lubos:bootstrap-ready', onBootstrap);
+  }, [applyRecordsData, isAdmin]);
 
   // When expanding sidebar via arrow toggle button or prop change
   const prevCollapsedRef = useRef(collapsed);
@@ -80,7 +93,7 @@ export default function RecordsBar({ collapsed = false }) {
     };
   }, [load]);
 
-  if (!data || !data.today || !data.month) return null;
+  if (!isAdmin || !data || !data.today || !data.month) return null;
   const today = data.today || { record: 0, revenue: 0, broken: false };
   const month = data.month || { record: 0, revenue: 0, broken: false, is_first_month: true };
 

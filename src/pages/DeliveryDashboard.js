@@ -11,9 +11,9 @@ import usePushSubscription from '@/hooks/usePushSubscription';
 import DeliveryMap from '@/components/DeliveryMap';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
-import { MessageCircle, MapPin, Check, Truck, Package, BarChart3, Undo2, DollarSign, CheckCircle2, Clock, Calendar, TrendingUp, Phone, ChevronDown, ChevronUp, ShoppingBag, Cake, Hourglass, LogOut, Volume2, VolumeX, Menu, X, Navigation, ExternalLink } from 'lucide-react';
+import { MessageCircle, MapPin, Check, Truck, Package, BarChart3, Undo2, DollarSign, CheckCircle2, Clock, Calendar, TrendingUp, Phone, ChevronDown, ChevronUp, ShoppingBag, Cake, Hourglass, LogOut, Volume2, VolumeX, Menu, X, Navigation, ExternalLink, Globe } from 'lucide-react';
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer } from 'recharts';
-import { formatScheduledDate, getCalendarDayDiff } from '@/lib/scheduleUtils';
+import { formatScheduledDate, getCalendarDayDiff, formatTimeCaracas, isWebOrder } from '@/lib/scheduleUtils';
 
 const statusColors = {
   pendiente: 'bg-[#C27A29]/15 text-[#C27A29]',
@@ -24,18 +24,77 @@ const statusColors = {
 const statusLabels = { pendiente: 'Pendiente', en_camino: 'En Camino', entregado: 'Entregado', cancelado: 'Cancelado' };
 
 // Build the maps URL the delivery opens for navigation. Priority:
-//  1) The exact URL the vendor pasted (or the canonical URL we rewrite when the pin
-//     is dragged) -> guarantees delivery sees the SAME pin location.
-//  2) Coord-based `?q=lat,lng` -> dropped-pin at exact coords (no search-API snap).
-//  3) Text search -> last resort when we only have a written address.
+//  1) Exact numeric coordinates (`order.lat, order.lng`) -> drops a fixed coordinate pin
+//     so Google Maps never snaps to another business/place with a similar name.
+//  2) Coordinates extracted from `delivery_address` (for legacy orders).
+//  3) Direct URL or text search fallback only when no numeric coordinates exist.
 function buildMapsHref(order) {
-  const addr = order?.delivery_address || '';
-  if (addr.startsWith('http')) return addr;
-  if (typeof order?.lat === 'number' && typeof order?.lng === 'number') {
-    return `https://www.google.com/maps/?q=${order.lat},${order.lng}`;
+  if (!order) return null;
+  if (
+    order.lat != null &&
+    order.lng != null &&
+    !isNaN(Number(order.lat)) &&
+    !isNaN(Number(order.lng))
+  ) {
+    return `https://www.google.com/maps?q=${Number(order.lat)},${Number(order.lng)}`;
   }
-  if (addr) return `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(addr)}`;
+  const addr = String(order.delivery_address || '').trim();
+  if (addr) {
+    const all3d4d = [...addr.matchAll(/!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)/g)];
+    if (all3d4d.length > 0) {
+      const last = all3d4d[all3d4d.length - 1];
+      return `https://www.google.com/maps?q=${last[1]},${last[2]}`;
+    }
+    const mq = addr.match(/[?&](?:q|query|ll|center|destination)=(-?\d+\.\d+)\s*(?:,|%2C)\s*(-?\d+\.\d+)/i);
+    if (mq) return `https://www.google.com/maps?q=${mq[1]},${mq[2]}`;
+    const mPath = addr.match(/\/maps\/(?:search|place|dir\/[^/]*)\/\s*(-?\d+\.\d+)\s*(?:,|%2C|\+|\s)\s*\+?(-?\d+\.\d+)/i);
+    if (mPath) return `https://www.google.com/maps?q=${mPath[1]},${mPath[2]}`;
+    const mAt = addr.match(/@(-?\d+\.\d+),(-?\d+\.\d+)/);
+    if (mAt) return `https://www.google.com/maps?q=${mAt[1]},${mAt[2]}`;
+    const mRaw = addr.match(/(-?\d{1,2}\.\d{4,})\s*,\s*(-?\d{1,3}\.\d{4,})/);
+    if (mRaw) return `https://www.google.com/maps?q=${mRaw[1]},${mRaw[2]}`;
+    const urlMatch = addr.match(/https?:\/\/[^\s)]+/);
+    if (urlMatch) return urlMatch[0];
+    if (addr !== 'Ubicación GPS fijada en mapa') {
+      return `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(addr)}`;
+    }
+  }
   return null;
+}
+
+function isCoordinateOrUrlGarbage(str) {
+  if (!str) return true;
+  const s = str.trim();
+  if (s.length === 0) return true;
+  if (/@-?\d+\.\d+/.test(s)) return true;
+  if (/data=!|!\d+m|!\d+d|!3d|!4d|entry=ttu|g_ep=/.test(s)) return true;
+  if (/https?:|\/maps|\.goo\.gl|goo\.gl|g\.co/.test(s)) return true;
+  if (/%22[NSEW]|%C2%B0|[°'\"”][NSEW]|[\d.]+[°'\"”][\d.]+[NSEW]/i.test(s)) return true;
+  if (/^[-+0-9.,\s@\/%()]+$/.test(s)) return true;
+  const words = s.split(/[\s,./\\;:=+_\-()]+/).filter(w => w.length >= 3 && !/^[0-9]+$/.test(w) && !/^(data|ttu|data|hl|entry|maps|view|utm|http|https|www)$/i.test(w));
+  if (words.length === 0) return true;
+  return false;
+}
+
+export function extractDeliveryReference(address, quoteDesc) {
+  if (quoteDesc && String(quoteDesc).includes('DIR_REF:')) {
+    const m = String(quoteDesc).match(/DIR_REF:([^|]*)/);
+    if (m && m[1] && m[1].trim()) return m[1].trim();
+  }
+  if (!address) return '';
+  const raw = String(address).trim();
+  if (!raw || raw === 'Ubicación GPS fijada en mapa' || raw === 'Delivery' || raw === 'Pickup en Tienda') {
+    return '';
+  }
+  const urlRegex = /https?:\/\/[^\s)"'<>]+|(?:maps\.app\.goo\.gl|goo\.gl\/maps|g\.co\/kgs)\/[^\s)"'<>]+/gi;
+  const cleaned = raw.replace(urlRegex, '').replace(/\(\s*\)/g, '').replace(/\s{2,}/g, ' ').trim();
+  if (!cleaned || cleaned === 'Ubicación GPS fijada en mapa' || cleaned === 'Delivery' || cleaned === 'Pickup en Tienda') {
+    return '';
+  }
+  if (isCoordinateOrUrlGarbage(cleaned)) {
+    return '';
+  }
+  return cleaned;
 }
 
 export function formatPhoneForWhatsApp(phone) {
@@ -63,17 +122,28 @@ export default function DeliveryDashboard() {
 
   const [deliveryLocations, setDeliveryLocations] = useState(() => getLocalCache('delivery_locations') || []);
 
+  const [gpsCheckNow, setGpsCheckNow] = useState(() => Date.now());
+  const userName = user?.name || (() => {
+    try { return JSON.parse(localStorage.getItem('user') || '{}').name || ''; } catch { return ''; }
+  })();
+
   // GPS active status is derived directly from Traccar client locations reported to server
   const myDeliveryId = user?.id || user?.user_id;
   const isGpsActive = useMemo(() => {
-    if (!myDeliveryId || !Array.isArray(deliveryLocations)) return false;
+    if ((!myDeliveryId && !user?.username && !userName) || !Array.isArray(deliveryLocations)) return false;
     const myLoc = deliveryLocations.find(
-      (d) => String(d.delivery_id) === String(myDeliveryId) || String(d.driver_id) === String(myDeliveryId) || (user?.username && d.username === user.username)
+      (d) =>
+        (myDeliveryId &&
+          (String(d.delivery_id) === String(myDeliveryId) || String(d.driver_id) === String(myDeliveryId))) ||
+        (user?.username && d.username && String(d.username).toLowerCase() === String(user.username).toLowerCase()) ||
+        (userName && d.name && String(d.name).trim().toLowerCase() === String(userName).trim().toLowerCase())
     );
-    if (!myLoc || !myLoc.updated_at) return false;
+    if (!myLoc || typeof myLoc.lat !== 'number' || typeof myLoc.lng !== 'number') return false;
+    if (!myLoc.updated_at) return true;
     const updatedMs = new Date(myLoc.updated_at).getTime();
-    return Date.now() - updatedMs < 15 * 60 * 1000;
-  }, [myDeliveryId, deliveryLocations, user?.username]);
+    if (isNaN(updatedMs)) return true;
+    return gpsCheckNow - updatedMs <= 5 * 60 * 1000;
+  }, [myDeliveryId, deliveryLocations, user?.username, userName, gpsCheckNow]);
 
   // Optimistic operations tracking to ensure 0ms instant execution without flicker during background polling
   const pendingOptimisticOpsRef = useRef(new Map());
@@ -91,15 +161,12 @@ export default function DeliveryDashboard() {
     pendingOptimisticOpsRef.current.delete(`status_${orderId}`);
   }, []);
   const [deliveryStats, setDeliveryStats] = useState(null);
-  const [dataPeriod, setDataPeriod] = useState('week');
+  const [dataPeriod, setDataPeriod] = useState('this_week');
   const { unreadCount } = useNotifications();
-  const userName = user?.name || (() => {
-    try { return JSON.parse(localStorage.getItem('user') || '{}').name || ''; } catch { return ''; }
-  })();
 
   const handleLogout = () => {
     logout();
-    navigate('/login');
+    navigate('/app');
   };
 
   const loadFast = useCallback(async () => {
@@ -190,25 +257,32 @@ export default function DeliveryDashboard() {
     } catch (e) { console.warn('[Delivery] stats fetch failed:', e?.message || e); }
   }, []);
 
+  const statsStaleRef = useRef(true);
+  const activeSectionRef = useRef(activeSection);
   useEffect(() => {
-    const refresh = () => {
-      loadFast();
+    activeSectionRef.current = activeSection;
+    if ((activeSection === 'data' || activeSection === 'datos') && (!deliveryStats || statsStaleRef.current)) {
+      statsStaleRef.current = false;
       loadDeliveryStats();
-    };
-    refresh();
+    }
+  }, [activeSection, deliveryStats, loadDeliveryStats]);
+
+  useEffect(() => {
+    loadFast();
     loadSettings();
 
     const onVisible = () => {
-      if (document.visibilityState === 'visible') {
-        refresh();
+      loadFast();
+      if (activeSectionRef.current === 'data' || activeSectionRef.current === 'datos') {
+        loadDeliveryStats();
       }
     };
-    document.addEventListener('visibilitychange', onVisible);
-    window.addEventListener('focus', onVisible);
+    window.addEventListener('lubos:tab_visible', onVisible);
     // Refresco instantaneo cuando llegan notificaciones de pedidos o pings de Traccar.
     const onOrdersSync = (e) => {
       const detail = e?.detail;
       if (detail?.self) return; // Prevent local optimistic self-actions from racing background queries
+      statsStaleRef.current = true;
 
       if (detail?.action === 'delete' && detail?.order_id) {
         setOrders(prev => (Array.isArray(prev) ? prev : []).filter(o => o.id !== detail.order_id));
@@ -217,7 +291,13 @@ export default function DeliveryDashboard() {
         // Another driver took this order
         setAvailableOrders(prev => (Array.isArray(prev) ? prev : []).filter(o => o.id !== detail.order_id));
       } else if (detail?.action === 'status_change' && detail?.order_id && detail?.status) {
+        if (detail.status === 'cancelado' || detail.status === 'sin_pagar' || detail.status === 'cotizacion') {
+          setOrders(prev => (Array.isArray(prev) ? prev : []).filter(o => o.id !== detail.order_id));
+          setAvailableOrders(prev => (Array.isArray(prev) ? prev : []).filter(o => o.id !== detail.order_id));
+          return;
+        }
         const patch = {
+          ...(detail.order || {}),
           status: detail.status,
           delivered_at: detail.status === 'entregado' ? (detail.delivered_at || new Date().toISOString()) : (detail.status !== 'entregado' ? null : undefined),
           route_polyline: detail.route_polyline,
@@ -243,20 +323,44 @@ export default function DeliveryDashboard() {
         });
         setAvailableOrders(prev => {
           const list = Array.isArray(prev) ? prev : [];
-          const updated = list.map(o => (o.id === detail.order_id ? { ...o, status: detail.status } : o));
-          setLocalCache('delivery_avail_orders', updated);
-          return updated;
+          const exists = list.some(o => o.id === detail.order_id);
+          if (exists) {
+            const updated = list.map(o => (o.id === detail.order_id ? { ...o, ...(detail.order || {}), status: detail.status } : o));
+            setLocalCache('delivery_avail_orders', updated);
+            return updated;
+          }
+          // When an online order in review ('sin_pagar') is approved to 'pendiente', add it to Disponibles immediately
+          if (detail.status === 'pendiente' && detail.order && detail.order.order_type === 'delivery' && !detail.order.delivery_id) {
+            const updated = [{ ...detail.order, status: 'pendiente' }, ...list];
+            setLocalCache('delivery_avail_orders', updated);
+            return updated;
+          }
+          return list;
         });
-      } else if (detail?.action === 'create' && detail?.order) {
+        if (detail.status === 'pendiente' && !detail.order) {
+          loadFast();
+        }
+        if (detail.status === 'entregado' && (activeSectionRef.current === 'data' || activeSectionRef.current === 'datos')) {
+          loadDeliveryStats();
+        }
+      } else if (detail?.action === 'delete_quote' || detail?.action === 'update_quote' || detail?.is_quote) {
+        return;
+      } else if ((detail?.action === 'create' || detail?.action === 'convert_quote') && detail?.order) {
+        if (detail.order.status === 'sin_pagar' || detail.order.status === 'cotizacion' || detail.order.is_quote) {
+          return;
+        }
         if (detail.order.order_type === 'delivery' && !detail.order.delivery_id && detail.order.status === 'pendiente') {
           setAvailableOrders(prev => {
             const list = Array.isArray(prev) ? prev : [];
             if (list.some(o => o.id === detail.order.id)) return list;
             return [detail.order, ...list];
           });
+        } else {
+          loadFast();
         }
+      } else {
+        loadFast();
       }
-      refresh();
     };
     const onLocationUpdate = (e) => {
       const payload = e.detail;
@@ -276,15 +380,54 @@ export default function DeliveryDashboard() {
           updated_at: payload.updated_at || new Date().toISOString(),
         }];
       });
+      setGpsCheckNow(Date.now());
+    };
+
+    const onViewerLocationUpdate = (e) => {
+      const payload = e.detail;
+      if (!payload || !payload.order_id || !payload.viewer_id || typeof payload.lat !== 'number' || typeof payload.lng !== 'number') return;
+      const targetOrderId = String(payload.order_id);
+      const viewerId = String(payload.viewer_id);
+
+      setOrders(prev => {
+        const list = Array.isArray(prev) ? prev : [];
+        let changed = false;
+        const updated = list.map(o => {
+          if (String(o.id) === targetOrderId) {
+            changed = true;
+            const prevViewers = Array.isArray(o.viewer_locations) ? o.viewer_locations : [];
+            const filtered = prevViewers.filter(v => String(v.viewer_id) !== viewerId);
+            return {
+              ...o,
+              viewer_locations: [
+                ...filtered,
+                {
+                  viewer_id: viewerId,
+                  order_id: targetOrderId,
+                  lat: payload.lat,
+                  lng: payload.lng,
+                  accuracy: payload.accuracy ?? null,
+                  updated_at: payload.updated_at || new Date().toISOString(),
+                },
+              ],
+            };
+          }
+          return o;
+        });
+        if (!changed) return prev;
+        setLocalCache('delivery_my_orders', updated);
+        return updated;
+      });
     };
 
     window.addEventListener('lubos:orders-changed', onOrdersSync);
     window.addEventListener('lubos:location_update', onLocationUpdate);
+    window.addEventListener('lubos:viewer_location_update', onViewerLocationUpdate);
     return () => {
-      document.removeEventListener('visibilitychange', onVisible);
-      window.removeEventListener('focus', onVisible);
+      window.removeEventListener('lubos:tab_visible', onVisible);
       window.removeEventListener('lubos:orders-changed', onOrdersSync);
       window.removeEventListener('lubos:location_update', onLocationUpdate);
+      window.removeEventListener('lubos:viewer_location_update', onViewerLocationUpdate);
     };
   }, [loadFast, loadDeliveryStats, loadSettings]);
 
@@ -294,6 +437,7 @@ export default function DeliveryDashboard() {
     
     // 0ms Instant Optimistic UI update
     const patch = { status, delivered_at: status === 'entregado' ? new Date().toISOString() : prevOrder?.delivered_at };
+    statsStaleRef.current = true;
     applyOptimisticOrderUpdate(orderId, patch);
     notifyLocalChange('orders_changed', { order_id: orderId, action: 'status_change', status, delivered_at: patch.delivered_at, self: true });
     toast.success(status === 'entregado' ? '¡Pedido entregado!' : status === 'pendiente' ? 'Pedido revertido' : 'En camino!');
@@ -307,6 +451,9 @@ export default function DeliveryDashboard() {
           setLocalCache('delivery_my_orders', updated);
           return updated;
         });
+      }
+      if (activeSectionRef.current === 'data' || activeSectionRef.current === 'datos') {
+        loadDeliveryStats();
       }
     } catch (err) {
       clearOptimisticOrderUpdate(orderId);
@@ -324,8 +471,94 @@ export default function DeliveryDashboard() {
   const whatsappMessage = encodeURIComponent("Listo, ya estoy aca en la ubicacion");
   const rate = settings.exchange_rate_ves || 36.5;
   
-  const safeOrders = Array.isArray(orders) ? orders : [];
+  const safeOrders = (Array.isArray(orders) ? orders : []).filter(o => o.status !== 'sin_pagar' && o.status !== 'cotizacion' && !o.is_quote);
   const activeOrders = safeOrders.filter(o => o.status !== 'entregado' && o.status !== 'cancelado');
+
+  // Ubicación en vivo del propio repartidor para el encuadre y visualización en el mapa de Mis Pedidos
+  const myLiveLocations = useMemo(() => {
+    if (!myDeliveryId && !user?.username && !userName) return [];
+    if (!Array.isArray(deliveryLocations)) return [];
+    return deliveryLocations
+      .filter(
+        (d) =>
+          (myDeliveryId &&
+            (String(d.delivery_id) === String(myDeliveryId) || String(d.driver_id) === String(myDeliveryId))) ||
+          (user?.username && d.username && String(d.username).toLowerCase() === String(user.username).toLowerCase()) ||
+          (userName && d.name && String(d.name).trim().toLowerCase() === String(userName).trim().toLowerCase())
+      )
+      .map((d) => ({
+        ...d,
+        photo_url: d.photo_url || user?.photo_data_url || null,
+        color: d.color || user?.color || null,
+      }));
+  }, [myDeliveryId, deliveryLocations, user?.username, user?.photo_data_url, user?.color, userName]);
+
+  // One-shot timeout (cero polling) para detectar exactamente cuando la ubicación cumple 5 min y desaparece del mapa
+  useEffect(() => {
+    const updateClock = () => setGpsCheckNow(Date.now());
+    window.addEventListener('lubos:tab_visible', updateClock);
+
+    const currentMs = Date.now();
+    let nextExpiry = Infinity;
+    for (const d of myLiveLocations) {
+      if (!d?.updated_at) continue;
+      const t = new Date(d.updated_at).getTime();
+      if (isNaN(t)) continue;
+      const fiveMin = t + 5 * 60 * 1000;
+      if (fiveMin > currentMs && fiveMin < nextExpiry) {
+        nextExpiry = fiveMin;
+      }
+    }
+
+    let timer = null;
+    if (nextExpiry !== Infinity) {
+      timer = setTimeout(() => setGpsCheckNow(Date.now()), Math.max(500, nextExpiry - currentMs + 250));
+    }
+
+    return () => {
+      window.removeEventListener('lubos:tab_visible', updateClock);
+      if (timer) clearTimeout(timer);
+    };
+  }, [myLiveLocations, gpsCheckNow]);
+
+  // Verifica si el pin del repartidor aparece actualmente en el mapa (incluyendo cuando sale en gris por latencia; solo es false cuando no aparece nada)
+  const hasVisibleLocationOnMap = useMemo(() => {
+    return myLiveLocations.some((d) => {
+      if (typeof d.lat !== 'number' || typeof d.lng !== 'number' || isNaN(d.lat) || isNaN(d.lng)) return false;
+      if (d.updated_at) {
+        const updatedMs = new Date(d.updated_at).getTime();
+        if (!isNaN(updatedMs) && gpsCheckNow - updatedMs > 5 * 60 * 1000) return false;
+      }
+      return true;
+    });
+  }, [myLiveLocations, gpsCheckNow]);
+
+  // Todas las ubicaciones compartidas por las personas que entran a las páginas únicas de los pedidos activos de este repartidor
+  const activeViewerLocations = useMemo(() => {
+    const out = [];
+    for (const o of activeOrders) {
+      if (Array.isArray(o.viewer_locations)) {
+        const displayPerson = String(o.receiver_name || o.customer_name || '').trim();
+        const firstName = displayPerson.split(/\s+/)[0] || '';
+        for (const v of o.viewer_locations) {
+          if (v && typeof v.lat === 'number' && typeof v.lng === 'number' && !isNaN(v.lat) && !isNaN(v.lng)) {
+            out.push({
+              ...v,
+              order_id: v.order_id || o.id,
+              customer_name: o.customer_name || '',
+              receiver_name: o.receiver_name || '',
+              short_name: firstName,
+              order_number: o.order_number || '',
+              order_lat: typeof o.lat === 'number' && !isNaN(o.lat) ? o.lat : null,
+              order_lng: typeof o.lng === 'number' && !isNaN(o.lng) ? o.lng : null,
+            });
+          }
+        }
+      }
+    }
+    return out;
+  }, [activeOrders]);
+
   // Expone si el delivery esta LIBRE (sin pedidos activos en Mis Pedidos) para que
   // useNotifications decida que sonido tocar cuando llega uno disponible.
   useEffect(() => {
@@ -654,6 +887,23 @@ export default function DeliveryDashboard() {
         </div>
       </div>
 
+      {/* Aviso fijo arriba en Disponibles y Mis Pedidos cuando NO aparece la ubicación del repartidor en el mapa */}
+      {(activeSection === 'disponibles' || activeSection === 'entregas') && !hasVisibleLocationOnMap && (
+        <div className="sticky top-2 z-30">
+          <div
+            data-testid="delivery-gps-reminder-banner"
+            className="bg-gradient-to-r from-[#3D0C19] via-[#501122] to-[#6E1A30] border-2 border-[#7A1E36] text-white rounded-2xl px-5 py-4 shadow-[0_10px_28px_rgba(80,17,34,0.32)] flex items-center justify-center gap-3 text-center animate-in fade-in slide-in-from-top-2 duration-200"
+          >
+            <div className="w-9 h-9 rounded-full bg-white/15 border border-white/25 flex items-center justify-center shrink-0">
+              <Navigation className="h-5 w-5 text-[#FDE047] animate-pulse" />
+            </div>
+            <p className="font-heading text-sm sm:text-base font-extrabold tracking-wide text-white">
+              Activa tu ubicación GPS por favor🤎
+            </p>
+          </div>
+        </div>
+      )}
+
       {/* DISPONIBLES - simplified: name + location + take button */}
       {activeSection === 'disponibles' && (
         <div className="space-y-3">
@@ -694,7 +944,18 @@ export default function DeliveryDashboard() {
                     <div>
                       <div className="flex items-start justify-between gap-2">
                         <div className="min-w-0 flex-1">
-                          <p className="font-bold text-[#501122] text-lg min-w-0 truncate">{order.customer_name}</p>
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <p className="font-bold text-[#501122] text-lg min-w-0 truncate">{order.customer_name}</p>
+                            {isWebOrder(order) && (
+                              <span
+                                className="text-[10px] text-[#78686C] font-semibold inline-flex items-center gap-1 bg-[#F3EBE0]/80 border border-[#501122]/10 px-2 py-0.5 rounded-full shrink-0"
+                                title={`Pedido hecho en la web a las ${formatTimeCaracas(order.created_at)}`}
+                              >
+                                <Globe className="h-2.5 w-2.5 text-[#C27A29]" />
+                                <span>Web · {formatTimeCaracas(order.created_at)}</span>
+                              </span>
+                            )}
+                          </div>
                           {order.items && order.items.length > 0 && (
                             <div className="mt-2 flex flex-wrap gap-1.5" data-testid={`avail-items-${order.id}`}>
                               {order.items.map((it, idx) => (
@@ -738,6 +999,18 @@ export default function DeliveryDashboard() {
                         <p className="text-xs text-[#C27A29] leading-snug"><span className="font-bold">Nota:</span> {order.notes}</p>
                       </div>
                     )}
+                    {(() => {
+                      const deliveryRef = order.delivery_reference || extractDeliveryReference(order.delivery_address, order.quote_description);
+                      if (!deliveryRef) return null;
+                      return (
+                        <div className="bg-[#501122]/5 border border-[#501122]/15 rounded-2xl px-3 py-2 flex items-start gap-1.5" data-testid={`av-delivery-ref-${order.id}`}>
+                          <MapPin className="h-3.5 w-3.5 mt-0.5 text-[#C27A29] shrink-0" />
+                          <p className="text-xs text-[#501122] leading-snug">
+                            <span className="font-bold">Punto de referencia:</span> {deliveryRef}
+                          </p>
+                        </div>
+                      );
+                    })()}
                     {(order.receiver_name || order.receiver_phone) && (
                       <div className="bg-[#501122]/5 border border-[#501122]/15 rounded-2xl px-3 py-2" data-testid={`av-receiver-${order.id}`}>
                         <p className="text-xs text-[#501122] leading-snug">
@@ -781,7 +1054,7 @@ export default function DeliveryDashboard() {
 
       {/* ENTREGAS */}
       {activeSection === 'entregas' && (
-        <div className="space-y-5">
+        <div className="space-y-4">
           {/* Compact Stats Row with Vertical Dividers */}
           <div className="bg-white rounded-2xl border border-[#501122]/10 p-2.5 shadow-sm flex items-center divide-x divide-[#501122]/15">
             <div className="flex-1 text-center px-2">
@@ -806,8 +1079,10 @@ export default function DeliveryDashboard() {
             testId="delivery-mine-map"
             centralPoint={(settings.central_point_lat && settings.central_point_lng) ? { lat: settings.central_point_lat, lng: settings.central_point_lng } : getStoredCentralPoint()}
             expandHref="/map-view?scope=delivery-mine"
-            deliveryLocations={[]}
-            showRoute={true}
+            deliveryLocations={myLiveLocations}
+            viewerLocations={activeViewerLocations}
+            excludeStoreFromBounds={true}
+            showRoute={false}
           />
 
           {/* Active Orders */}
@@ -842,8 +1117,17 @@ export default function DeliveryDashboard() {
                     {/* Card Header */}
                     <div className="flex justify-between items-start gap-3 text-left">
                       <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-2">
+                        <div className="flex items-center gap-2 flex-wrap">
                           <span className="text-[10px] font-mono text-[#78686C] block">{order.order_number}</span>
+                          {isWebOrder(order) && (
+                            <span
+                              className="text-[10px] text-[#78686C] font-semibold inline-flex items-center gap-1 bg-[#F3EBE0]/80 border border-[#501122]/10 px-2 py-0.5 rounded-full shrink-0"
+                              title={`Pedido hecho en la web a las ${formatTimeCaracas(order.created_at)}`}
+                            >
+                              <Globe className="h-2.5 w-2.5 text-[#C27A29]" />
+                              <span>Web · {formatTimeCaracas(order.created_at)}</span>
+                            </span>
+                          )}
                           {order.wait_for_notice && (
                             <span className="text-[10px] font-bold text-amber-800 bg-amber-100 border border-amber-300 px-2 py-0.5 rounded-full flex items-center gap-1">
                               <Hourglass className="h-3 w-3 shrink-0" /> Esperar aviso
@@ -899,27 +1183,41 @@ export default function DeliveryDashboard() {
                     </div>
 
                     {/* Notes & Recipient Meta Banners */}
-                    {(order.notes || order.receiver_name || order.receiver_phone) && (
-                      <div className="space-y-2" data-testid={`always-meta-${order.id}`}>
-                        {order.notes && (
-                          <div className="bg-[#C27A29]/10 border border-[#C27A29]/20 rounded-xl px-3 py-2" data-testid={`mine-notes-${order.id}`}>
-                            <p className="text-xs text-[#C27A29] leading-snug"><span className="font-bold">Nota:</span> {order.notes}</p>
-                          </div>
-                        )}
-                        {(order.receiver_name || order.receiver_phone) && (
-                          <div className="bg-[#501122]/5 border border-[#501122]/15 rounded-xl px-3 py-2.5 flex items-center justify-between gap-2" data-testid={`mine-receiver-${order.id}`}>
-                            <div className="min-w-0 flex-1">
-                              <span className="text-[10px] font-extrabold uppercase tracking-wider text-[#501122] block">Recibe otra persona:</span>
-                              <p className="text-xs font-bold text-[#1F1517] truncate">
-                                {order.receiver_name || 'Sin nombre'} {order.receiver_phone ? `\u00b7 ${order.receiver_phone}` : ''}
+                    {(() => {
+                      const deliveryRef = order.delivery_reference || extractDeliveryReference(order.delivery_address, order.quote_description);
+                      const hasMeta = order.notes || order.receiver_name || order.receiver_phone || deliveryRef;
+                      if (!hasMeta) return null;
+                      return (
+                        <div className="space-y-2" data-testid={`always-meta-${order.id}`}>
+                          {deliveryRef && (
+                            <div className="bg-[#501122]/5 border border-[#501122]/15 rounded-xl px-3 py-2 flex items-start gap-1.5" data-testid={`mine-delivery-ref-${order.id}`}>
+                              <MapPin className="h-3.5 w-3.5 mt-0.5 text-[#C27A29] shrink-0" />
+                              <p className="text-xs text-[#501122] leading-snug">
+                                <span className="font-bold">Punto de referencia:</span> {deliveryRef}
                               </p>
                             </div>
+                          )}
+                          {order.notes && (
+                            <div className="bg-[#C27A29]/10 border border-[#C27A29]/20 rounded-xl px-3 py-2" data-testid={`mine-notes-${order.id}`}>
+                              <p className="text-xs text-[#C27A29] leading-snug"><span className="font-bold">Nota:</span> {order.notes}</p>
+                            </div>
+                          )}
+                          {(order.receiver_name || order.receiver_phone) && (
+                            <div className="bg-[#501122]/5 border border-[#501122]/15 rounded-xl px-3 py-2.5 flex items-center justify-between gap-2" data-testid={`mine-receiver-${order.id}`}>
+                              <div className="min-w-0 flex-1">
+                                <span className="text-[10px] font-extrabold uppercase tracking-wider text-[#501122] block">Recibe otra persona:</span>
+                                <p className="text-xs font-bold text-[#1F1517] truncate">
+                                  {order.receiver_name || 'Sin nombre'} {order.receiver_phone ? `\u00b7 ${order.receiver_phone}` : ''}
+                                </p>
+                              </div>
                             {order.receiver_phone ? (
                               <button
                                 type="button"
                                 onClick={(e) => {
                                   e.stopPropagation();
-                                  const recipientMsg = `*Delivery de Lubo's Tiramisu*\nPedido para ${order.receiver_name || ''}\nHola, un gusto, es ${userName}. Te envian un Tiramisú Lubo's, Ya voy en camino a su ubicación para que estes pendiente, muchas gracias.`;
+                                  const includeTrackingLink = true;
+                                  const trackingLink = `${window.location.origin}/rastreo/${order.id}`;
+                                  const recipientMsg = `*Delivery de Lubo's Tiramisu*\nPedido para ${order.receiver_name || ''}\nHola, un gusto, es ${userName}. Te envian un Tiramisú Lubo's, Ya voy en camino a su ubicación para que estes pendiente, muchas gracias.${includeTrackingLink ? `\n\nPor acá puedes seguir tu pedido en tiempo real🤎\n${trackingLink}` : ''}`;
                                   openWhatsApp(order.receiver_phone, recipientMsg);
                                 }}
                                 title={`Enviar WhatsApp a ${order.receiver_name || 'quien recibe'}`}
@@ -936,7 +1234,8 @@ export default function DeliveryDashboard() {
                           </div>
                         )}
                       </div>
-                    )}
+                    );
+                  })()}
 
                     {/* 4 Circular Icon Buttons Row */}
                     <div className="flex items-center justify-around gap-2 pt-1">
@@ -947,15 +1246,17 @@ export default function DeliveryDashboard() {
                           onClick={() => {
                             const g = (order.customer_gender || '').toUpperCase();
                             const treat = (g === 'F' || g === 'MUJER') ? ' querida' : ((g === 'M' || g === 'HOMBRE') ? ' hermano' : '');
+                            const includeTrackingLink = true;
+                            const trackingLink = `${window.location.origin}/rastreo/${order.id}`;
                             let msg = '';
                             if (order.receiver_name || order.receiver_phone) {
                               const receiverPerson = order.receiver_name || 'la persona que recibe';
-                              msg = `*Delivery de Lubo's Tiramisu*\nPedido de ${order.customer_name || ''}\nHola, un gusto, es ${userName}. ya voy en vía a dejarle el pedido a ${receiverPerson}.`;
+                              msg = `*Delivery de Lubo's Tiramisu*\nPedido de ${order.customer_name || ''}\nHola, un gusto, es ${userName}. ya voy en vía a dejarle el pedido a ${receiverPerson}.${includeTrackingLink ? `\n\nPor acá puedes seguir tu pedido en tiempo real🤎\n${trackingLink}` : ''}`;
                             } else {
-                              msg = `*Delivery de Lubo's Tiramisu*\nPedido de ${order.customer_name || ''}\n\nHola${treat}, un gusto, es ${userName}. Ya voy en camino a su ubicación para que estes pendiente.`;
+                              msg = `*Delivery de Lubo's Tiramisu*\nPedido de ${order.customer_name || ''}\n\nHola${treat}, un gusto, es ${userName}. Ya voy en camino a su ubicación para que estes pendiente.${includeTrackingLink ? `\n\nPor acá puedes seguir tu pedido en tiempo real🤎\n${trackingLink}` : ''}`;
                             }
                             openWhatsApp(order.customer_phone || '', msg);
-                            if (order.status === 'pendiente') {
+                            if (order.status !== 'en_camino' && order.status !== 'entregado') {
                               updateStatus(order.id, 'en_camino');
                             }
                           }}
@@ -985,7 +1286,7 @@ export default function DeliveryDashboard() {
                             } else {
                               toast.error('No hay dirección ni coordenadas registradas');
                             }
-                            if (order.status === 'pendiente') {
+                            if (order.status !== 'en_camino' && order.status !== 'entregado') {
                               updateStatus(order.id, 'en_camino');
                             }
                           }}
@@ -1056,22 +1357,114 @@ export default function DeliveryDashboard() {
       )}
 
       {/* DATA */}
-      {activeSection === 'data' && (
+      {activeSection === 'data' && (() => {
+        const periodOptions = [
+          { id: 'today', label: 'Hoy', icon: Clock },
+          { id: 'this_week', label: 'Esta semana', icon: Calendar },
+          { id: 'last_week', label: 'Semana pasada', icon: Calendar },
+          { id: 'week', label: '7 días', icon: Calendar },
+          { id: 'month', label: 'Este mes', icon: TrendingUp },
+          { id: 'last_month', label: 'Mes anterior', icon: TrendingUp },
+          { id: 'all', label: 'Total', icon: BarChart3 },
+        ];
+
+        const formatShortDate = (ymd) => {
+          if (!ymd) return '';
+          return new Date(ymd + 'T12:00:00').toLocaleDateString('es-VE', {
+            day: '2-digit',
+            month: 'short',
+          });
+        };
+
+        const formatMonthLabel = (ym) => {
+          if (!ym) return '';
+          const d = new Date(ym + '-15T12:00:00');
+          if (isNaN(d.getTime())) return ym;
+          const str = d.toLocaleDateString('es-VE', { month: 'long', year: 'numeric' });
+          return str.charAt(0).toUpperCase() + str.slice(1);
+        };
+
+        const activeWeeklyStats =
+          dataPeriod === 'this_week'
+            ? deliveryStats?.this_week
+            : dataPeriod === 'last_week'
+            ? deliveryStats?.last_week
+            : dataPeriod === 'week'
+            ? deliveryStats?.week
+            : null;
+
+        const weeklyTitleLabel =
+          dataPeriod === 'this_week'
+            ? 'Esta semana'
+            : dataPeriod === 'last_week'
+            ? 'Semana pasada'
+            : 'Últimos 7 días';
+
+        const activeMonthlyStats =
+          dataPeriod === 'month'
+            ? deliveryStats?.month
+            : dataPeriod === 'last_month'
+            ? deliveryStats?.last_month
+            : null;
+
+        const monthlyTitleLabel =
+          dataPeriod === 'month' ? 'Este mes' : 'Mes anterior';
+
+        // Orders filtered by the currently selected period
+        const periodHistoryOrders = (() => {
+          if (dataPeriod === 'today') {
+            if (Array.isArray(deliveryStats?.today?.orders)) return deliveryStats.today.orders;
+            return completedOrders.filter(o => getCalendarDayDiff(o.delivered_at || o.updated_at) === 0);
+          }
+          if (dataPeriod === 'this_week' && Array.isArray(deliveryStats?.this_week?.orders)) {
+            return deliveryStats.this_week.orders;
+          }
+          if (dataPeriod === 'last_week' && Array.isArray(deliveryStats?.last_week?.orders)) {
+            return deliveryStats.last_week.orders;
+          }
+          if (dataPeriod === 'week' && Array.isArray(deliveryStats?.week?.orders)) {
+            return deliveryStats.week.orders;
+          }
+          if (dataPeriod === 'month' && Array.isArray(deliveryStats?.month?.orders)) {
+            return deliveryStats.month.orders;
+          }
+          if (dataPeriod === 'last_month' && Array.isArray(deliveryStats?.last_month?.orders)) {
+            return deliveryStats.last_month.orders;
+          }
+          if (dataPeriod === 'all' && Array.isArray(deliveryStats?.all_time?.orders)) {
+            return deliveryStats.all_time.orders;
+          }
+          return completedOrders;
+        })();
+
+        const currentPeriodLabel = periodOptions.find(p => p.id === dataPeriod)?.label || 'Periodo';
+
+        return (
         <div className="space-y-5">
-          <h2 className="font-heading text-2xl text-[#501122]" data-testid="data-title">Mi Resumen</h2>
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+            <h2 className="font-heading text-2xl text-[#501122]" data-testid="data-title">Mi Resumen</h2>
+            {activeWeeklyStats?.start_date && activeWeeklyStats?.end_date && (
+              <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#501122]/8 text-[#501122] text-xs font-semibold w-fit">
+                <Calendar className="h-3.5 w-3.5" />
+                {formatShortDate(activeWeeklyStats.start_date)} — {formatShortDate(activeWeeklyStats.end_date)}
+              </span>
+            )}
+            {activeMonthlyStats?.month_prefix && (
+              <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#501122]/8 text-[#501122] text-xs font-semibold w-fit">
+                <Calendar className="h-3.5 w-3.5" />
+                {formatMonthLabel(activeMonthlyStats.month_prefix)}
+              </span>
+            )}
+          </div>
 
           {/* Period Selector */}
-          <div className="flex gap-2 bg-[#F0E4D8] rounded-full p-1.5 w-fit">
-            {[
-              { id: 'today', label: 'Hoy', icon: Clock },
-              { id: 'week', label: '7 dias', icon: Calendar },
-              { id: 'month', label: 'Mes', icon: TrendingUp },
-              { id: 'all', label: 'Total', icon: BarChart3 },
-            ].map(p => (
+          <div className="flex flex-wrap gap-1.5 bg-[#F0E4D8] rounded-2xl p-1.5 w-full sm:w-fit">
+            {periodOptions.map(p => (
               <button key={p.id} onClick={() => setDataPeriod(p.id)} data-testid={`data-period-${p.id}`}
-                className={`flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-semibold transition-all duration-300
+                className={`flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold transition-all duration-200
                   ${dataPeriod === p.id ? 'bg-white text-[#501122] shadow-sm' : 'text-[#78686C] hover:text-[#501122]'}`}>
-                <p.icon className="h-3.5 w-3.5" />{p.label}
+                <p.icon className="h-3.5 w-3.5 shrink-0" />
+                <span>{p.label}</span>
               </button>
             ))}
           </div>
@@ -1085,8 +1478,10 @@ export default function DeliveryDashboard() {
                     <CheckCircle2 className="h-6 w-6 text-white" />
                   </div>
                   <div>
-                    <p className="font-heading text-3xl text-[#501122]">{todayStats.delivered}</p>
-                    <p className="text-[10px] font-semibold uppercase tracking-[0.1em] text-[#78686C]">Entregados</p>
+                    <p className="font-heading text-3xl text-[#501122]">
+                      {deliveryStats?.today ? Math.max(todayStats.delivered, deliveryStats.today.delivered) : todayStats.delivered}
+                    </p>
+                    <p className="text-[10px] font-semibold uppercase tracking-[0.1em] text-[#78686C]">Entregados hoy</p>
                   </div>
                 </div>
               </div>
@@ -1102,38 +1497,77 @@ export default function DeliveryDashboard() {
                 </div>
               </div>
               <div className="bg-[#501122] rounded-[1.5rem] p-5 col-span-2 shadow-[0_8px_30px_rgba(80,17,34,0.12)]">
-                <div className="flex items-center gap-4">
-                  <div className="w-14 h-14 rounded-2xl bg-white/15 flex items-center justify-center">
-                    <DollarSign className="h-7 w-7 text-white" />
+                <div className="flex items-center justify-between gap-4">
+                  <div className="flex items-center gap-4">
+                    <div className="w-14 h-14 rounded-2xl bg-white/15 flex items-center justify-center">
+                      <DollarSign className="h-7 w-7 text-white" />
+                    </div>
+                    <div>
+                      <p className="font-heading text-3xl text-white">
+                        {formatUSD(deliveryStats?.today ? Math.max(todayStats.revenue, deliveryStats.today.revenue) : todayStats.revenue)}
+                      </p>
+                      <p className="text-[10px] font-semibold uppercase tracking-[0.1em] text-white/60 mt-0.5">Ganado hoy</p>
+                    </div>
                   </div>
-                  <div>
-                    <p className="font-heading text-3xl text-white">{formatUSD(todayStats.revenue)}</p>
-                    <p className="text-[10px] font-semibold uppercase tracking-[0.1em] text-white/60 mt-0.5">Ganado hoy</p>
+                  <div className="text-right">
+                    <p className="text-xs font-bold text-white/90">
+                      Bs. {Math.round((deliveryStats?.today ? Math.max(todayStats.revenue, deliveryStats.today.revenue) : todayStats.revenue) * rate).toLocaleString('es-VE')}
+                    </p>
+                    <p className="text-[10px] text-white/50">Tasa BCV</p>
                   </div>
                 </div>
               </div>
             </div>
           )}
 
-          {dataPeriod === 'week' && deliveryStats && (
+          {(dataPeriod === 'this_week' || dataPeriod === 'last_week' || dataPeriod === 'week') && activeWeeklyStats && (
             <div className="space-y-4">
-              {/* Week summary cards */}
-              <div className="grid grid-cols-2 gap-4">
-                <div className="bg-white rounded-[1.5rem] border border-[#501122]/10 p-5 shadow-[0_8px_30px_rgba(80,17,34,0.03)]">
-                  <p className="text-[10px] font-semibold uppercase tracking-[0.1em] text-[#78686C]">Entregas 7 dias</p>
-                  <p className="font-heading text-3xl text-[#501122] mt-1">{deliveryStats.week.total_delivered}</p>
+              {/* Weekly summary cards */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div className="bg-[#501122] rounded-[1.5rem] p-5 shadow-[0_8px_30px_rgba(80,17,34,0.12)] flex items-center justify-between">
+                  <div>
+                    <p className="text-[10px] font-semibold uppercase tracking-[0.1em] text-white/60">
+                      Ganado · {weeklyTitleLabel}
+                    </p>
+                    <p className="font-heading text-3xl text-white mt-1">
+                      {formatUSD(activeWeeklyStats.total_revenue)}
+                    </p>
+                    <p className="text-xs text-white/75 mt-1">
+                      Bs. {Math.round((activeWeeklyStats.total_revenue || 0) * rate).toLocaleString('es-VE')}
+                    </p>
+                  </div>
+                  <div className="w-12 h-12 rounded-2xl bg-white/15 flex items-center justify-center shrink-0">
+                    <DollarSign className="h-6 w-6 text-white" />
+                  </div>
                 </div>
-                <div className="bg-white rounded-[1.5rem] border border-[#501122]/10 p-5 shadow-[0_8px_30px_rgba(80,17,34,0.03)]">
-                  <p className="text-[10px] font-semibold uppercase tracking-[0.1em] text-[#78686C]">Ganado 7 dias</p>
-                  <p className="font-heading text-2xl text-[#501122] mt-1">{formatUSD(deliveryStats.week.total_revenue)}</p>
+
+                <div className="bg-white rounded-[1.5rem] border border-[#501122]/10 p-5 shadow-[0_8px_30px_rgba(80,17,34,0.03)] flex items-center justify-between">
+                  <div>
+                    <p className="text-[10px] font-semibold uppercase tracking-[0.1em] text-[#78686C]">
+                      Entregas · {weeklyTitleLabel}
+                    </p>
+                    <p className="font-heading text-3xl text-[#501122] mt-1">
+                      {activeWeeklyStats.total_delivered}
+                    </p>
+                    <p className="text-xs text-[#78686C] mt-1">
+                      {activeWeeklyStats.total_delivered > 0
+                        ? `Promedio ${formatUSD(activeWeeklyStats.total_revenue / activeWeeklyStats.total_delivered)} / entrega`
+                        : 'Sin entregas registradas'}
+                    </p>
+                  </div>
+                  <div className="w-12 h-12 rounded-2xl bg-[#3F634A] flex items-center justify-center shrink-0">
+                    <CheckCircle2 className="h-6 w-6 text-white" />
+                  </div>
                 </div>
               </div>
 
               {/* Bar chart */}
               <div className="bg-white rounded-[1.5rem] border border-[#501122]/10 p-5 shadow-[0_8px_30px_rgba(80,17,34,0.03)]">
-                <p className="text-xs font-semibold uppercase tracking-[0.1em] text-[#78686C] mb-4">Entregas por dia</p>
+                <p className="text-xs font-semibold uppercase tracking-[0.1em] text-[#78686C] mb-4">
+                  Entregas por día ({weeklyTitleLabel})
+                </p>
                 <ResponsiveContainer width="100%" height={200}>
-                  <BarChart data={deliveryStats.week.daily}>
+                  <BarChart data={activeWeeklyStats.daily}>
                     <XAxis dataKey="date" tick={{ fill: '#78686C', fontSize: 10 }} tickFormatter={v => { const d = new Date(v + 'T12:00:00'); return d.toLocaleDateString('es-VE', { weekday: 'short' }); }} axisLine={false} tickLine={false} />
                     <YAxis tick={{ fill: '#78686C', fontSize: 10 }} allowDecimals={false} axisLine={false} tickLine={false} />
                     <Tooltip contentStyle={{ borderRadius: 16, borderColor: 'rgba(80,17,34,0.1)', fontFamily: 'Outfit' }} formatter={(v) => [v, 'Entregas']} labelFormatter={(v) => new Date(v + 'T12:00:00').toLocaleDateString('es-VE', { weekday: 'long', day: 'numeric', month: 'short' })} />
@@ -1144,9 +1578,11 @@ export default function DeliveryDashboard() {
 
               {/* Revenue chart */}
               <div className="bg-white rounded-[1.5rem] border border-[#501122]/10 p-5 shadow-[0_8px_30px_rgba(80,17,34,0.03)]">
-                <p className="text-xs font-semibold uppercase tracking-[0.1em] text-[#78686C] mb-4">Ganado por dia (USD)</p>
+                <p className="text-xs font-semibold uppercase tracking-[0.1em] text-[#78686C] mb-4">
+                  Ganado por día (USD)
+                </p>
                 <ResponsiveContainer width="100%" height={200}>
-                  <BarChart data={deliveryStats.week.daily}>
+                  <BarChart data={activeWeeklyStats.daily}>
                     <XAxis dataKey="date" tick={{ fill: '#78686C', fontSize: 10 }} tickFormatter={v => { const d = new Date(v + 'T12:00:00'); return d.toLocaleDateString('es-VE', { weekday: 'short' }); }} axisLine={false} tickLine={false} />
                     <YAxis tick={{ fill: '#78686C', fontSize: 10 }} axisLine={false} tickLine={false} />
                     <Tooltip contentStyle={{ borderRadius: 16, borderColor: 'rgba(80,17,34,0.1)', fontFamily: 'Outfit' }} formatter={(v) => [formatUSD(v), 'Ganado']} labelFormatter={(v) => new Date(v + 'T12:00:00').toLocaleDateString('es-VE', { weekday: 'long', day: 'numeric', month: 'short' })} />
@@ -1157,17 +1593,26 @@ export default function DeliveryDashboard() {
 
               {/* Daily breakdown list */}
               <div className="bg-white rounded-[1.5rem] border border-[#501122]/10 p-5 shadow-[0_8px_30px_rgba(80,17,34,0.03)]">
-                <p className="text-xs font-semibold uppercase tracking-[0.1em] text-[#78686C] mb-3">Desglose diario</p>
+                <p className="text-xs font-semibold uppercase tracking-[0.1em] text-[#78686C] mb-3">
+                  Desglose diario ({weeklyTitleLabel})
+                </p>
                 <div className="space-y-2">
-                  {[...deliveryStats.week.daily].reverse().map(day => (
+                  {[...activeWeeklyStats.daily].reverse().map(day => (
                     <div key={day.date} className="flex items-center justify-between py-2.5 border-b border-[#501122]/5 last:border-0">
                       <div>
-                        <p className="text-sm font-medium text-[#1F1517]">
+                        <p className="text-sm font-medium text-[#1F1517] capitalize">
                           {new Date(day.date + 'T12:00:00').toLocaleDateString('es-VE', { weekday: 'long', day: 'numeric', month: 'short' })}
                         </p>
                         <p className="text-xs text-[#78686C]">{day.count} {day.count === 1 ? 'entrega' : 'entregas'}</p>
                       </div>
-                      <span className="font-heading text-[#501122]">{formatUSD(day.revenue)}</span>
+                      <div className="text-right">
+                        <span className="font-heading text-[#501122] block">{formatUSD(day.revenue)}</span>
+                        {day.revenue > 0 && (
+                          <span className="text-[10px] text-[#78686C]">
+                            Bs. {Math.round(day.revenue * rate).toLocaleString('es-VE')}
+                          </span>
+                        )}
+                      </div>
                     </div>
                   ))}
                 </div>
@@ -1175,31 +1620,72 @@ export default function DeliveryDashboard() {
             </div>
           )}
 
-          {dataPeriod === 'month' && deliveryStats && (
-            <div className="grid grid-cols-1 gap-4">
-              <div className="bg-[#501122] rounded-[1.5rem] p-6 shadow-[0_8px_30px_rgba(80,17,34,0.12)]">
-                <p className="text-[10px] font-semibold uppercase tracking-[0.1em] text-white/60">Total del mes</p>
-                <p className="font-heading text-4xl text-white mt-2">{formatUSD(deliveryStats.month.revenue)}</p>
-              </div>
-              <div className="bg-white rounded-[1.5rem] border border-[#501122]/10 p-6 shadow-[0_8px_30px_rgba(80,17,34,0.03)]">
-                <div className="flex items-center gap-4">
-                  <div className="w-14 h-14 rounded-2xl bg-[#3F634A] flex items-center justify-center">
+          {(dataPeriod === 'month' || dataPeriod === 'last_month') && activeMonthlyStats && (
+            <div className="space-y-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div className="bg-[#501122] rounded-[1.5rem] p-6 shadow-[0_8px_30px_rgba(80,17,34,0.12)]">
+                  <p className="text-[10px] font-semibold uppercase tracking-[0.1em] text-white/60">
+                    Total ganado · {monthlyTitleLabel}
+                  </p>
+                  <p className="font-heading text-4xl text-white mt-2">{formatUSD(activeMonthlyStats.revenue)}</p>
+                  <p className="text-xs text-white/75 mt-1.5">
+                    Bs. {Math.round((activeMonthlyStats.revenue || 0) * rate).toLocaleString('es-VE')} (Tasa BCV)
+                  </p>
+                </div>
+                <div className="bg-white rounded-[1.5rem] border border-[#501122]/10 p-6 shadow-[0_8px_30px_rgba(80,17,34,0.03)] flex items-center gap-4">
+                  <div className="w-14 h-14 rounded-2xl bg-[#3F634A] flex items-center justify-center shrink-0">
                     <CheckCircle2 className="h-7 w-7 text-white" />
                   </div>
                   <div>
-                    <p className="font-heading text-4xl text-[#501122]">{deliveryStats.month.delivered}</p>
-                    <p className="text-xs font-semibold uppercase tracking-[0.1em] text-[#78686C] mt-0.5">Entregas este mes</p>
+                    <p className="font-heading text-4xl text-[#501122]">{activeMonthlyStats.delivered}</p>
+                    <p className="text-xs font-semibold uppercase tracking-[0.1em] text-[#78686C] mt-0.5">
+                      Entregas · {monthlyTitleLabel}
+                    </p>
+                    {activeMonthlyStats.delivered > 0 && (
+                      <p className="text-xs text-[#78686C] mt-1">
+                        Promedio {formatUSD(activeMonthlyStats.revenue / activeMonthlyStats.delivered)} / entrega
+                      </p>
+                    )}
                   </div>
                 </div>
               </div>
+
+              {Array.isArray(activeMonthlyStats.daily) && activeMonthlyStats.daily.length > 0 && (
+                <div className="bg-white rounded-[1.5rem] border border-[#501122]/10 p-5 shadow-[0_8px_30px_rgba(80,17,34,0.03)]">
+                  <p className="text-xs font-semibold uppercase tracking-[0.1em] text-[#78686C] mb-3">
+                    Días con entregas ({monthlyTitleLabel})
+                  </p>
+                  <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
+                    {[...activeMonthlyStats.daily].reverse().map(day => (
+                      <div key={day.date} className="flex items-center justify-between py-2.5 border-b border-[#501122]/5 last:border-0">
+                        <div>
+                          <p className="text-sm font-medium text-[#1F1517] capitalize">
+                            {new Date(day.date + 'T12:00:00').toLocaleDateString('es-VE', { weekday: 'long', day: 'numeric', month: 'short' })}
+                          </p>
+                          <p className="text-xs text-[#78686C]">{day.count} {day.count === 1 ? 'entrega' : 'entregas'}</p>
+                        </div>
+                        <div className="text-right">
+                          <span className="font-heading text-[#501122] block">{formatUSD(day.revenue)}</span>
+                          <span className="text-[10px] text-[#78686C]">
+                            Bs. {Math.round(day.revenue * rate).toLocaleString('es-VE')}
+                          </span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
           )}
 
           {dataPeriod === 'all' && deliveryStats && (
-            <div className="grid grid-cols-1 gap-4">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div className="bg-[#501122] rounded-[1.5rem] p-6 shadow-[0_8px_30px_rgba(80,17,34,0.12)]">
-                <p className="text-[10px] font-semibold uppercase tracking-[0.1em] text-white/60">Total historico</p>
+                <p className="text-[10px] font-semibold uppercase tracking-[0.1em] text-white/60">Total histórico</p>
                 <p className="font-heading text-4xl text-white mt-2">{formatUSD(deliveryStats.all_time.revenue)}</p>
+                <p className="text-xs text-white/75 mt-1.5">
+                  Bs. {Math.round((deliveryStats.all_time.revenue || 0) * rate).toLocaleString('es-VE')} (Tasa BCV)
+                </p>
               </div>
               <div className="bg-white rounded-[1.5rem] border border-[#501122]/10 p-6 shadow-[0_8px_30px_rgba(80,17,34,0.03)]">
                 <div className="flex items-center gap-4">
@@ -1215,14 +1701,23 @@ export default function DeliveryDashboard() {
             </div>
           )}
 
-          {/* Delivery History */}
+          {/* Delivery History filtered by active period */}
           <div className="space-y-3">
-            <h3 className="font-heading text-base text-[#78686C]">Historial de Entregas</h3>
-            {completedOrders.length === 0 ? (
-              <p className="text-center py-16 text-[#78686C]">No hay entregas completadas</p>
+            <div className="flex items-center justify-between">
+              <h3 className="font-heading text-base text-[#78686C]">
+                Historial de Entregas · {currentPeriodLabel}
+              </h3>
+              <span className="text-xs font-semibold text-[#501122] bg-[#501122]/8 px-2.5 py-0.5 rounded-full">
+                {periodHistoryOrders.length} {periodHistoryOrders.length === 1 ? 'entrega' : 'entregas'}
+              </span>
+            </div>
+            {periodHistoryOrders.length === 0 ? (
+              <p className="text-center py-12 text-[#78686C] bg-white/60 rounded-2xl border border-[#501122]/5">
+                No hay entregas completadas en este periodo ({currentPeriodLabel.toLowerCase()})
+              </p>
             ) : (
               <div className="space-y-2">
-                {completedOrders.map(order => (
+                {periodHistoryOrders.map(order => (
                   <div key={order.id} className="bg-white border border-[#501122]/10 rounded-2xl p-4 shadow-[0_4px_15px_rgba(80,17,34,0.02)]" data-testid={`history-order-${order.id}`}>
                     <div className="flex justify-between items-start mb-1.5">
                       <div>
@@ -1232,7 +1727,7 @@ export default function DeliveryDashboard() {
                       <span className="font-heading text-[#3F634A]">{formatDeliveryUSD(order.delivery_fee || 0)}</span>
                     </div>
                     <p className="text-[10px] text-[#78686C]">
-                      {new Date(order.created_at).toLocaleString('es-VE', { timeZone: 'America/Caracas', day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' })}
+                      {new Date(order.delivered_at || order.created_at).toLocaleString('es-VE', { timeZone: 'America/Caracas', day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' })}
                     </p>
                   </div>
                 ))}
@@ -1240,7 +1735,8 @@ export default function DeliveryDashboard() {
             )}
           </div>
         </div>
-      )}
+        );
+      })()}
 
       {/* Mobile Fixed Bottom Navigation Bar (Split 50/50: Disponibles & Mis Pedidos) */}
       <div className="fixed bottom-0 left-0 right-0 md:hidden bg-white border-t border-[#501122]/20 shadow-[0_-8px_30px_rgba(0,0,0,0.18)] h-12 flex z-50 overflow-hidden">

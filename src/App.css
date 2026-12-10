@@ -271,6 +271,65 @@
   }
 }
 
+/* ── PÁGINA DE VENTAS (/lubos): NOTIFICACIONES CENTRADAS Y CON TEXTO COMPLETO SIN CORTAR ── */
+body[data-lubos-sales-page="true"] [data-sonner-toaster] {
+  top: 14px !important;
+  left: 50% !important;
+  right: auto !important;
+  transform: translateX(-50%) !important;
+  align-items: center !important;
+  justify-content: flex-start !important;
+  width: calc(100vw - 24px) !important;
+  max-width: 440px !important;
+  padding: 0 !important;
+  margin: 0 auto !important;
+}
+
+body[data-lubos-sales-page="true"] [data-sonner-toaster] > ol,
+body[data-lubos-sales-page="true"] [data-sonner-toaster] > ol > li,
+body[data-lubos-sales-page="true"] [data-sonner-toast] {
+  margin-left: auto !important;
+  margin-right: auto !important;
+  align-self: center !important;
+}
+
+body[data-lubos-sales-page="true"] [data-sonner-toast]:not([data-styled="false"]):not(:has([data-pagomovil-toast])) {
+  padding: 11px 16px !important;
+  border-radius: 14px !important;
+  font-size: 13px !important;
+  line-height: 1.38 !important;
+  width: fit-content !important;
+  max-width: calc(100vw - 24px) !important;
+  margin-left: auto !important;
+  margin-right: auto !important;
+  white-space: normal !important;
+  align-items: center !important;
+  justify-content: center !important;
+  gap: 9px !important;
+}
+
+body[data-lubos-sales-page="true"] [data-sonner-toast] [data-content] {
+  white-space: normal !important;
+  overflow: visible !important;
+  flex: 1 1 auto !important;
+}
+
+body[data-lubos-sales-page="true"] [data-sonner-toast] [data-title],
+body[data-lubos-sales-page="true"] [data-sonner-toast] [data-description] {
+  font-size: 13px !important;
+  line-height: 1.38 !important;
+  white-space: normal !important;
+  overflow: visible !important;
+  text-overflow: clip !important;
+  word-break: normal !important;
+  overflow-wrap: break-word !important;
+}
+
+body[data-lubos-sales-page="true"] [data-sonner-toast] [data-icon] svg {
+  width: 17px !important;
+  height: 17px !important;
+}
+
 /* Google Maps Controls: rounded corners & compact size */
 .gm-bundled-control button,
 .gm-control-active {

@@ -79,12 +79,26 @@ function MapViewInner({ isLoaded, loadError }) {
       if (detail?.action === 'delete' && detail?.order_id) {
         setOrders(prev => (Array.isArray(prev) ? prev : []).filter(o => o.id !== detail.order_id));
       } else if (detail?.action === 'status_change' && detail?.order_id && detail?.status) {
+        if (detail.status === 'cancelado' || detail.status === 'sin_pagar' || detail.status === 'cotizacion') {
+          setOrders(prev => (Array.isArray(prev) ? prev : []).filter(o => o.id !== detail.order_id));
+          return;
+        }
         setOrders(prev => {
           const list = Array.isArray(prev) ? prev : [];
-          return list.map(o => (o.id === detail.order_id ? { ...o, status: detail.status } : o));
+          const exists = list.some(o => o.id === detail.order_id);
+          if (exists) {
+            return list.map(o => (o.id === detail.order_id ? { ...o, ...(detail.order || {}), status: detail.status } : o));
+          }
+          if (detail.order && detail.order.order_type === 'delivery') {
+            return [{ ...detail.order, status: detail.status }, ...list];
+          }
+          return list;
         });
         return;
       } else if (detail?.action === 'create' && detail?.order) {
+        if (detail.order.status === 'sin_pagar' || detail.order.status === 'cotizacion' || detail.order.is_quote) {
+          return;
+        }
         setOrders(prev => {
           const list = Array.isArray(prev) ? prev : [];
           if (list.some(o => o.id === detail.order.id)) return list;
@@ -95,23 +109,17 @@ function MapViewInner({ isLoaded, loadError }) {
     };
 
     const onTabRevisit = () => {
-      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
-        refreshData();
-      }
+      refreshData();
     };
 
     window.addEventListener('lubos:location_update', onLocationUpdate);
     window.addEventListener('lubos:orders-changed', onOrdersSync);
     window.addEventListener('lubos:tab_visible', onTabRevisit);
-    window.addEventListener('focus', onTabRevisit);
-    document.addEventListener('visibilitychange', onTabRevisit);
 
     return () => {
       window.removeEventListener('lubos:location_update', onLocationUpdate);
       window.removeEventListener('lubos:orders-changed', onOrdersSync);
       window.removeEventListener('lubos:tab_visible', onTabRevisit);
-      window.removeEventListener('focus', onTabRevisit);
-      document.removeEventListener('visibilitychange', onTabRevisit);
     };
   }, [scope]);
 

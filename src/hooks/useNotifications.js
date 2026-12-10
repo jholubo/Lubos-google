@@ -3,11 +3,17 @@ import { toast } from 'sonner';
 import api from '@/lib/api';
 
 const SOUND_URLS = {
-  // Cash register for admin (new sales)
-  new_sale: 'https://lubos.com.ve/wp-content/uploads/2026/06/caja-registradora.mp3',
+  // Cash register for admin, vendor, operator (new sales & approved online orders)
+  new_sale: '/caja-registradora.mp3',
   // Horn (bocina) for delivery assigned / order delivered
-  new_order: 'https://lubos.com.ve/wp-content/uploads/2026/06/bocina.mp3',
-  order_delivered: 'https://lubos.com.ve/wp-content/uploads/2026/06/bocina.mp3',
+  new_order: '/bocina.mp3',
+  order_delivered: '/bocina.mp3',
+  // Lanza sound for new online orders requiring review (admins, vendors & operators)
+  online_order: '/lanza.mp3',
+  // PagoMovil sound for incoming payment notifications (admins, vendors & operators)
+  pagomovil: '/pagomovil.mp3',
+  // Himno de record cuando se rompe el record de ventas (admin, vendedor, operador, delivery)
+  record_broken: '/himnoderecord.mp3',
 };
 
 // Pre-loaded Audio elements (singletons) — survive component re-mounts
@@ -41,6 +47,9 @@ function getSharedAudioContext() {
 
 function unlockAudio() {
   if (audioUnlocked) return;
+  // Never unlock or preload staff notification sounds on the public customer sales page
+  if (isCustomerFacingRoute()) return;
+
   // Resume the shared AudioContext (required on Safari before any WebAudio can play)
   try {
     const ctx = getSharedAudioContext();
@@ -56,27 +65,38 @@ function unlockAudio() {
       try { src.start(0); } catch { /* ignore */ }
     }
   } catch { /* ignore */ }
-  // Try to play each mp3 silently to unlock <audio> playback on iOS/Android/Safari
+  // Try to play each mp3 silently to unlock <audio> playback on iOS/Android/Safari.
+  // CRITICAL: On iOS Safari, `a.volume = 0` is ignored by the OS (volume is hardware-only).
+  // `a.muted = true` MUST be used so the unlock play is 100% silent on iPhones/iPads.
   Object.keys(SOUND_URLS).forEach(t => {
     const a = getAudio(t);
     const prevVol = a.volume;
+    a.muted = true;
     a.volume = 0;
     const p = a.play();
     if (p && typeof p.then === 'function') {
       p.then(() => {
         a.pause();
         a.currentTime = 0;
+        a.muted = false;
         a.volume = prevVol;
-      }).catch(() => { a.volume = prevVol; });
+      }).catch(() => {
+        a.muted = false;
+        a.volume = prevVol;
+      });
+    } else {
+      a.muted = false;
+      a.volume = prevVol;
     }
   });
   audioUnlocked = true;
 }
 
 // Attach unlock to first user gesture (any click/touch/key). Retry until unlocked
-// in case Safari's autoplay policy rejects the initial silent play.
+// in case Safari's autoplay policy rejects the initial silent play or user navigates from store to app.
 if (typeof document !== 'undefined') {
   const handler = () => {
+    if (isCustomerFacingRoute()) return;
     unlockAudio();
     if (audioUnlocked) {
       document.removeEventListener('click', handler);
@@ -99,17 +119,22 @@ function isSoundEnabled() {
   }
 }
 
-// Detect if user is on public customer-facing routes (/pedir, /ordenar, /lubos)
+// Detect if user is on public customer-facing routes (/, /pedir, /ordenar, /lubos, /rastreo, /pedido)
 export function isCustomerFacingRoute() {
   if (typeof window === 'undefined') return false;
   const path = window.location.pathname.toLowerCase();
   return (
+    path === '/' ||
     path === '/lubos' ||
     path.startsWith('/lubos/') ||
     path === '/pedir' ||
     path.startsWith('/pedir/') ||
     path === '/ordenar' ||
-    path.startsWith('/ordenar/')
+    path.startsWith('/ordenar/') ||
+    path === '/rastreo' ||
+    path.startsWith('/rastreo/') ||
+    path === '/pedido' ||
+    path.startsWith('/pedido/')
   );
 }
 
@@ -232,22 +257,84 @@ function playSynthFallback(type) {
       try { ctx.resume(); } catch { /* ignore */ }
     }
     const now = ctx.currentTime;
-    const isSale = type === 'new_sale';
-    // Cash register: two crisp high beeps. Horn: two low warm beeps.
-    const tones = isSale
-      ? [{ freq: 1600, start: 0, dur: 0.15 }, { freq: 2000, start: 0.12, dur: 0.25 }]
-      : [{ freq: 440,  start: 0, dur: 0.30 }, { freq: 330,  start: 0.20, dur: 0.35 }];
-    tones.forEach(t => {
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.type = isSale ? 'square' : 'sawtooth';
-      osc.frequency.setValueAtTime(t.freq, now + t.start);
-      gain.gain.setValueAtTime(0.0001, now + t.start);
-      gain.gain.exponentialRampToValueAtTime(0.35, now + t.start + 0.02);
-      gain.gain.exponentialRampToValueAtTime(0.0001, now + t.start + t.dur);
-      osc.connect(gain).connect(ctx.destination);
-      osc.start(now + t.start);
-      osc.stop(now + t.start + t.dur + 0.05);
+    if (type === 'online_order') {
+      // Super Mario coin chime synth fallback (B5 -> E6)
+      const tones = [
+        { freq: 987.77, start: 0, dur: 0.08, type: 'sine' },
+        { freq: 1318.51, start: 0.08, dur: 0.35, type: 'sine' },
+      ];
+      tones.forEach(t => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = t.type;
+        osc.frequency.setValueAtTime(t.freq, now + t.start);
+        gain.gain.setValueAtTime(0.0001, now + t.start);
+        gain.gain.exponentialRampToValueAtTime(0.40, now + t.start + 0.01);
+        gain.gain.exponentialRampToValueAtTime(0.0001, now + t.start + t.dur);
+        osc.connect(gain).connect(ctx.destination);
+        osc.start(now + t.start);
+        osc.stop(now + t.start + t.dur + 0.05);
+      });
+      return;
+    }
+
+    if (type === 'new_sale') {
+      // Classic mechanical cash register ("Ka-Ching!"):
+      // 1) Quick metallic latch click/drawer slide (t = 0..0.07s)
+      // 2) Crisp brass bell strike + harmonic overtone ring (t = 0.08..0.85s)
+      const latchOsc = ctx.createOscillator();
+      const latchGain = ctx.createGain();
+      latchOsc.type = 'triangle';
+      latchOsc.frequency.setValueAtTime(320, now);
+      latchOsc.frequency.exponentialRampToValueAtTime(780, now + 0.055);
+      latchGain.gain.setValueAtTime(0.0001, now);
+      latchGain.gain.linearRampToValueAtTime(0.28, now + 0.008);
+      latchGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.065);
+      latchOsc.connect(latchGain).connect(ctx.destination);
+      latchOsc.start(now);
+      latchOsc.stop(now + 0.07);
+
+      const bellTones = [
+        { freq: 2093.0, peak: 0.42, start: 0.075, dur: 0.75, type: 'sine' },     // C7 primary bell
+        { freq: 2637.02, peak: 0.30, start: 0.085, dur: 0.68, type: 'sine' },    // E7 bright chime
+        { freq: 3135.96, peak: 0.22, start: 0.09, dur: 0.60, type: 'sine' },     // G7 metallic harmonic
+        { freq: 4186.01, peak: 0.14, start: 0.09, dur: 0.45, type: 'triangle' }, // C8 shimmer
+      ];
+      bellTones.forEach(t => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = t.type;
+        osc.frequency.setValueAtTime(t.freq, now + t.start);
+        gain.gain.setValueAtTime(0.0001, now + t.start);
+        gain.gain.linearRampToValueAtTime(t.peak, now + t.start + 0.006);
+        gain.gain.exponentialRampToValueAtTime(0.0001, now + t.start + t.dur);
+        osc.connect(gain).connect(ctx.destination);
+        osc.start(now + t.start);
+        osc.stop(now + t.start + t.dur + 0.05);
+      });
+      return;
+    }
+
+    // Motorcycle horn ("Beep-Beep!"): dual-tone resonant horn (F4 + A4) in two brisk blasts
+    const hornBlasts = [
+      { start: 0.0, dur: 0.16 },
+      { start: 0.21, dur: 0.24 },
+    ];
+    hornBlasts.forEach(b => {
+      [349.23, 440.0, 698.46].forEach((freq, idx) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = idx === 2 ? 'triangle' : 'sawtooth';
+        osc.frequency.setValueAtTime(freq, now + b.start);
+        const peak = idx === 0 ? 0.22 : idx === 1 ? 0.20 : 0.08;
+        gain.gain.setValueAtTime(0.0001, now + b.start);
+        gain.gain.linearRampToValueAtTime(peak, now + b.start + 0.012);
+        gain.gain.setValueAtTime(peak * 0.9, now + b.start + b.dur - 0.025);
+        gain.gain.exponentialRampToValueAtTime(0.0001, now + b.start + b.dur);
+        osc.connect(gain).connect(ctx.destination);
+        osc.start(now + b.start);
+        osc.stop(now + b.start + b.dur + 0.03);
+      });
     });
   } catch (e) {
     console.warn('[notif] synth fallback error:', e?.message || e);
@@ -268,6 +355,8 @@ function playSound(type) {
   let mp3Failed = false;
   try {
     const audio = getAudio(type);
+    audio.muted = false;
+    audio.volume = 1.0;
     audio.currentTime = 0;
     const p = audio.play();
     if (p && typeof p.catch === 'function') {
@@ -282,16 +371,15 @@ function playSound(type) {
     mp3Failed = true;
     playSynthFallback(type);
   }
-  // Safari sometimes returns undefined from play() (older) — if we couldn't confirm,
-  // schedule a synth fallback in case nothing was heard. Cheap and inaudible if MP3 plays.
-  if (!mp3Failed) {
-    // no-op: MP3 promise-based path handles fallback on rejection
-  }
+
   // Vibration for mobile devices when sound might not be audible (pocket)
   try {
     if (typeof navigator !== 'undefined' && navigator.vibrate) {
-      // Stronger pattern for new orders, lighter for delivered
-      const pattern = type === 'new_order' ? [400, 150, 400, 150, 400] : [200, 100, 200];
+      const pattern = type === 'online_order'
+        ? [150, 80, 150, 80, 250] // Mario coin jump rhythm
+        : type === 'new_order'
+        ? [400, 150, 400, 150, 400]
+        : [200, 100, 200];
       navigator.vibrate(pattern);
     }
   } catch { /* not supported */ }
@@ -300,9 +388,124 @@ function playSound(type) {
 // Global set to track already displayed toasts by notification ID
 const displayedToastIds = new Set();
 
+// Cache to prevent duplicate sounds for the same order across components/SSE/notifications
+const recentMarioSounds = new Map();
+const recentCashRegisterSounds = new Map();
+const recentDeliveredSounds = new Map();
+
+function isStaffRole(role) {
+  return role === 'admin' || role === 'operador' || role === 'vendedor';
+}
+
+export function playOnlineOrderMarioSound(orderId = 'generic') {
+  if (isCustomerFacingRoute()) return;
+  if (!isSoundEnabled()) return;
+
+  const role = getCurrentRole();
+  if (!isStaffRole(role)) return;
+
+  const now = Date.now();
+  const key = String(orderId || 'generic');
+  const lastTs = recentMarioSounds.get(key) || 0;
+  if (now - lastTs < 5000) {
+    return; // Already played for this order within 5s
+  }
+  recentMarioSounds.set(key, now);
+
+  // Clean old entries (> 30s)
+  for (const [k, ts] of recentMarioSounds.entries()) {
+    if (now - ts > 30000) recentMarioSounds.delete(k);
+  }
+
+  playSound('online_order');
+}
+
+export const playOnlineOrderLanzaSound = playOnlineOrderMarioSound;
+
+export function playCashRegisterSound(orderId = 'generic') {
+  if (isCustomerFacingRoute()) return;
+  if (!isSoundEnabled()) return;
+
+  const role = getCurrentRole();
+  if (!isStaffRole(role)) return;
+
+  const now = Date.now();
+  const key = String(orderId || 'generic');
+  const lastTs = recentCashRegisterSounds.get(key) || 0;
+  if (now - lastTs < 5000) {
+    return; // Already played for this order within 5s
+  }
+  recentCashRegisterSounds.set(key, now);
+
+  for (const [k, ts] of recentCashRegisterSounds.entries()) {
+    if (now - ts > 30000) recentCashRegisterSounds.delete(k);
+  }
+
+  playSound('new_sale');
+}
+
+export function playOrderDeliveredSound(orderId = 'generic') {
+  if (isCustomerFacingRoute()) return;
+  if (!isSoundEnabled()) return;
+
+  const role = getCurrentRole();
+  if (!isStaffRole(role)) return;
+
+  const now = Date.now();
+  const key = String(orderId || 'generic');
+  const lastTs = recentDeliveredSounds.get(key) || 0;
+  if (now - lastTs < 5000) {
+    return;
+  }
+  recentDeliveredSounds.set(key, now);
+
+  for (const [k, ts] of recentDeliveredSounds.entries()) {
+    if (now - ts > 30000) recentDeliveredSounds.delete(k);
+  }
+
+  playSound('order_delivered');
+}
+
 // Public helper for components to trigger sounds on explicit user actions
-// (e.g. cash register when admin clicks "Pagado").
-export function playNotificationSound(type) { playSound(type); }
+// (e.g. cash register when admin/vendor/operator creates or approves an order).
+export function playNotificationSound(type, orderId) {
+  if (type === 'new_sale' && orderId) {
+    playCashRegisterSound(orderId);
+    return;
+  }
+  if (type === 'online_order') {
+    playOnlineOrderMarioSound(orderId);
+    return;
+  }
+  playSound(type);
+}
+
+export function playRecordHymn() {
+  try {
+    const audio = getAudio('record_broken');
+    audio.muted = false;
+    audio.volume = 1.0;
+    audio.currentTime = 0;
+    const p = audio.play();
+    if (p && typeof p.catch === 'function') {
+      p.catch((err) => console.warn('[useNotifications] record hymn play error:', err));
+    }
+    return audio;
+  } catch (e) {
+    console.warn('[useNotifications] playRecordHymn exception:', e);
+    return null;
+  }
+}
+
+export function stopRecordHymn() {
+  try {
+    const audio = getAudio('record_broken');
+    if (audio) {
+      audio.pause();
+      audio.currentTime = 0;
+    }
+  } catch (_) {}
+}
 
 const NotificationContext = createContext({
   notifications: [],
@@ -317,6 +520,93 @@ export function NotificationProvider({ children }) {
   const [unreadCount, setUnreadCount] = useState(0);
   const knownIdsRef = useRef(null);
 
+  const processNotificationsList = useCallback((data) => {
+    if (!Array.isArray(data)) return;
+    setNotifications(data);
+    const newUnreadCount = data.filter(n => !n.read).length;
+    setUnreadCount(newUnreadCount);
+
+    const currentIds = new Set(data.map(n => n.id));
+
+    if (knownIdsRef.current === null) {
+      // On initial load, mark all existing notification IDs as known so they don't trigger toast/audio
+      data.forEach(n => displayedToastIds.add(n.id));
+      knownIdsRef.current = currentIds;
+      return;
+    }
+
+    // Detect truly new unread notifications that haven't been toasted yet
+    const newOnes = data.filter(n => !knownIdsRef.current.has(n.id) && !n.read && !displayedToastIds.has(n.id));
+
+    if (newOnes.length > 0) {
+      // En la pantalla /mapaentregas (sala de entregas / monitor TV), silenciar toasts visuales
+      const isDeliveryRoom = typeof window !== 'undefined' && (
+        window.location.pathname.startsWith('/mapaentregas') ||
+        window.location.pathname.startsWith('/mapa-entregas') ||
+        window.location.pathname.startsWith('/salaentregas')
+      );
+
+      // Toast elegante en vivo con ID único para prevenir duplicados en Sonner (solo si no es /mapaentregas ni página de cliente)
+      newOnes.forEach(n => {
+        displayedToastIds.add(n.id);
+        if (!isDeliveryRoom && !isCustomerFacingRoute() && n.message) {
+          const shortMsg = simplifyNotificationText(n.message, n.type);
+          const opts = { id: `notif-${n.id}` };
+          if (n.type === 'order_delivered' || n.type === 'order_paid' || n.type === 'new_sale') {
+            toast.success(shortMsg, opts);
+          } else if (n.type === 'order_reverted') {
+            toast.error(shortMsg, opts);
+          } else if (n.type === 'order_available_for_delivery' || n.type === 'order_assigned' || n.type === 'order_released') {
+            toast.info(shortMsg, opts);
+          } else {
+            toast(shortMsg, opts);
+          }
+        }
+      });
+
+      const types = new Set(newOnes.map(n => n.type));
+
+      // Sonido lanza.mp3 para pedidos online que entran en esperando por revisión (admin, vendedores y operadores)
+      const role = getCurrentRole();
+      const isAdminOrVendor = isStaffRole(role);
+      if (types.has('online_order') && isAdminOrVendor) {
+        const onlineNotifs = newOnes.filter(n => n.type === 'online_order');
+        onlineNotifs.forEach(n => {
+          playOnlineOrderMarioSound(n.order_id || n.id);
+        });
+      }
+
+      // Caja registradora cuando se crea un pedido o se aprueba un pedido de la web de ventas (admin, vendedores y operadores)
+      if ((types.has('order_paid') || types.has('new_sale')) && isAdminOrVendor) {
+        const saleNotifs = newOnes.filter(n => n.type === 'order_paid' || n.type === 'new_sale');
+        saleNotifs.forEach(n => {
+          playCashRegisterSound(n.order_id || n.id);
+        });
+      }
+      // Bocina de moto al recibir notificación de pedido entregado (admin, vendedores y operadores)
+      if (types.has('order_delivered') && isAdminOrVendor) {
+        const deliveredNotifs = newOnes.filter(n => n.type === 'order_delivered');
+        deliveredNotifs.forEach(n => {
+          playOrderDeliveredSound(n.order_id || n.id);
+        });
+      }
+      // Campanita (piin) cuando un pedido entra a "Disponibles" — solo para repartidores.
+      if (role === 'delivery') {
+        const bellNotifs = newOnes.filter(n => n.type === 'order_available_for_delivery' || n.type === 'order_released');
+        if (bellNotifs.length > 0 && shouldPlay(bellNotifs.map(n => n.id), 'bell')) {
+          const freeFlag = typeof window !== 'undefined' && window.__lubosDeliveryFree;
+          if (freeFlag) {
+            playSound('new_sale');
+          } else {
+            playSynthBell();
+          }
+        }
+      }
+    }
+
+    knownIdsRef.current = currentIds;
+  }, []);
+
   const fetchNotifications = useCallback(async () => {
     if (isCustomerFacingRoute()) {
       setNotifications([]);
@@ -328,102 +618,90 @@ export function NotificationProvider({ children }) {
       if (!token) return;
 
       const { data } = await api.get('/notifications');
-      setNotifications(data);
-      const newUnreadCount = data.filter(n => !n.read).length;
-      setUnreadCount(newUnreadCount);
-
-      const currentIds = new Set(data.map(n => n.id));
-
-      if (knownIdsRef.current === null) {
-        // On initial load, mark all existing notification IDs as known so they don't trigger toast/audio
-        data.forEach(n => displayedToastIds.add(n.id));
-        knownIdsRef.current = currentIds;
-        return;
-      }
-
-      // Detect truly new unread notifications that haven't been toasted yet
-      const newOnes = data.filter(n => !knownIdsRef.current.has(n.id) && !n.read && !displayedToastIds.has(n.id));
-
-      if (newOnes.length > 0) {
-        // En la pantalla /mapaentregas (sala de entregas / monitor TV), silenciar toasts visuales
-        const isDeliveryRoom = typeof window !== 'undefined' && (
-          window.location.pathname.startsWith('/mapaentregas') ||
-          window.location.pathname.startsWith('/mapa-entregas') ||
-          window.location.pathname.startsWith('/salaentregas')
-        );
-
-        // Toast elegante en vivo con ID único para prevenir duplicados en Sonner (solo si no es /mapaentregas ni página de cliente)
-        newOnes.forEach(n => {
-          displayedToastIds.add(n.id);
-          if (!isDeliveryRoom && !isCustomerFacingRoute() && n.message) {
-            const shortMsg = simplifyNotificationText(n.message, n.type);
-            const opts = { id: `notif-${n.id}` };
-            if (n.type === 'order_delivered' || n.type === 'order_paid' || n.type === 'new_sale') {
-              toast.success(shortMsg, opts);
-            } else if (n.type === 'order_reverted') {
-              toast.error(shortMsg, opts);
-            } else if (n.type === 'order_available_for_delivery' || n.type === 'order_assigned' || n.type === 'order_released') {
-              toast.info(shortMsg, opts);
-            } else {
-              toast(shortMsg, opts);
-            }
-          }
-        });
-
-        const types = new Set(newOnes.map(n => n.type));
-        // Cualquier evento relacionado con pedidos → refrescar pedidos ya (evento global).
-        const ORDER_TYPES = new Set([
-          'order_paid', 'order_delivered', 'order_reverted', 'new_sale',
-          'order_available_for_delivery', 'order_released', 'order_assigned',
-        ]);
-        if ([...types].some(t => ORDER_TYPES.has(t))) {
-          try { window.dispatchEvent(new CustomEvent('lubos:orders-changed')); } catch { /* ignore */ }
-        }
-        // Caja registradora (cash sound) cuando otro admin/vendedor marca "Pagado" un pedido.
-        if (types.has('order_paid') && shouldPlay(newOnes.filter(n => n.type === 'order_paid').map(n => n.id), 'order_paid')) {
-          playSound('new_sale');
-        }
-        // Bocina al recibir notificacion de "entrega completada" (para admin/vendor).
-        if (types.has('order_delivered') && shouldPlay(newOnes.filter(n => n.type === 'order_delivered').map(n => n.id), 'order_delivered')) {
-          playSound('order_delivered');
-        }
-        // Campanita (piin) cuando un pedido entra a "Disponibles" — solo para repartidores.
-        const role = getCurrentRole();
-        if (role === 'delivery') {
-          const bellNotifs = newOnes.filter(n => n.type === 'order_available_for_delivery' || n.type === 'order_released');
-          if (bellNotifs.length > 0 && shouldPlay(bellNotifs.map(n => n.id), 'bell')) {
-            const freeFlag = typeof window !== 'undefined' && window.__lubosDeliveryFree;
-            if (freeFlag) {
-              playSound('new_sale');
-            } else {
-              playSynthBell();
-            }
-          }
-        }
-      }
-
-      knownIdsRef.current = currentIds;
+      processNotificationsList(data);
     } catch (e) {
       console.warn('[useNotifications] fetch failed:', e?.message || e);
     }
-  }, []);
+  }, [processNotificationsList]);
 
   useEffect(() => {
-    fetchNotifications();
-    const onVisible = () => {
-      if (document.visibilityState === 'visible') fetchNotifications();
+    const path = typeof window !== 'undefined' ? window.location.pathname.toLowerCase() : '';
+    const isDeliveryRoom =
+      path.startsWith('/mapaentregas') ||
+      path.startsWith('/mapa-entregas') ||
+      path.startsWith('/salaentregas');
+
+    if (!isDeliveryRoom && !isCustomerFacingRoute()) {
+      fetchNotifications();
+    }
+
+    const onBootstrap = (e) => {
+      if (Array.isArray(e.detail?.notifications)) {
+        processNotificationsList(e.detail.notifications);
+      }
     };
-    document.addEventListener('visibilitychange', onVisible);
-    window.addEventListener('focus', onVisible);
-    window.addEventListener('popstate', fetchNotifications);
+
+    const onNewOnlineOrder = (e) => {
+      const order = e?.detail;
+      if (!order) return;
+      const role = getCurrentRole();
+      if (!isStaffRole(role)) return;
+      const orderId = order.order_id || order.id || 'online_order';
+      playOnlineOrderMarioSound(orderId);
+      if (!isCustomerFacingRoute()) {
+        const orderNum = order.order_number || '';
+        const custName = order.customer_name ? ` (${order.customer_name})` : '';
+        toast.info(`Nuevo pedido online #${orderNum}${custName} esperando por revisión`, {
+          id: `new-online-${orderId}`,
+          duration: 6000,
+        });
+      }
+    };
+
+    const onOrdersChanged = (e) => {
+      const detail = e?.detail;
+      if (!detail) return;
+      const role = getCurrentRole();
+      if (!isStaffRole(role) || isCustomerFacingRoute()) return;
+
+      const order = detail.order;
+      const orderId = detail.order_id || order?.id;
+      const action = detail.action;
+      const isQuote = Boolean(detail.is_quote || order?.is_quote || order?.status === 'cotizacion');
+
+      // 1) Pedido creado por vendedor, operador, administrador o desde Lubo's Chats (no cotización y no pedido online esperando revisión)
+      if (action === 'create' && !detail.is_online && !isQuote && order?.status !== 'sin_pagar' && (order || orderId)) {
+        playCashRegisterSound(orderId || order?.order_number || 'created');
+      }
+      // 2) Cotización convertida en pedido firme
+      else if (action === 'convert_quote' && !isQuote && (orderId || order?.order_number)) {
+        playCashRegisterSound(orderId || order?.order_number);
+      }
+      // 3) Pedido creado en la web de ventas que estaba en esperando por revisión ('sin_pagar') y fue aprobado ('pendiente')
+      else if (action === 'status_change' && detail.previous_status === 'sin_pagar' && detail.status === 'pendiente') {
+        playCashRegisterSound(orderId || order?.order_number || 'approved');
+      }
+      // 4) Pedido entregado -> bocina de moto
+      else if (action === 'status_change' && detail.status === 'entregado' && detail.previous_status && detail.previous_status !== 'entregado') {
+        playOrderDeliveredSound(orderId || order?.order_number || 'delivered');
+      }
+    };
+
+    window.addEventListener('lubos:new_online_order', onNewOnlineOrder);
+    window.addEventListener('lubos:orders-changed', onOrdersChanged);
+    window.addEventListener('lubos:orders_changed', onOrdersChanged);
+    window.addEventListener('lubos:bootstrap-ready', onBootstrap);
+    window.addEventListener('lubos:tab_visible', fetchNotifications);
     window.addEventListener('lubos:notifications-changed', fetchNotifications);
     return () => {
-      document.removeEventListener('visibilitychange', onVisible);
-      window.removeEventListener('focus', onVisible);
-      window.removeEventListener('popstate', fetchNotifications);
+      window.removeEventListener('lubos:new_online_order', onNewOnlineOrder);
+      window.removeEventListener('lubos:orders-changed', onOrdersChanged);
+      window.removeEventListener('lubos:orders_changed', onOrdersChanged);
+      window.removeEventListener('lubos:bootstrap-ready', onBootstrap);
+      window.removeEventListener('lubos:tab_visible', fetchNotifications);
       window.removeEventListener('lubos:notifications-changed', fetchNotifications);
     };
-  }, [fetchNotifications]);
+  }, [fetchNotifications, processNotificationsList]);
 
   const markRead = useCallback(async (id) => {
     try {

@@ -1,20 +1,133 @@
 @import url('https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700;800&family=Inter:wght@300;400;500;600;700&display=swap');
 
+/* ── CREATO DISPLAY BRAND FONT FAMILY (ITALIC CURSIVE - SHIFTED 1 WEIGHT THICKER) ── */
+@font-face {
+  font-family: 'Creato Display';
+  src: url('/fonts/CreatoDisplay-LightItalic.otf') format('opentype');
+  font-weight: 100 200;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Creato Display';
+  src: url('/fonts/CreatoDisplay-LightItalic.otf') format('opentype');
+  font-weight: 100 200;
+  font-style: italic;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'Creato Display';
+  src: url('/fonts/CreatoDisplay-RegularItalic.otf') format('opentype');
+  font-weight: 300;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Creato Display';
+  src: url('/fonts/CreatoDisplay-RegularItalic.otf') format('opentype');
+  font-weight: 300;
+  font-style: italic;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'Creato Display';
+  src: url('/fonts/CreatoDisplay-MediumItalic.otf') format('opentype');
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Creato Display';
+  src: url('/fonts/CreatoDisplay-MediumItalic.otf') format('opentype');
+  font-weight: 400;
+  font-style: italic;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'Creato Display';
+  src: url('/fonts/CreatoDisplay-BoldItalic.otf') format('opentype');
+  font-weight: 500;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Creato Display';
+  src: url('/fonts/CreatoDisplay-BoldItalic.otf') format('opentype');
+  font-weight: 500;
+  font-style: italic;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'Creato Display';
+  src: url('/fonts/CreatoDisplay-ExtraBoldItalic.otf') format('opentype');
+  font-weight: 600 700;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Creato Display';
+  src: url('/fonts/CreatoDisplay-ExtraBoldItalic.otf') format('opentype');
+  font-weight: 600 700;
+  font-style: italic;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'Creato Display';
+  src: url('/fonts/CreatoDisplay-BlackItalic.otf') format('opentype');
+  font-weight: 800 900;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Creato Display';
+  src: url('/fonts/CreatoDisplay-BlackItalic.otf') format('opentype');
+  font-weight: 800 900;
+  font-style: italic;
+  font-display: swap;
+}
+
+/* ── PRADIS RETRO BRAND FONT ── */
+@font-face {
+  font-family: 'Pradis Retro';
+  src: url('/fonts/PradisRetro.otf') format('opentype'),
+       url('/fonts/PradisRetro.ttf') format('truetype'),
+       url('/fonts/Pradis Retro.otf') format('opentype'),
+       url('/fonts/Pradis Retro.ttf') format('truetype');
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
 
 body {
   margin: 0;
-  font-family: 'Inter', sans-serif;
+  font-family: 'Creato Display', 'Outfit', 'Inter', sans-serif;
+  font-style: italic;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   background-color: #FBF6CA;
 }
 
 .font-heading {
-  font-family: 'Outfit', sans-serif;
+  font-family: 'Creato Display', 'Outfit', sans-serif;
+  font-style: italic;
   font-weight: 700;
+}
+
+.font-pradis,
+.font-banner {
+  font-family: 'Pradis Retro', 'Creato Display', cursive, sans-serif !important;
+  font-style: normal !important;
+  font-weight: 400;
+  letter-spacing: 0;
 }
 
 @keyframes whatsappPop {
@@ -164,4 +277,154 @@ a[title*="Notificar un error"],
   -ms-overflow-style: none !important;
   scrollbar-width: none !important;
 }
+
+/* ── SMOOTH ACCORDION EXPANSION ANIMATION ── */
+.accordion-collapse {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  pointer-events: none;
+  transition: grid-template-rows 350ms cubic-bezier(0.16, 1, 0.3, 1), opacity 280ms ease;
+  will-change: grid-template-rows, opacity;
+}
+
+.accordion-collapse.accordion-open {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.accordion-inner {
+  overflow: hidden;
+  min-height: 0;
+}
+
+.accordion-inner-content {
+  transform: translateY(-6px);
+  opacity: 0.8;
+  transition: transform 350ms cubic-bezier(0.16, 1, 0.3, 1), opacity 350ms ease;
+}
+
+.accordion-collapse.accordion-open .accordion-inner-content {
+  transform: translateY(0);
+  opacity: 1;
+}
+
+/* ── SMOKE "+1" FLOAT-UP AND DISSOLVE ANIMATION ── */
+/* ── SMOKE "+1" FLOAT-UP AND DISSOLVE ANIMATION (LUBOS GOLD/WINE) ── */
+@keyframes smokeFloatUp {
+  0% {
+    opacity: 0;
+    transform: translate(-50%, -50%) translateY(0px) scale(0.65);
+    filter: blur(0px);
+  }
+  15% {
+    opacity: 1;
+    transform: translate(-50%, -50%) translateY(-14px) scale(1.05);
+    filter: blur(0px);
+  }
+  35% {
+    opacity: 0.95;
+    transform: translate(-50%, -50%) translateY(-26px) scale(1.18) rotate(-3deg);
+    filter: blur(0.4px);
+  }
+  65% {
+    opacity: 0.55;
+    transform: translate(-50%, -50%) translateY(-48px) scale(1.38) rotate(4deg);
+    filter: blur(1.8px);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(-50%, -50%) translateY(-76px) scale(1.65) rotate(8deg);
+    filter: blur(4.5px);
+  }
+}
+
+.animate-smoke-plus {
+  animation: smokeFloatUp 650ms linear forwards;
+  pointer-events: none;
+  will-change: transform, opacity, filter;
+}
+
+/* ── SMOKE "-1" FLOAT-DOWN AND DISSOLVE ANIMATION (RED/ROSE) ── */
+@keyframes smokeFloatDown {
+  0% {
+    opacity: 0;
+    transform: translate(-50%, -50%) translateY(0px) scale(0.65);
+    filter: blur(0px);
+  }
+  15% {
+    opacity: 1;
+    transform: translate(-50%, -50%) translateY(14px) scale(1.05);
+    filter: blur(0px);
+  }
+  35% {
+    opacity: 0.95;
+    transform: translate(-50%, -50%) translateY(26px) scale(1.18) rotate(3deg);
+    filter: blur(0.4px);
+  }
+  65% {
+    opacity: 0.55;
+    transform: translate(-50%, -50%) translateY(48px) scale(1.38) rotate(-4deg);
+    filter: blur(1.8px);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(-50%, -50%) translateY(76px) scale(1.65) rotate(-8deg);
+    filter: blur(4.5px);
+  }
+}
+
+.animate-smoke-minus {
+  animation: smokeFloatDown 650ms linear forwards;
+  pointer-events: none;
+  will-change: transform, opacity, filter;
+}
+
+/* ── LUBOS INTRO SCREEN LINE REVEAL ANIMATION ── */
+@keyframes lubosIntroLineIn {
+  0% {
+    opacity: 0;
+    transform: translateY(18px) scale(0.94);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.animate-lubos-intro-line {
+  opacity: 0;
+  animation: lubosIntroLineIn 360ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+/* ── SMOOTH ACCORDION OPEN / CLOSE TRANSITIONS ── */
+.accordion-grid-wrapper {
+  display: grid;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows 320ms cubic-bezier(0.25, 1, 0.5, 1), opacity 260ms ease-in-out;
+  opacity: 0;
+}
+
+.accordion-grid-wrapper.is-open {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+
+.accordion-grid-content {
+  overflow: hidden;
+}
+
+/* ── BANNER SLIDER PROGRESS BAR ANIMATION ── */
+@keyframes bannerProgressBar {
+  0% {
+    transform: scaleX(0);
+  }
+  100% {
+    transform: scaleX(1);
+  }
+}
+
+
+
 

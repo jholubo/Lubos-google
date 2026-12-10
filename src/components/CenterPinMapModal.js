@@ -1,7 +1,8 @@
 import React, { useState, useRef, useCallback, useMemo } from 'react';
 import { GoogleMap, OverlayViewF } from '@react-google-maps/api';
 import { SafeMapsLoader, DEFAULT_CENTER, DEFAULT_ZOOM, MAP_STYLES } from '@/lib/mapsLoader';
-import { Navigation, Loader2, Check, X, Home, Plus, Minus } from 'lucide-react';
+import { Navigation, Loader2, Check, X, Plus, Minus, MapPin } from 'lucide-react';
+import LubosStorePin from '@/components/LubosStorePin';
 import { toast } from 'sonner';
 
 const mapContainerStyle = {
@@ -35,6 +36,7 @@ function CenterPinMapInner({ initialCoords, centralPoint, onConfirm, onClose }) 
   const initialCenterRef = useRef(initialPos);
 
   const [currentCenter, setCurrentCenter] = useState(initialPos);
+  const [hasMovedPin, setHasMovedPin] = useState(false);
   const [locating, setLocating] = useState(false);
   const mapRef = useRef(null);
 
@@ -50,6 +52,12 @@ function CenterPinMapInner({ initialCoords, centralPoint, onConfirm, onClose }) 
           }
           return prev;
         });
+
+        // Si las coordenadas difieren del centro inicial, registrar que se movió el puntero
+        const init = initialCenterRef.current;
+        if (init && (Math.abs(init.lat - nextCoords.lat) > 0.00015 || Math.abs(init.lng - nextCoords.lng) > 0.00015)) {
+          setHasMovedPin(true);
+        }
       }
     }
   }, []);
@@ -60,6 +68,7 @@ function CenterPinMapInner({ initialCoords, centralPoint, onConfirm, onClose }) 
       const target = { lat: e.latLng.lat(), lng: e.latLng.lng() };
       mapRef.current.panTo(target);
       setCurrentCenter(target);
+      setHasMovedPin(true);
     }
   }, []);
 
@@ -74,6 +83,7 @@ function CenterPinMapInner({ initialCoords, centralPoint, onConfirm, onClose }) 
         setLocating(false);
         const userPos = { lat: pos.coords.latitude, lng: pos.coords.longitude };
         setCurrentCenter(userPos);
+        setHasMovedPin(true);
         if (mapRef.current) {
           mapRef.current.panTo(userPos);
           mapRef.current.setZoom(16);
@@ -90,6 +100,10 @@ function CenterPinMapInner({ initialCoords, centralPoint, onConfirm, onClose }) 
   }, []);
 
   const handleSave = () => {
+    if (!hasMovedPin) {
+      toast.error('Por favor mueve el mapa para indicar tu dirección exacta.');
+      return;
+    }
     let finalCoords = currentCenter;
     if (mapRef.current) {
       const center = mapRef.current.getCenter();
@@ -115,27 +129,18 @@ function CenterPinMapInner({ initialCoords, centralPoint, onConfirm, onClose }) 
             mapRef.current = map;
           }}
           onIdle={handleIdle}
+          onDragStart={() => setHasMovedPin(true)}
           onDragEnd={handleIdle}
           onClick={handleMapClick}
         >
-          {/* Store Pin for context - Mismo icono de casa usado en los mapas de la app */}
+          {/* Store Pin for context - Pin con la L de Lubos */}
           {centralPoint?.lat && centralPoint?.lng && (
             <OverlayViewF
               position={{ lat: Number(centralPoint.lat), lng: Number(centralPoint.lng) }}
               mapPaneName="overlayMouseTarget"
-              getPixelPositionOffset={(w, h) => ({ x: -(w / 2), y: -(h / 2) })}
+              getPixelPositionOffset={(w, h) => ({ x: -(w / 2), y: -h })}
             >
-              <div className="flex flex-col items-center pointer-events-none select-none">
-                <div className="relative">
-                  <div className="absolute inset-0 rounded-full bg-[#501122]/25 animate-ping" />
-                  <div className="relative w-7 h-7 sm:w-8 sm:h-8 rounded-full bg-gradient-to-br from-[#7A1A33] to-[#501122] border-2 border-white shadow-[0_3px_10px_rgba(80,17,34,0.4)] flex items-center justify-center">
-                    <Home className="h-3.5 w-3.5 text-white" strokeWidth={2.4} fill="white" />
-                  </div>
-                </div>
-                <span className="mt-0.5 px-1.5 py-0.2 rounded-full bg-[#501122] text-white text-[7.5px] font-bold uppercase tracking-wider shadow-md whitespace-nowrap">
-                  Tienda
-                </span>
-              </div>
+              <LubosStorePin />
             </OverlayViewF>
           )}
         </GoogleMap>
@@ -188,13 +193,21 @@ function CenterPinMapInner({ initialCoords, centralPoint, onConfirm, onClose }) 
         {/* ── FIXED CENTER PIN CURSOR ── */}
         <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-full pointer-events-none z-30 flex flex-col items-center select-none">
           {/* Callout Badge */}
-          <div className="bg-[#501122] text-white text-[11px] font-extrabold px-2.5 py-1 rounded-full shadow-lg whitespace-nowrap mb-1 border border-[#C27A29]">
-            📍 Entregar aquí
-          </div>
+          {hasMovedPin ? (
+            <div className="bg-[#501122] text-white text-[11px] font-extrabold px-3 py-1 rounded-full shadow-lg whitespace-nowrap mb-1 border border-[#C27A29] flex items-center gap-1.5">
+              <MapPin className="h-3.5 w-3.5 text-[#FDE047] shrink-0" />
+              <span>Entregar aquí</span>
+            </div>
+          ) : (
+            <div className="bg-[#501122] text-white text-[11px] font-extrabold px-3 py-1 rounded-full shadow-lg whitespace-nowrap mb-1 border border-[#FDE047]/80 flex items-center gap-1.5 animate-bounce ring-2 ring-[#FDE047]/30">
+              <MapPin className="h-3.5 w-3.5 text-[#FDE047] shrink-0" />
+              <span>Mueve el mapa para fijar tu entrega</span>
+            </div>
+          )}
           {/* Pin Icon */}
           <div className="relative">
             <svg
-              className="w-10 h-10 drop-shadow-xl text-[#501122]"
+              className={`w-10 h-10 drop-shadow-xl transition-colors duration-200 ${hasMovedPin ? 'text-[#501122]' : 'text-[#741932]'}`}
               viewBox="0 0 24 24"
               fill="currentColor"
             >
@@ -210,29 +223,46 @@ function CenterPinMapInner({ initialCoords, centralPoint, onConfirm, onClose }) 
       {/* Bottom Confirmation Bar */}
       <div className="bg-[#FFFEE8] border-t border-[#501122]/15 px-4 py-3 shrink-0 flex items-center justify-between gap-3 shadow-lg">
         <div className="text-xs text-[#78686C] text-left min-w-0">
-          <span className="font-semibold text-[#501122] block text-[11px]">
-            Coordenadas:
-          </span>
-          <span className="font-mono text-[10.5px] truncate block text-[#501122]/80">
-            {currentCenter?.lat?.toFixed(5)}, {currentCenter?.lng?.toFixed(5)}
-          </span>
+          {hasMovedPin ? (
+            <>
+              <span className="font-semibold text-[#501122] block text-[11px]">
+                Coordenadas:
+              </span>
+              <span className="font-mono text-[10.5px] truncate block text-[#501122]/80">
+                {currentCenter?.lat?.toFixed(5)}, {currentCenter?.lng?.toFixed(5)}
+              </span>
+            </>
+          ) : (
+            <div className="flex items-center gap-1.5 text-[#B45309]">
+              <span className="inline-block h-2 w-2 rounded-full bg-amber-500 animate-pulse shrink-0" />
+              <span className="text-[11.5px] sm:text-xs font-bold leading-tight">
+                Ubica tu dirección en el mapa
+              </span>
+            </div>
+          )}
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
             onClick={onClose}
-            className="px-5 py-2 rounded-full border border-[#501122]/20 text-[#501122] font-bold text-xs hover:bg-[#F5EEB8] transition-colors cursor-pointer"
+            className="px-4 sm:px-5 py-2 rounded-full border border-[#501122]/20 text-[#501122] font-bold text-xs hover:bg-[#F5EEB8] transition-colors cursor-pointer"
           >
             Cancelar
           </button>
           <button
             type="button"
             onClick={handleSave}
-            className="flex items-center justify-center gap-1.5 bg-[#501122] hover:bg-[#3F0D1B] text-white font-bold text-xs sm:text-sm px-6 py-2 rounded-full shadow-md transition-all active:scale-95 cursor-pointer"
+            disabled={!hasMovedPin}
+            data-testid="btn-confirm-map-location"
+            className={`flex items-center justify-center gap-1.5 font-bold text-xs sm:text-sm px-5 sm:px-6 py-2 rounded-full transition-all ${
+              hasMovedPin
+                ? 'bg-[#501122] hover:bg-[#3F0D1B] text-white shadow-md active:scale-95 cursor-pointer'
+                : 'bg-neutral-300 text-neutral-500 border border-neutral-300 shadow-none cursor-not-allowed opacity-90'
+            }`}
           >
-            <Check className="h-4 w-4 text-[#C27A29]" />
-            <span>Guardar</span>
+            <Check className={`h-4 w-4 ${hasMovedPin ? 'text-[#C27A29]' : 'text-neutral-400'}`} />
+            <span>Continuar</span>
           </button>
         </div>
       </div>

@@ -17,6 +17,10 @@ import {
   formatOrder,
   formatNotification,
   formatDeliveryZone,
+  registerFlavorNameCanonicalizer,
+  recordOrderEnCaminoTimestamp,
+  clearOrderEnCaminoTimestamp,
+  extractEnCaminoAtMs,
   type User,
   type Customer,
   type Flavor,
@@ -37,16 +41,34 @@ import {
 
 import {
   parseCoordsFromUrl,
+  resolveCoordsFromUrl,
+  buildCanonicalMapsUrl,
+  normalizeDeliveryAddressWithCoords,
   pointInPolygon,
   haversineKm,
   calcDeliveryCost,
   roadDistanceKm,
+  reverseGeocodeCoords,
+  cleanFormattedAddress,
+  buildShortAddressFromText,
+  abbreviateAddressTerms,
+  searchPlacesByText,
   fetchDirectionsPolyline,
+  fetchRoadRouteCoordinates,
   isZoneTimeActive,
   evaluateZoneAlgorithm,
 } from './server/geo.ts';
 
 import axios from 'axios';
+import {
+  getGoogleContactsSyncConfig,
+  updateGoogleContactsSyncConfig,
+  testGoogleContactsSync,
+  syncCustomerToGoogleContacts,
+  ensureKnownCustomersInitialized,
+  detectAndSyncExternalCustomers,
+  buildGoogleContactsExport,
+} from './server/googleContactsSync.ts';
 
 // ── TIMEZONE & DRIVER NAME HELPERS (America/Caracas UTC-4) ──
 function getVeDateTimeParts(dtInput?: Date | string | null) {
@@ -115,6 +137,35 @@ function getVeStartAndEndUtc(dateStr: string): { startUtc: Date; endUtc: Date } 
 
 function getVeTodayStr(): string {
   return getVeDateStr(new Date());
+}
+
+function isScheduledForFutureVeDay(
+  scheduledFor?: string | Date | null,
+  referenceDate?: Date | string | null
+): boolean {
+  if (!scheduledFor) return false;
+  const trimmed = typeof scheduledFor === 'string' ? scheduledFor.trim() : '';
+  const schedStr =
+    trimmed && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(trimmed)
+      ? trimmed.slice(0, 10)
+      : getVeDateTimeParts(scheduledFor).dateStr;
+  const refStr = referenceDate ? getVeDateTimeParts(referenceDate).dateStr : getVeTodayStr();
+  if (!schedStr || !refStr) return false;
+  return schedStr > refStr;
+}
+
+function isRecentVeDate(dateStr?: string, maxDays = 3): boolean {
+  if (!dateStr) return true;
+  const todayStr = getVeTodayStr();
+  if (dateStr === todayStr) return true;
+  try {
+    const txDate = new Date(`${dateStr}T12:00:00-04:00`);
+    const todayDate = new Date(`${todayStr}T12:00:00-04:00`);
+    const diffDays = Math.round((todayDate.getTime() - txDate.getTime()) / (1000 * 60 * 60 * 24));
+    return diffDays >= 0 && diffDays <= maxDays;
+  } catch {
+    return true;
+  }
 }
 
 function getVeMondayStr(baseDate: Date = new Date()): string {
@@ -261,7 +312,7 @@ export async function resolveCurrentBcvRate(): Promise<{ activeRate: number; tom
 
   // Fallback: Mantener la tasa guardada en base de datos
   if (!activeRate) {
-    const currentSettings = await prisma.appSettings.findUnique({ where: { key: 'app_settings' } });
+    const currentSettings = await getLightAppSettings();
     if (currentSettings && currentSettings.exchange_rate_ves && currentSettings.exchange_rate_ves > 0) {
       activeRate = currentSettings.exchange_rate_ves;
       reason = `Tasa vigente en base de datos (${todayStr}) = ${activeRate} Bs`;
@@ -306,7 +357,7 @@ export async function runBcvUpdateScheduler(force: boolean = false) {
       const result = await resolveCurrentBcvRate();
       if (result && result.activeRate > 0) {
         const liveRate = result.activeRate;
-        const currentSettings = await prisma.appSettings.findUnique({ where: { key: 'app_settings' } });
+        const currentSettings = await getLightAppSettings();
         
         if (!currentSettings || Math.abs((currentSettings.exchange_rate_ves || 0) - liveRate) > 0.0001) {
           await prisma.appSettings.upsert({
@@ -328,15 +379,33 @@ export async function runBcvUpdateScheduler(force: boolean = false) {
   }
 }
 
-// Comprueba cada 1 minuto si son las 6:00 AM en Caracas (en memoria, 0 peticiones externas fuera de las 6 AM)
-setInterval(() => runBcvUpdateScheduler(false), 60 * 1000);
+// Calcula los milisegundos exactos hasta una hora:minuto específica en Caracas (cero polling cada 60s)
+function msUntilNextCaracasTime(targetHour: number, targetMinute: number = 0): number {
+  const ve = getVeDateTimeParts();
+  const currentSeconds = ve.hour * 3600 + ve.minute * 60 + ve.second;
+  const targetSeconds = targetHour * 3600 + targetMinute * 60;
+  let diffSeconds = targetSeconds - currentSeconds;
+  if (diffSeconds <= 0) {
+    diffSeconds += 24 * 3600;
+  }
+  return diffSeconds * 1000 + 1500;
+}
+
+function scheduleNextBcvUpdate() {
+  const delayMs = msUntilNextCaracasTime(6, 0);
+  setTimeout(async () => {
+    await runBcvUpdateScheduler(false);
+    scheduleNextBcvUpdate();
+  }, delayMs);
+}
+scheduleNextBcvUpdate();
 
 const app = express();
 const PORT = 3000;
 
 app.use(cors({ origin: true, credentials: true }));
-app.use(express.json({ limit: '10mb' }));
-app.use(express.urlencoded({ extended: true, limit: '10mb' }));
+app.use(express.json({ limit: '50mb' }));
+app.use(express.urlencoded({ extended: true, limit: '50mb' }));
 app.use(express.text({ type: 'text/plain' }));
 
 // Request logger and Security headers
@@ -367,14 +436,99 @@ app.get('/api/health', (req: Request, res: Response) => {
   res.json({ status: 'ok', time: new Date().toISOString() });
 });
 
-// ── REAL-TIME EVENT STREAM (SSE) ──
+// ── REAL-TIME EVENT STREAM (SSE) & IN-MEMORY CACHES ──
 const sseClients = new Set<Response>();
+let publicStoreInfoCache: { data: any; expiresAt: number } | null = null;
+let recordsCache: { data: any; expiresAt: number } | null = null;
+let bankLogosMemCache: { logos: Record<string, any>; expiresAt: number } | null = null;
+let lightAppSettingsMemCache: { data: any; expiresAt: number } | null = null;
+
+const LIGHT_APP_SETTINGS_SELECT = {
+  key: true,
+  exchange_rate_ves: true,
+  delivery_driver_pct: true,
+  central_point_url: true,
+  central_point_lat: true,
+  central_point_lng: true,
+  logo_url: true,
+  favicon_url: true,
+  font_family: true,
+  primary_color: true,
+  secondary_color: true,
+  app_title: true,
+  app_subtitle: true,
+  tracking_enabled: true,
+  tracking_auto_schedule: true,
+  tracking_auto_start: true,
+  tracking_auto_end: true,
+  store_is_open: true,
+  store_closed_reason: true,
+  updated_at: true,
+};
+
+async function getLightAppSettings(): Promise<any> {
+  const now = Date.now();
+  if (lightAppSettingsMemCache && lightAppSettingsMemCache.expiresAt > now) {
+    return lightAppSettingsMemCache.data;
+  }
+  try {
+    const s = await prisma.appSettings.findUnique({
+      where: { key: 'app_settings' },
+      select: LIGHT_APP_SETTINGS_SELECT,
+    });
+    if (s) {
+      lightAppSettingsMemCache = { data: s, expiresAt: now + 60000 };
+    }
+    return s;
+  } catch {
+    return lightAppSettingsMemCache?.data || null;
+  }
+}
+
+async function getBankLogosMap(): Promise<Record<string, any>> {
+  const now = Date.now();
+  if (bankLogosMemCache && bankLogosMemCache.expiresAt > now) {
+    return bankLogosMemCache.logos;
+  }
+  try {
+    const settings = await prisma.appSettings.findUnique({
+      where: { key: 'app_settings' },
+      select: { bank_logos: true },
+    });
+    if (settings?.bank_logos && typeof settings.bank_logos === 'object') {
+      const logosObj = settings.bank_logos as Record<string, any>;
+      bankLogosMemCache = { logos: logosObj, expiresAt: now + 300000 };
+      return logosObj;
+    }
+  } catch {}
+  return bankLogosMemCache?.logos || {};
+}
 
 export function broadcastEvent(event: string, payload: any = {}) {
+  if (
+    event === 'flavors_changed' ||
+    event === 'orders_changed' ||
+    event === 'settings_changed' ||
+    event === 'bank_logos_updated'
+  ) {
+    publicStoreInfoCache = null;
+  }
+  if (event === 'settings_changed') {
+    lightAppSettingsMemCache = null;
+  }
+  if (event === 'orders_changed') {
+    recordsCache = null;
+  }
+  if (event === 'bank_logos_updated') {
+    bankLogosMemCache = null;
+  }
   const dataString = `data: ${JSON.stringify({ event, payload, timestamp: Date.now() })}\n\n`;
   for (const client of sseClients) {
     try {
       client.write(dataString);
+      if (typeof (client as any).flush === 'function') {
+        (client as any).flush();
+      }
     } catch {
       sseClients.delete(client);
     }
@@ -400,20 +554,21 @@ app.get('/api/events', (req: Request, res: Response) => {
   });
 });
 
+// Comentario SSE silencioso a nivel de transporte solo si hay clientes conectados (mantiene vivo el socket TCP sin disparar onmessage en el navegador)
 setInterval(() => {
-  const ping = `data: ${JSON.stringify({ event: 'ping', timestamp: Date.now() })}\n\n`;
+  if (sseClients.size === 0) return;
   for (const client of sseClients) {
     try {
-      client.write(ping);
+      client.write(': keepalive\n\n');
     } catch {
       sseClients.delete(client);
     }
   }
-}, 20000);
+}, 45000);
 
 async function getDeliveryDriverPct(): Promise<number> {
   try {
-    const s = await prisma.appSettings.findUnique({ where: { key: 'app_settings' } });
+    const s = await getLightAppSettings();
     if (s && s.delivery_driver_pct != null) {
       return s.delivery_driver_pct;
     }
@@ -451,8 +606,31 @@ app.get('/api/public/maps-key', (req: Request, res: Response) => {
   res.json({ key });
 });
 
+let whatsappAccessColumnEnsured = false;
+let whatsappAccessColumnPromise: Promise<void> | null = null;
+
+async function ensureUserWhatsappAccessColumn(): Promise<void> {
+  if (whatsappAccessColumnEnsured) return;
+  if (!whatsappAccessColumnPromise) {
+    whatsappAccessColumnPromise = (async () => {
+      try {
+        await prisma.$executeRawUnsafe(
+          'ALTER TABLE "User" ADD COLUMN IF NOT EXISTS whatsapp_access BOOLEAN NOT NULL DEFAULT false'
+        );
+        whatsappAccessColumnEnsured = true;
+      } catch {
+        // Fallback store active or DB not ready yet
+      } finally {
+        whatsappAccessColumnPromise = null;
+      }
+    })();
+  }
+  await whatsappAccessColumnPromise;
+}
+
 app.post('/api/auth/login', async (req: Request, res: Response) => {
   try {
+    await ensureUserWhatsappAccessColumn();
     const { username, password } = req.body || {};
     if (!username || !password) {
       res.status(400).json({ detail: 'Username y password requeridos' });
@@ -492,6 +670,7 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
         role: formatted.role,
         allowed_panels: formatted.allowed_panels,
         photo_data_url: formatted.photo_data_url || null,
+        whatsapp_access: Boolean(formatted.whatsapp_access),
       },
     });
   } catch (err: any) {
@@ -502,6 +681,7 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
 
 app.get('/api/auth/me', authMiddleware, async (req: AuthRequest, res: Response) => {
   try {
+    await ensureUserWhatsappAccessColumn();
     const currentUser = req.user!;
     const user = await prisma.user.findUnique({ where: { id: currentUser.user_id } });
     if (!user) {
@@ -521,6 +701,7 @@ app.get('/api/auth/me', authMiddleware, async (req: AuthRequest, res: Response) 
 
 app.get('/api/users', requireRoles('admin'), async (req: Request, res: Response) => {
   try {
+    await ensureUserWhatsappAccessColumn();
     const users = await prisma.user.findMany({ orderBy: { created_at: 'asc' } });
     const result = users.map((u) => {
       const formatted = formatUser(u);
@@ -536,6 +717,7 @@ app.get('/api/users', requireRoles('admin'), async (req: Request, res: Response)
 
 app.get('/api/users/deliveries', requireRoles('admin', 'operador', 'vendedor'), async (req: Request, res: Response) => {
   try {
+    await ensureUserWhatsappAccessColumn();
     const deliveries = await prisma.user.findMany({ where: { role: 'delivery' } });
     const result = deliveries.map((u) => {
       const formatted = formatUser(u);
@@ -551,7 +733,8 @@ app.get('/api/users/deliveries', requireRoles('admin', 'operador', 'vendedor'), 
 
 app.post('/api/users', requireRoles('admin'), async (req: Request, res: Response) => {
   try {
-    const { username, password, name, role, color, allowed_panels, phone, rif_ci, bank_info } = req.body || {};
+    await ensureUserWhatsappAccessColumn();
+    const { username, password, name, role, color, allowed_panels, phone, rif_ci, bank_info, whatsapp_access } = req.body || {};
     if (!username || !password || !name) {
       res.status(400).json({ detail: 'Faltan campos requeridos' });
       return;
@@ -564,6 +747,7 @@ app.post('/api/users', requireRoles('admin'), async (req: Request, res: Response
     const allowedPanelsStr = allowed_panels !== undefined
       ? (typeof allowed_panels === 'string' ? allowed_panels : JSON.stringify(allowed_panels))
       : null;
+    const whatsappAccessBool = Boolean(whatsapp_access);
     const newUser = await prisma.user.create({
       data: {
         id: uuidv4(),
@@ -576,10 +760,18 @@ app.post('/api/users', requireRoles('admin'), async (req: Request, res: Response
         phone: phone || null,
         rif_ci: rif_ci || null,
         bank_info: bank_info || null,
+        whatsapp_access: whatsappAccessBool,
       },
     });
     const formatted = formatUser(newUser);
     const { password_hash, ...rest } = formatted;
+    if (whatsappAccessBool) {
+      broadcastEvent('team_users_updated', {
+        action: 'updated',
+        user_id: newUser.id,
+        whatsapp_access: true,
+      });
+    }
     res.json(rest);
   } catch (err: any) {
     console.error('Error creating user:', err);
@@ -587,15 +779,16 @@ app.post('/api/users', requireRoles('admin'), async (req: Request, res: Response
   }
 });
 
-app.put('/api/users/:user_id', requireRoles('admin'), async (req: Request, res: Response) => {
+async function handleUpdateUser(req: Request, res: Response) {
   try {
+    await ensureUserWhatsappAccessColumn();
     const { user_id } = req.params;
     const existing = await prisma.user.findUnique({ where: { id: user_id } });
     if (!existing) {
       res.status(404).json({ detail: 'Usuario no encontrado' });
       return;
     }
-    const { name, role, username, password, photo_data_url, color, allowed_panels, phone, rif_ci, bank_info } = req.body || {};
+    const { name, role, username, password, photo_data_url, color, allowed_panels, phone, rif_ci, bank_info, whatsapp_access } = req.body || {};
     const updateData: any = {};
 
     if (name !== undefined) updateData.name = name;
@@ -603,6 +796,7 @@ app.put('/api/users/:user_id', requireRoles('admin'), async (req: Request, res: 
     if (phone !== undefined) updateData.phone = phone || null;
     if (rif_ci !== undefined) updateData.rif_ci = rif_ci || null;
     if (bank_info !== undefined) updateData.bank_info = bank_info || null;
+    if (whatsapp_access !== undefined) updateData.whatsapp_access = Boolean(whatsapp_access);
     if (allowed_panels !== undefined) {
       updateData.allowed_panels = allowed_panels !== null
         ? (typeof allowed_panels === 'string' ? allowed_panels : JSON.stringify(allowed_panels))
@@ -635,15 +829,70 @@ app.put('/api/users/:user_id', requireRoles('admin'), async (req: Request, res: 
 
     const formatted = formatUser(updated);
     const { password_hash, ...rest } = formatted;
+
+    const hasRelevantSyncField =
+      whatsapp_access !== undefined ||
+      name !== undefined ||
+      username !== undefined ||
+      Boolean(password) ||
+      role !== undefined ||
+      photo_data_url !== undefined ||
+      color !== undefined;
+
+    if (hasRelevantSyncField && (Boolean(existing.whatsapp_access) || Boolean(updated.whatsapp_access) || whatsapp_access !== undefined)) {
+      broadcastEvent('team_users_updated', {
+        action: 'updated',
+        user_id: updated.id,
+        whatsapp_access: Boolean(updated.whatsapp_access),
+      });
+    }
+
     res.json(rest);
   } catch (err: any) {
     console.error('Error updating user:', err);
     res.status(500).json({ detail: 'Error al actualizar usuario' });
   }
+}
+
+app.put('/api/users/:user_id', requireRoles('admin'), handleUpdateUser);
+app.patch('/api/users/:user_id', requireRoles('admin'), handleUpdateUser);
+
+app.patch('/api/users/:user_id/whatsapp-access', requireRoles('admin'), async (req: Request, res: Response) => {
+  try {
+    await ensureUserWhatsappAccessColumn();
+    const { user_id } = req.params;
+    const existing = await prisma.user.findUnique({ where: { id: user_id } });
+    if (!existing) {
+      res.status(404).json({ detail: 'Usuario no encontrado' });
+      return;
+    }
+    const nextWhatsappAccess =
+      req.body?.whatsapp_access !== undefined ? Boolean(req.body.whatsapp_access) : !Boolean(existing.whatsapp_access);
+
+    const updated = await prisma.user.update({
+      where: { id: user_id },
+      data: { whatsapp_access: nextWhatsappAccess },
+    });
+
+    const formatted = formatUser(updated);
+    const { password_hash, ...rest } = formatted;
+
+    broadcastEvent('team_users_updated', {
+      action: 'updated',
+      user_id: updated.id,
+      whatsapp_access: Boolean(updated.whatsapp_access),
+    });
+
+    res.json(rest);
+  } catch (err: any) {
+    console.error('Error updating whatsapp_access:', err);
+    res.status(500).json({ detail: 'Error al actualizar acceso al WhatsApp' });
+  }
 });
 
 app.delete('/api/users/:user_id', requireRoles('admin'), async (req: Request, res: Response) => {
   try {
+    await ensureUserWhatsappAccessColumn();
     const { user_id } = req.params;
     const existing = await prisma.user.findUnique({ where: { id: user_id } });
     if (!existing) {
@@ -651,6 +900,11 @@ app.delete('/api/users/:user_id', requireRoles('admin'), async (req: Request, re
       return;
     }
     await prisma.user.delete({ where: { id: user_id } });
+    broadcastEvent('team_users_updated', {
+      action: 'deleted',
+      user_id,
+      whatsapp_access: false,
+    });
     res.json({ message: 'Usuario eliminado' });
   } catch (err: any) {
     console.error('Error deleting user:', err);
@@ -695,6 +949,61 @@ async function getNextCustomerNumber(): Promise<number> {
 
 export async function ensureAllCustomersHaveNumbers() {
   try {
+    // Self-heal: if any recurring customer was accidentally deleted while having valid approved orders, restore their Customer record
+    const existingCustomers = await prisma.customer.findMany();
+    const customerById = new Set(existingCustomers.map((c: any) => c.id));
+    const customerByPhone = new Set(
+      existingCustomers
+        .map((c: any) => (c.phone || '').replace(/[^0-9]/g, '').slice(-10))
+        .filter((p: string) => p.length >= 7)
+    );
+
+    const validOrders = await prisma.order.findMany({
+      where: {
+        is_quote: false,
+        status: { notIn: ['cancelado', 'sin_pagar', 'cotizacion'] },
+        order_type: { not: 'tienda' },
+      },
+      orderBy: { created_at: 'desc' },
+    });
+
+    const missingCustomersMap = new Map<string, { id: string; name: string; phone: string; gender: string | null; count: number }>();
+    for (const ord of validOrders) {
+      if (!ord.customer_id || customerById.has(ord.customer_id)) continue;
+      const phoneDigits = (ord.customer_phone || '').replace(/[^0-9]/g, '').slice(-10);
+      if (phoneDigits.length >= 7 && customerByPhone.has(phoneDigits)) continue;
+      if (!ord.customer_name || ord.customer_name === 'Venta en Tienda' || ord.customer_name === '(Sin cliente)') continue;
+
+      const existingEntry = missingCustomersMap.get(ord.customer_id);
+      if (existingEntry) {
+        existingEntry.count += 1;
+        if (!existingEntry.gender && ord.customer_gender) existingEntry.gender = ord.customer_gender;
+      } else {
+        missingCustomersMap.set(ord.customer_id, {
+          id: ord.customer_id,
+          name: ord.customer_name,
+          phone: ord.customer_phone || '',
+          gender: ord.customer_gender || null,
+          count: 1,
+        });
+      }
+    }
+
+    for (const [, missing] of missingCustomersMap.entries()) {
+      const nextNum = await getNextCustomerNumber();
+      await prisma.customer.create({
+        data: {
+          id: missing.id,
+          customer_number: nextNum,
+          name: missing.name,
+          phone: missing.phone,
+          gender: missing.gender,
+          order_count: missing.count,
+        },
+      }).catch(() => {});
+      console.log(`[CustomerRecovery] Restored recurring customer "${missing.name}" (${missing.phone}) with ${missing.count} valid orders.`);
+    }
+
     const unnumbered = await prisma.customer.findMany({
       where: { customer_number: null },
       orderBy: { created_at: 'asc' },
@@ -711,9 +1020,311 @@ export async function ensureAllCustomersHaveNumbers() {
       }
       console.log(`[CustomerNumber] Successfully assigned numbers to all ${unnumbered.length} customers.`);
     }
+    await ensureKnownCustomersInitialized();
   } catch (err) {
     console.error('[CustomerNumber] Error in ensureAllCustomersHaveNumbers:', err);
   }
+}
+
+// ── CUSTOMER SAVED LOCATIONS STORE (PostgreSQL + Local File Backup + In-Memory Cache) ──
+export interface SavedCustomerLocation {
+  id: string;
+  url: string;
+  maps_url?: string;
+  lat: number;
+  lng: number;
+  label: string;
+  short_address?: string;
+  full_address: string;
+  formatted_address?: string;
+  used_count: number;
+  last_used_at: string;
+}
+
+const CUSTOMER_LOCATIONS_FILE = path.join(process.cwd(), 'customer_locations.json');
+const customerLocationsMap = new Map<string, SavedCustomerLocation[]>();
+const backfilledCustomersSet = new Set<string>();
+
+function isCoordOnlyLabel(str?: string | null): boolean {
+  if (!str || typeof str !== 'string') return true;
+  const trimmed = str.trim();
+  if (!trimmed) return true;
+  return /^(Pin\s*\(|Ubicaci[oó]n\s*\(?|-?\d{1,2}\.\d{2,}\s*,\s*-?\d{1,3}\.\d{2,})/i.test(trimmed);
+}
+
+function normalizeSavedLocationItem(loc: any): SavedCustomerLocation {
+  const cleanLat = Math.round(Number(loc.lat) * 1e6) / 1e6;
+  const cleanLng = Math.round(Number(loc.lng) * 1e6) / 1e6;
+  const canonicalUrl = loc.url || loc.maps_url || buildCanonicalMapsUrl(cleanLat, cleanLng);
+  const rawFull = loc.full_address || loc.formatted_address || loc.label || loc.short_address || '';
+  const cleanedFull = !isCoordOnlyLabel(rawFull)
+    ? cleanFormattedAddress(rawFull) || abbreviateAddressTerms(rawFull)
+    : '';
+  const rawShort = loc.label || loc.short_address || '';
+  const cleanedShort = !isCoordOnlyLabel(rawShort)
+    ? abbreviateAddressTerms(rawShort)
+    : cleanedFull
+      ? buildShortAddressFromText(cleanedFull)
+      : 'Ubicación guardada';
+  const finalFull = cleanedFull || cleanedShort;
+
+  return {
+    id: loc.id || `loc-${cleanLat}-${cleanLng}`,
+    url: canonicalUrl,
+    maps_url: canonicalUrl,
+    lat: cleanLat,
+    lng: cleanLng,
+    label: finalFull,
+    short_address: cleanedShort,
+    full_address: finalFull,
+    formatted_address: finalFull,
+    used_count: loc.used_count || 1,
+    last_used_at: loc.last_used_at || new Date().toISOString(),
+  };
+}
+
+function persistCustomerLocationsToFile() {
+  try {
+    const obj: Record<string, SavedCustomerLocation[]> = {};
+    for (const [cid, locs] of customerLocationsMap.entries()) {
+      if (Array.isArray(locs) && locs.length > 0) {
+        obj[cid] = locs;
+      }
+    }
+    fs.writeFileSync(CUSTOMER_LOCATIONS_FILE, JSON.stringify(obj, null, 2), 'utf-8');
+  } catch {
+    // ignore file write errors
+  }
+}
+
+export async function initCustomerLocationsStore() {
+  // 1. Load from local file backup first (0ms synchronous)
+  if (fs.existsSync(CUSTOMER_LOCATIONS_FILE)) {
+    try {
+      const raw = JSON.parse(fs.readFileSync(CUSTOMER_LOCATIONS_FILE, 'utf-8'));
+      if (raw && typeof raw === 'object') {
+        for (const [cid, list] of Object.entries(raw)) {
+          if (Array.isArray(list) && list.length > 0) {
+            customerLocationsMap.set(cid, list as SavedCustomerLocation[]);
+          }
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  // 2. Ensure column exists in PostgreSQL and hydrate any DB-saved locations
+  try {
+    await prisma.$executeRawUnsafe(
+      'ALTER TABLE "Customer" ADD COLUMN IF NOT EXISTS "saved_locations" JSONB DEFAULT \'[]\'::jsonb'
+    );
+    const rows: any[] = await prisma.$queryRawUnsafe(
+      'SELECT id, saved_locations FROM "Customer" WHERE saved_locations IS NOT NULL'
+    );
+    if (Array.isArray(rows)) {
+      for (const row of rows) {
+        if (!row?.id) continue;
+        let parsed: any[] = [];
+        if (Array.isArray(row.saved_locations)) {
+          parsed = row.saved_locations;
+        } else if (typeof row.saved_locations === 'string') {
+          try {
+            parsed = JSON.parse(row.saved_locations);
+          } catch {}
+        }
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          customerLocationsMap.set(row.id, parsed);
+        }
+      }
+    }
+  } catch {
+    // Fallback active if raw SQL not supported
+  }
+}
+
+export function getCustomerSavedLocations(customerId?: string | null): SavedCustomerLocation[] {
+  if (!customerId) return [];
+  const list = customerLocationsMap.get(String(customerId)) || [];
+  return list.map(normalizeSavedLocationItem);
+}
+
+export async function saveCustomerDeliveryLocation(
+  customerId?: string | null,
+  lat?: number | null,
+  lng?: number | null,
+  rawAddress?: string | null,
+  preResolvedFullAddress?: string | null,
+  preResolvedShortAddress?: string | null
+): Promise<SavedCustomerLocation[]> {
+  if (!customerId || lat == null || lng == null || isNaN(Number(lat)) || isNaN(Number(lng))) {
+    return getCustomerSavedLocations(customerId);
+  }
+  const cid = String(customerId);
+  const cleanLat = Math.round(Number(lat) * 1e6) / 1e6;
+  const cleanLng = Math.round(Number(lng) * 1e6) / 1e6;
+  const canonicalUrl = buildCanonicalMapsUrl(cleanLat, cleanLng);
+
+  let fullAddr = cleanFormattedAddress(preResolvedFullAddress);
+  let shortAddr = abbreviateAddressTerms((preResolvedShortAddress || '').trim());
+
+  if (!fullAddr || !shortAddr) {
+    const geocoded = await reverseGeocodeCoords(cleanLat, cleanLng);
+    if (geocoded) {
+      if (!fullAddr) fullAddr = geocoded.formatted_address;
+      if (!shortAddr) shortAddr = geocoded.short_address;
+    }
+  }
+
+  // Extract any written reference note from rawAddress if Geocoding wasn't available
+  if (!shortAddr && rawAddress) {
+    const withoutUrls = abbreviateAddressTerms(
+      String(rawAddress)
+        .replace(/https?:\/\/[^\s)"'<>]+/gi, '')
+        .replace(/\(\s*\)/g, '')
+        .replace(/Ubicación GPS fijada en mapa/gi, '')
+        .trim()
+    );
+    if (withoutUrls.length >= 3 && !isCoordOnlyLabel(withoutUrls)) {
+      shortAddr = withoutUrls.slice(0, 48);
+      if (!fullAddr) fullAddr = withoutUrls;
+    }
+  }
+
+  if (!shortAddr) {
+    shortAddr = fullAddr ? buildShortAddressFromText(fullAddr) : 'Ubicación guardada';
+  }
+  if (!fullAddr) {
+    fullAddr = shortAddr;
+  }
+
+  const existing = [...getCustomerSavedLocations(cid)];
+  const nowIso = new Date().toISOString();
+
+  // Check if customer already has a location within ~35m (0.00035 deg)
+  const matchIdx = existing.findIndex(
+    (loc) =>
+      loc &&
+      typeof loc.lat === 'number' &&
+      typeof loc.lng === 'number' &&
+      Math.abs(loc.lat - cleanLat) < 0.00035 &&
+      Math.abs(loc.lng - cleanLng) < 0.00035
+  );
+
+  let updatedEntry: SavedCustomerLocation;
+  if (matchIdx !== -1) {
+    const prev = existing[matchIdx];
+    existing.splice(matchIdx, 1);
+    const resolvedFull = fullAddr && fullAddr !== 'Ubicación guardada' ? fullAddr : (prev.full_address || fullAddr);
+    updatedEntry = normalizeSavedLocationItem({
+      ...prev,
+      url: canonicalUrl,
+      maps_url: canonicalUrl,
+      lat: cleanLat,
+      lng: cleanLng,
+      label: resolvedFull,
+      short_address: shortAddr,
+      full_address: resolvedFull,
+      formatted_address: resolvedFull,
+      used_count: (prev.used_count || 1) + 1,
+      last_used_at: nowIso,
+    });
+  } else {
+    updatedEntry = normalizeSavedLocationItem({
+      id: `loc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      url: canonicalUrl,
+      maps_url: canonicalUrl,
+      lat: cleanLat,
+      lng: cleanLng,
+      label: fullAddr,
+      short_address: shortAddr,
+      full_address: fullAddr,
+      formatted_address: fullAddr,
+      used_count: 1,
+      last_used_at: nowIso,
+    });
+  }
+
+  const nextList = [updatedEntry, ...existing].slice(0, 8);
+  customerLocationsMap.set(cid, nextList);
+  persistCustomerLocationsToFile();
+
+  try {
+    await prisma.$executeRawUnsafe(
+      'UPDATE "Customer" SET "saved_locations" = $1::jsonb WHERE id = $2',
+      JSON.stringify(nextList),
+      cid
+    );
+  } catch {
+    // ignore if raw SQL fails
+  }
+
+  return nextList;
+}
+
+async function backfillCustomerLocationsFromOrders(customerId: string): Promise<SavedCustomerLocation[]> {
+  const existing = getCustomerSavedLocations(customerId);
+  if (existing.length > 0) {
+    // Check if any existing saved location is missing a human-readable address name and upgrade it
+    let upgraded = false;
+    for (const loc of existing) {
+      if (isCoordOnlyLabel(loc.full_address) || loc.full_address === 'Ubicación guardada') {
+        const geocoded = await reverseGeocodeCoords(loc.lat, loc.lng);
+        if (geocoded?.formatted_address) {
+          loc.full_address = geocoded.formatted_address;
+          loc.formatted_address = geocoded.formatted_address;
+          loc.label = geocoded.formatted_address;
+          loc.short_address = geocoded.short_address || geocoded.formatted_address;
+          upgraded = true;
+        }
+      }
+    }
+    if (upgraded) {
+      customerLocationsMap.set(String(customerId), existing);
+      persistCustomerLocationsToFile();
+      try {
+        await prisma.$executeRawUnsafe(
+          'UPDATE "Customer" SET "saved_locations" = $1::jsonb WHERE id = $2',
+          JSON.stringify(existing),
+          String(customerId)
+        );
+      } catch {}
+    }
+    return existing;
+  }
+  if (backfilledCustomersSet.has(customerId)) {
+    return existing;
+  }
+  backfilledCustomersSet.add(customerId);
+
+  try {
+    const pastOrders = await prisma.order.findMany({
+      where: {
+        customer_id: customerId,
+        order_type: 'delivery',
+        is_quote: false,
+        status: { notIn: ['cancelado', 'sin_pagar'] },
+      },
+      orderBy: { created_at: 'asc' },
+      take: 10,
+    });
+
+    for (const ord of pastOrders) {
+      let oLat = typeof ord.lat === 'number' ? ord.lat : null;
+      let oLng = typeof ord.lng === 'number' ? ord.lng : null;
+      if ((oLat == null || oLng == null) && ord.delivery_address) {
+        const parsed = parseCoordsFromUrl(ord.delivery_address);
+        if (parsed) [oLat, oLng] = parsed;
+      }
+      if (oLat != null && oLng != null) {
+        await saveCustomerDeliveryLocation(customerId, oLat, oLng, ord.delivery_address);
+      }
+    }
+  } catch (err) {
+    console.warn('[CustomerLocations] Error backfilling from orders:', err);
+  }
+
+  return getCustomerSavedLocations(customerId);
 }
 
 app.get('/api/customers', requireRoles('admin', 'vendedor'), async (req: Request, res: Response) => {
@@ -724,9 +1335,10 @@ app.get('/api/customers', requireRoles('admin', 'vendedor'), async (req: Request
     limit = Math.max(1, Math.min(limit, 1000));
 
     const allCustomers = await prisma.customer.findMany();
+    void detectAndSyncExternalCustomers(allCustomers);
 
     const deliveredOrders = await prisma.order.findMany({
-      where: { status: { not: 'cancelado' }, is_quote: false },
+      where: { status: { notIn: ['cancelado', 'sin_pagar', 'cotizacion'] }, is_quote: false },
       select: { customer_id: true, customer_phone: true },
     });
 
@@ -753,6 +1365,7 @@ app.get('/api/customers', requireRoles('admin', 'vendedor'), async (req: Request
     let list = allCustomers.map((c) => ({
       ...formatCustomer(c),
       order_count: countsMap.get(c.id) || 0,
+      saved_locations: getCustomerSavedLocations(c.id),
     }));
 
     if (missingGender) {
@@ -826,6 +1439,16 @@ app.post('/api/customers', requireRoles('admin', 'vendedor'), async (req: Reques
       },
     });
     broadcastEvent('customers_changed');
+    void syncCustomerToGoogleContacts(
+      {
+        id: newCustomer.id,
+        name: newCustomer.name,
+        phone: newCustomer.phone,
+        customer_number: newCustomer.customer_number,
+        gender: newCustomer.gender,
+      },
+      'manual'
+    );
     res.json(formatCustomer(newCustomer));
   } catch (err: any) {
     console.error('Error creating customer:', err);
@@ -900,6 +1523,20 @@ app.put('/api/customers/:customer_id', requireRoles('admin', 'vendedor'), async 
     }
 
     broadcastEvent('customers_changed');
+    if (name !== undefined || phone !== undefined) {
+      void syncCustomerToGoogleContacts(
+        {
+          id: updated.id,
+          name: updated.name,
+          phone: updated.phone,
+          old_name: existing.name,
+          old_phone: existing.phone,
+          customer_number: updated.customer_number,
+          gender: updated.gender,
+        },
+        'manual_update'
+      );
+    }
     res.json(formatCustomer(updated));
   } catch (err: any) {
     console.error('Error updating customer:', err);
@@ -923,6 +1560,36 @@ app.delete('/api/customers/:customer_id', requireRoles('admin', 'vendedor'), asy
   } catch (err: any) {
     console.error('Error deleting customer:', err);
     res.status(500).json({ detail: 'Error al eliminar cliente' });
+  }
+});
+
+app.get('/api/customers/:customer_id', requireRoles('admin', 'vendedor'), async (req: Request, res: Response) => {
+  try {
+    const { customer_id } = req.params;
+    const customer = await prisma.customer.findUnique({ where: { id: customer_id } });
+    if (!customer) {
+      res.status(404).json({ detail: 'Cliente no encontrado' });
+      return;
+    }
+    const locs = await backfillCustomerLocationsFromOrders(customer_id);
+    res.json({
+      ...formatCustomer(customer),
+      saved_locations: locs,
+    });
+  } catch (err: any) {
+    console.error('Error getting customer detail:', err);
+    res.status(500).json({ detail: 'Error al obtener cliente' });
+  }
+});
+
+app.get('/api/customers/:customer_id/locations', requireRoles('admin', 'vendedor'), async (req: Request, res: Response) => {
+  try {
+    const { customer_id } = req.params;
+    const locs = await backfillCustomerLocationsFromOrders(customer_id);
+    res.json({ saved_locations: locs });
+  } catch (err: any) {
+    console.error('Error getting customer locations:', err);
+    res.status(500).json({ detail: 'Error al obtener ubicaciones del cliente' });
   }
 });
 
@@ -991,6 +1658,8 @@ app.post('/api/flavors', requireRoles('admin'), async (req: Request, res: Respon
         description: description || null,
       },
     });
+    broadcastEvent('flavors_changed');
+    void syncHistoricalOrderItemFlavorNames();
     res.json(formatFlavor(newFlavor));
   } catch (err: any) {
     console.error('Error creating flavor:', err);
@@ -1012,6 +1681,7 @@ app.post('/api/flavors/reorder', requireRoles('admin'), async (req: Request, res
         data: { sort_order: idx },
       });
     }
+    broadcastEvent('flavors_changed');
     res.json({ message: 'Orden actualizado', count: order.length });
   } catch (err: any) {
     console.error('Error reordering flavors:', err);
@@ -1040,6 +1710,8 @@ app.put('/api/flavors/:flavor_id', requireRoles('admin'), async (req: Request, r
         ...(description !== undefined && { description }),
       },
     });
+    broadcastEvent('flavors_changed');
+    void syncHistoricalOrderItemFlavorNames();
     res.json(formatFlavor(updated));
   } catch (err: any) {
     console.error('Error updating flavor:', err);
@@ -1056,6 +1728,7 @@ app.delete('/api/flavors/:flavor_id', requireRoles('admin'), async (req: Request
       return;
     }
     await prisma.flavor.delete({ where: { id: flavor_id } });
+    broadcastEvent('flavors_changed');
     res.json({ message: 'Sabor eliminado' });
   } catch (err: any) {
     console.error('Error deleting flavor:', err);
@@ -1097,9 +1770,7 @@ app.post('/api/flavors/:flavor_id/stock-movement', requireRoles('admin'), async 
       },
     });
 
-    if (delta > 0) {
-      await processInventoryDeductionsForStockAdd(flavor.name, 'Individual', delta);
-    }
+    broadcastEvent('flavors_changed');
 
     res.json({
       id: movement.id,
@@ -1536,11 +2207,11 @@ export async function executeDailySalesClose(targetDateStr?: string, closedBy: s
     const veTime = getVeDateTimeParts();
     const dateStr = targetDateStr || veTime.dateStr;
 
-    // Retrieve all non-cancelled orders
+    // Retrieve all non-cancelled approved orders
     const allOrders = await prisma.order.findMany({
       where: {
         is_quote: false,
-        status: { notIn: ['cancelado'] },
+        status: { notIn: ['cancelado', 'sin_pagar', 'cotizacion'] },
       },
       include: { items: true },
     });
@@ -1696,8 +2367,7 @@ export async function runDailySalesCloseScheduler() {
   }
 }
 
-// Check every 1 minute
-setInterval(() => runDailySalesCloseScheduler(), 60 * 1000);
+// Descuento diario de insumos desactivado (solo se mantiene Stock de Porciones)
 
 // GET /api/inventory/daily-sales-preview - Preview today's sales and pending insumo deductions
 app.get('/api/inventory/daily-sales-preview', requireRoles('admin', 'vendedor', 'operador'), async (req: Request, res: Response) => {
@@ -1708,7 +2378,7 @@ app.get('/api/inventory/daily-sales-preview', requireRoles('admin', 'vendedor', 
     const allOrders = await prisma.order.findMany({
       where: {
         is_quote: false,
-        status: { notIn: ['cancelado'] },
+        status: { notIn: ['cancelado', 'sin_pagar', 'cotizacion'] },
       },
       include: { items: true },
     });
@@ -1825,7 +2495,7 @@ app.get('/api/production/daily', requireRoles('admin', 'vendedor', 'operador'), 
 app.post('/api/production/daily', requireRoles('admin', 'operador', 'vendedor'), async (req: AuthRequest, res: Response) => {
   try {
     const { preparations, products, notes } = req.body;
-    // preparations: [{ flavor: "Clásico", cheese_kg: 2.5 }, { flavor: "Cacao denso", cheese_kg: 4.0 }]
+    // preparations: [{ flavor: "Clásico", cheese_kg: 2.5 }, { flavor: "Chocolate denso", cheese_kg: 4.0 }]
     // products: [{ flavor_id: "...", flavor_name: "Clásico IND", quantity: 4 }, ...]
     const operatorName = req.user?.name || req.user?.username || 'Operador';
     const veTime = getVeDateTimeParts();
@@ -1835,118 +2505,10 @@ app.post('/api/production/daily', requireRoles('admin', 'operador', 'vendedor'),
       return res.status(400).json({ detail: 'Debes indicar al menos una preparación en kilos de queso' });
     }
 
-    // 1. Fetch formulas from DB
-    const formulas = await prisma.productionFormula.findMany();
-
-    // 2. Compute ingredient requirements based on cheese kg per flavor
-    const requiredIngredients: Record<string, { name: string; amount: number; unit: string }> = {};
-
-    for (const prep of preparations) {
-      const cheeseKg = Number(prep.cheese_kg || 0);
-      if (cheeseKg <= 0) continue;
-      const prepFlavor = (prep.flavor || '').toLowerCase().trim();
-
-      for (const formula of formulas) {
-        const formFlavors = Array.isArray(formula.flavors) ? formula.flavors : ['Todos'];
-        const matches = formFlavors.some((ff: any) => {
-          const fStr = String(ff).toLowerCase().trim();
-          return fStr === 'todos' || prepFlavor.includes(fStr) || fStr.includes(prepFlavor);
-        });
-
-        if (!matches) continue;
-
-        const ings = Array.isArray(formula.ingredients) ? formula.ingredients : [];
-        for (const ing of ings) {
-          if (ing.is_text || Number(ing.amount_per_kg) <= 0) continue;
-          const ingName = String(ing.name).trim();
-          const ingUnit = String(ing.unit || '').trim().toLowerCase();
-          const needed = Number(ing.amount_per_kg) * cheeseKg;
-
-          const key = ingName.toLowerCase();
-          if (!requiredIngredients[key]) {
-            requiredIngredients[key] = { name: ingName, amount: 0, unit: ingUnit };
-          }
-          requiredIngredients[key].amount += needed;
-        }
-      }
-    }
-
-    // 3. Match with InventoryItems and deduct raw materials
-    const inventoryItems = await prisma.inventoryItem.findMany();
-    const deductionsApplied: Array<{
-      inventory_item_id: string;
-      item_name: string;
-      quantity_deducted: number;
-      unit: string;
-      previous_stock: number;
-      new_stock: number;
-    }> = [];
-
     const prepSummary = preparations.map((p) => `${p.cheese_kg}kg ${p.flavor}`).join(', ');
+    const deductionsApplied: any[] = [];
 
-    for (const [key, reqIng] of Object.entries(requiredIngredients)) {
-      const matchedItem = inventoryItems.find((item) => {
-        const itemNom = item.name.toLowerCase().trim();
-        const formulaLinked = (item.formula_ingredient_name || '').toLowerCase().trim();
-        if (formulaLinked && formulaLinked === key) return true;
-        if (itemNom === key) return true;
-        if ((key.includes('queso') || key.includes('mascarpone')) && (itemNom.includes('queso') || itemNom.includes('mascarpone'))) return true;
-        if (itemNom.includes('huevo') && (key.includes('yema') || key.includes('clara') || key.includes('huevo'))) return true;
-        if (itemNom.includes('crema de leche') && key.includes('crema de leche')) return true;
-        if (itemNom.includes('azúcar') && key.includes('azúcar')) return true;
-        if (itemNom.includes('café') && key.includes('café')) return true;
-        if (itemNom.includes('cacao') && key.includes('cacao')) return true;
-        if ((itemNom.includes('gota') || itemNom.includes('chocolate')) && (key.includes('gota') || key.includes('chocolate'))) return true;
-        if (itemNom.includes('harina') && key.includes('harina')) return true;
-        if (itemNom.includes('ron') && key.includes('ron')) return true;
-        if (itemNom.includes('maicena') && key.includes('maicena')) return true;
-        return false;
-      });
-
-      if (matchedItem) {
-        let deductQty = reqIng.amount;
-        const itemUnit = matchedItem.unit.toLowerCase().trim();
-        const reqUnit = reqIng.unit.toLowerCase().trim();
-
-        if (reqUnit === 'gr' && (itemUnit === 'kg' || itemUnit === 'kilo' || itemUnit === 'kilos')) {
-          deductQty = deductQty / 1000;
-        } else if (reqUnit === 'ml' && (itemUnit === 'litro' || itemUnit === 'litros' || itemUnit === 'l')) {
-          deductQty = deductQty / 1000;
-        } else if (matchedItem.conversion_factor && matchedItem.conversion_factor > 0 && matchedItem.conversion_factor !== 1) {
-          deductQty = deductQty * matchedItem.conversion_factor;
-        }
-
-        const prevStock = matchedItem.stock;
-        const newStock = Math.max(0, prevStock - deductQty);
-
-        await prisma.inventoryItem.update({
-          where: { id: matchedItem.id },
-          data: { stock: newStock },
-        });
-
-        await prisma.inventoryMovement.create({
-          data: {
-            inventory_item_id: matchedItem.id,
-            type: 'salida',
-            quantity: -deductQty,
-            previous_stock: prevStock,
-            new_stock: newStock,
-            reason: `Producción del día (${prepSummary}): -${deductQty.toFixed(2)} ${matchedItem.unit} (${reqIng.name})`,
-          },
-        });
-
-        deductionsApplied.push({
-          inventory_item_id: matchedItem.id,
-          item_name: matchedItem.name,
-          quantity_deducted: Number(deductQty.toFixed(2)),
-          unit: matchedItem.unit,
-          previous_stock: prevStock,
-          new_stock: newStock,
-        });
-      }
-    }
-
-    // 4. Increment Stock of finished products
+    // Increment Stock of finished products
     const stockAdded: Array<{ flavor_id: string; flavor_name: string; quantity: number }> = [];
     if (products && Array.isArray(products)) {
       for (const prod of products) {
@@ -1982,7 +2544,7 @@ app.post('/api/production/daily', requireRoles('admin', 'operador', 'vendedor'),
       }
     }
 
-    // 5. Create DailyProduction log
+    // Create DailyProduction log
     const dailyProd = await prisma.dailyProduction.create({
       data: {
         date: todayStr,
@@ -1994,9 +2556,8 @@ app.post('/api/production/daily', requireRoles('admin', 'operador', 'vendedor'),
       },
     });
 
-    // 6. Broadcast real-time events
+    // Broadcast real-time events
     broadcastEvent('flavors_changed');
-    broadcastEvent('inventory_changed', { action: 'daily_production', id: dailyProd.id });
     broadcastEvent('production_changed', { action: 'create', id: dailyProd.id });
 
     res.status(201).json({
@@ -2379,6 +2940,36 @@ app.post('/api/formulas/bulk-sync', requireRoles('admin'), async (req: Request, 
 
 // ── 5. ORDERS & QUOTES ──
 
+// Real-time customer viewer GPS tracking store (in-memory, zero DB queries)
+// Key: order_id -> Map<viewer_id, { viewer_id, order_id, lat, lng, updated_at }>
+const activeOrderViewerLocations = new Map<string, Map<string, {
+  viewer_id: string;
+  order_id: string;
+  lat: number;
+  lng: number;
+  accuracy?: number | null;
+  updated_at: string;
+}>>();
+
+const VIEWER_LOC_TTL_MS = 25 * 60 * 1000; // 25 minutes TTL (se muestra gris tras 4 min sin actualizar)
+
+function getActiveViewerLocationsForOrder(orderId: string) {
+  const map = activeOrderViewerLocations.get(orderId);
+  if (!map || map.size === 0) return [];
+  const nowMs = Date.now();
+  const result: Array<{ viewer_id: string; order_id: string; lat: number; lng: number; accuracy?: number | null; updated_at: string }> = [];
+  for (const [vid, entry] of map.entries()) {
+    const t = new Date(entry.updated_at).getTime();
+    if (isNaN(t) || nowMs - t > VIEWER_LOC_TTL_MS) {
+      map.delete(vid);
+    } else {
+      result.push(entry);
+    }
+  }
+  if (map.size === 0) activeOrderViewerLocations.delete(orderId);
+  return result;
+}
+
 app.get('/api/orders', authMiddleware, async (req: AuthRequest, res: Response) => {
   try {
     const user = req.user!;
@@ -2462,7 +3053,12 @@ app.get('/api/orders', authMiddleware, async (req: AuthRequest, res: Response) =
     let out = filtered.map((o) => ({
       ...o,
       delivery_photo_url: o.delivery_id ? photoMap.get(o.delivery_id) || null : null,
+      viewer_locations: ['pendiente', 'en_camino'].includes(o.status)
+        ? getActiveViewerLocationsForOrder(o.id)
+        : [],
     }));
+
+    out = await enrichSinPagarOrdersWithMatchedCustomers(out);
 
     if (user.role === 'delivery' || user.role === 'repartidor') {
       const pct = await getDeliveryDriverPct();
@@ -2498,6 +3094,7 @@ app.get('/api/orders/available', requireRoles('delivery'), async (req: Request, 
     const formatted = available.map(formatOrder).map(o => ({
       ...o,
       delivery_fee: Math.round((o.delivery_fee || 0) * factor * 100) / 100,
+      viewer_locations: getActiveViewerLocationsForOrder(o.id),
     }));
 
     res.json(formatted);
@@ -2526,7 +3123,7 @@ async function getCachedCentralPoint() {
   const now = Date.now();
   if (now - cachedCentralTime > 60000) {
     try {
-      const s = await prisma.appSettings.findUnique({ where: { key: 'app_settings' } });
+      const s = await getLightAppSettings();
       if (s) {
         cachedCentralPoint = {
           lat: s.central_point_lat || 10.2469,
@@ -2546,7 +3143,7 @@ export async function getCachedTrackingEnabled(): Promise<boolean> {
   const now = Date.now();
   if (now - cachedTrackingTime > 20000) {
     try {
-      const s = await prisma.appSettings.findUnique({ where: { key: 'app_settings' } });
+      const s = await getLightAppSettings();
       if (s && s.tracking_enabled !== null && s.tracking_enabled !== undefined) {
         cachedTrackingEnabled = Boolean(s.tracking_enabled);
       }
@@ -2561,7 +3158,7 @@ export function setCachedTrackingEnabled(enabled: boolean) {
 }
 
 // ── AUTOMATIC GPS TRACKING SCHEDULER (Venezuela Time America/Caracas UTC-4) ──
-// Auto ON at 1:00 PM (13:00) VET, Auto OFF at 9:15 PM (21:15) VET.
+// Auto ON at 10:00 AM (10:00) VET, Auto OFF at 7:15 PM (19:15) VET.
 // Manual override by administrator allowed at any time.
 
 let lastAutoTrackingOnDate = '';
@@ -2572,8 +3169,8 @@ export function recordManualTrackingOverride(enabled: boolean) {
   const ve = getVeDateTimeParts();
   const caracasDayStr = ve.dateStr;
   const currentMinutes = ve.hour * 60 + ve.minute;
-  const startMinutes = 13 * 60; // 13:00
-  const endMinutes = 21 * 60 + 15; // 21:15
+  const startMinutes = 10 * 60; // 10:00
+  const endMinutes = 19 * 60 + 15; // 19:15
 
   // If manual OFF is set during business hours, suppress auto-on for today
   if (!enabled && currentMinutes >= startMinutes && currentMinutes < endMinutes) {
@@ -2598,27 +3195,27 @@ export async function runTrackingScheduleCheck(forceCheck: boolean = false) {
       if (!isStartDayPending && !isEndDayPending) {
         return;
       }
-      const nearStart = Math.abs(currentMinutes - 780) <= 5;
-      const nearEnd = Math.abs(currentMinutes - 1275) <= 5;
+      const nearStart = Math.abs(currentMinutes - 600) <= 5;
+      const nearEnd = Math.abs(currentMinutes - 1155) <= 5;
       if (!nearStart && !nearEnd) {
         return;
       }
     }
 
-    const s = await prisma.appSettings.findUnique({ where: { key: 'app_settings' } });
+    const s = await getLightAppSettings();
     if (!s) return;
 
     const autoScheduleEnabled = s.tracking_auto_schedule ?? true;
     if (!autoScheduleEnabled && !forceCheck) return;
 
-    // Default: 13:00 (1:00 PM) to 21:15 (9:15 PM) Venezuela Time
-    const startTimeStr = s.tracking_auto_start || '13:00';
-    const endTimeStr = s.tracking_auto_end || '21:15';
+    // Default: 10:00 (10:00 AM) to 19:15 (7:15 PM) Venezuela Time
+    const startTimeStr = s.tracking_auto_start || '10:00';
+    const endTimeStr = s.tracking_auto_end || '19:15';
 
     const [startH, startM] = startTimeStr.split(':').map((n: string) => parseInt(n, 10));
     const [endH, endM] = endTimeStr.split(':').map((n: string) => parseInt(n, 10));
-    const startMinutes = (isNaN(startH) ? 13 : startH) * 60 + (isNaN(startM) ? 0 : startM);
-    const endMinutes = (isNaN(endH) ? 21 : endH) * 60 + (isNaN(endM) ? 15 : endM);
+    const startMinutes = (isNaN(startH) ? 10 : startH) * 60 + (isNaN(startM) ? 0 : startM);
+    const endMinutes = (isNaN(endH) ? 19 : endH) * 60 + (isNaN(endM) ? 15 : endM);
 
     const isInWindow = currentMinutes >= startMinutes && currentMinutes < endMinutes;
 
@@ -2633,12 +3230,12 @@ export async function runTrackingScheduleCheck(forceCheck: boolean = false) {
       return;
     }
 
-    // 1. Turn ON at 1:00 PM (13:00 VET)
+    // 1. Turn ON at 10:00 AM (10:00 VET)
     if (isInWindow) {
       if (lastAutoTrackingOnDate !== caracasDayStr) {
         lastAutoTrackingOnDate = caracasDayStr;
         if (!s.tracking_enabled) {
-          console.log(`[TRACKING SCHEDULER] 1:00 PM VET (${ve.timeStr} Caracas). Encendiendo rastreo GPS automáticamente...`);
+          console.log(`[TRACKING SCHEDULER] 10:00 AM VET (${ve.timeStr} Caracas). Encendiendo rastreo GPS automáticamente...`);
           await prisma.appSettings.update({
             where: { key: 'app_settings' },
             data: { tracking_enabled: true },
@@ -2648,11 +3245,11 @@ export async function runTrackingScheduleCheck(forceCheck: boolean = false) {
         }
       }
     } else {
-      // 2. Turn OFF at 9:15 PM (21:15 VET)
+      // 2. Turn OFF at 7:15 PM (19:15 VET)
       if (currentMinutes >= endMinutes && lastAutoTrackingOffDate !== caracasDayStr) {
         lastAutoTrackingOffDate = caracasDayStr;
         if (s.tracking_enabled) {
-          console.log(`[TRACKING SCHEDULER] 9:15 PM VET (${ve.timeStr} Caracas). Apagando rastreo GPS automáticamente...`);
+          console.log(`[TRACKING SCHEDULER] 7:15 PM VET (${ve.timeStr} Caracas). Apagando rastreo GPS automáticamente...`);
           await prisma.appSettings.update({
             where: { key: 'app_settings' },
             data: { tracking_enabled: false },
@@ -2667,8 +3264,32 @@ export async function runTrackingScheduleCheck(forceCheck: boolean = false) {
   }
 }
 
-// Check every 60 seconds for 1:00 PM and 9:15 PM VET schedule boundaries
-setInterval(() => runTrackingScheduleCheck(), 60 * 1000);
+// Programación exacta para los límites de horario de rastreo (10:00 AM y 7:15 PM VET, cero polling cada minuto)
+let trackingScheduleTimer: NodeJS.Timeout | null = null;
+async function scheduleNextTrackingBoundary() {
+  if (trackingScheduleTimer) clearTimeout(trackingScheduleTimer);
+  await runTrackingScheduleCheck(false);
+  let startH = 10, startM = 0, endH = 19, endM = 15;
+  try {
+    const s = await getLightAppSettings();
+    if (s?.tracking_auto_start) {
+      const [sh, sm] = s.tracking_auto_start.split(':').map((n: string) => parseInt(n, 10));
+      if (!isNaN(sh)) startH = sh;
+      if (!isNaN(sm)) startM = sm;
+    }
+    if (s?.tracking_auto_end) {
+      const [eh, em] = s.tracking_auto_end.split(':').map((n: string) => parseInt(n, 10));
+      if (!isNaN(eh)) endH = eh;
+      if (!isNaN(em)) endM = em;
+    }
+  } catch {}
+  const nextStartMs = msUntilNextCaracasTime(startH, startM);
+  const nextEndMs = msUntilNextCaracasTime(endH, endM);
+  const nextBoundaryMs = Math.min(nextStartMs, nextEndMs);
+  trackingScheduleTimer = setTimeout(() => {
+    scheduleNextTrackingBoundary();
+  }, nextBoundaryMs);
+}
 
 // Map tracking last DB write timestamp and position per driver for jitter reduction & store rest mode
 const driverGpsThrottleMap = new Map<string, {
@@ -2768,18 +3389,18 @@ app.post('/api/delivery/location', requireRoles('delivery', 'admin'), async (req
       activeDriverLocations.set(`order_${order_id}`, locData);
     }
 
-    // Broadcast both events to be fully compatible with any listener
-    broadcastEvent('driver_location_changed', locData);
+    // Broadcast real-time location update (lightweight payload without base64 photo)
     broadcastEvent('location_update', {
       driver_id: user.user_id,
+      delivery_id: user.user_id,
       name: user.name || user.username || 'Repartidor',
       username: user.username,
       color: (user as any).color || null,
-      photo_url: (user as any).photo_url || (user as any).photo_data_url || null,
       lat,
       lng,
       speed: parseFloat(speed || 0),
       bearing: parseFloat(heading || 0),
+      heading: parseFloat(heading || 0),
       updated_at: now.toISOString(),
     });
 
@@ -2908,11 +3529,12 @@ app.put('/api/quotes/:quote_id', requireRoles('admin', 'vendedor'), async (req: 
     if (isDelivery) {
       if (typeof data.lat === 'number' && typeof data.lng === 'number') {
         coords = [data.lat, data.lng];
-        if (!addressToStore) {
-          addressToStore = `https://www.google.com/maps/?q=${coords[0]},${coords[1]}`;
-        }
       } else if (data.delivery_address) {
-        coords = parseCoordsFromUrl(data.delivery_address);
+        const resolved = await resolveCoordsFromUrl(data.delivery_address);
+        if (resolved) coords = resolved.coords;
+      }
+      if (coords) {
+        addressToStore = normalizeDeliveryAddressWithCoords(addressToStore, coords);
       }
     }
 
@@ -3030,14 +3652,16 @@ app.post('/api/quotes/:quote_id/convert', requireRoles('admin', 'vendedor'), asy
       return;
     }
 
-    // Deduct flavor stock
-    for (const item of quote.items) {
-      const f = await prisma.flavor.findUnique({ where: { id: item.flavor_id } });
-      if (f && !f.stock_unlimited && f.stock >= item.quantity) {
-        await prisma.flavor.update({
-          where: { id: item.flavor_id },
-          data: { stock: f.stock - item.quantity },
-        });
+    // Deduct flavor stock only if the quote is not scheduled for a future calendar day
+    if (!isScheduledForFutureVeDay(quote.scheduled_for)) {
+      for (const item of quote.items) {
+        const f = await prisma.flavor.findUnique({ where: { id: item.flavor_id } });
+        if (f && !f.stock_unlimited && f.stock >= item.quantity) {
+          await prisma.flavor.update({
+            where: { id: item.flavor_id },
+            data: { stock: f.stock - item.quantity },
+          });
+        }
       }
     }
 
@@ -3056,8 +3680,11 @@ app.post('/api/quotes/:quote_id/convert', requireRoles('admin', 'vendedor'), asy
       include: { items: true },
     });
 
-    const admins = await prisma.user.findMany({ where: { role: 'admin' } });
-    for (const adm of admins) {
+    const currentUserId = (req as AuthRequest).user?.user_id;
+    const staffUsers = await prisma.user.findMany({
+      where: { role: { in: ['admin', 'vendedor', 'operador'] }, ...(currentUserId ? { NOT: { id: currentUserId } } : {}) },
+    });
+    for (const adm of staffUsers) {
       await prisma.notification.create({
         data: {
           id: uuidv4(),
@@ -3112,11 +3739,12 @@ app.post('/api/orders', requireRoles('admin', 'vendedor'), async (req: AuthReque
     if (isDelivery) {
       if (typeof data.lat === 'number' && typeof data.lng === 'number') {
         coords = [data.lat, data.lng];
-        if (!addressToStore) {
-          addressToStore = `https://www.google.com/maps/?q=${coords[0]},${coords[1]}`;
-        }
       } else if (data.delivery_address) {
-        coords = parseCoordsFromUrl(data.delivery_address);
+        const resolved = await resolveCoordsFromUrl(data.delivery_address);
+        if (resolved) coords = resolved.coords;
+      }
+      if (coords) {
+        addressToStore = normalizeDeliveryAddressWithCoords(addressToStore, coords);
       }
     }
 
@@ -3184,23 +3812,25 @@ app.post('/api/orders', requireRoles('admin', 'vendedor'), async (req: AuthReque
 
     if (!data.is_quote) {
       try {
-        // Deduct stock
-        for (const item of items) {
-          const flavor = await prisma.flavor.findUnique({ where: { id: item.flavor_id } });
-          if (flavor && !flavor.stock_unlimited && flavor.stock >= item.quantity) {
-            await prisma.flavor.update({
-              where: { id: item.flavor_id },
-              data: { stock: flavor.stock - item.quantity },
-            });
+        // Deduct stock only if the order is not scheduled for a future calendar day
+        if (!isScheduledForFutureVeDay(data.scheduled_for)) {
+          for (const item of items) {
+            const flavor = await prisma.flavor.findUnique({ where: { id: item.flavor_id } });
+            if (flavor && !flavor.stock_unlimited && flavor.stock >= item.quantity) {
+              await prisma.flavor.update({
+                where: { id: item.flavor_id },
+                data: { stock: flavor.stock - item.quantity },
+              });
+            }
           }
         }
 
         // Los insumos de venta (cucharitas, bolsas, servilletas) se descuentan automáticamente en el cierre diario de las 10:00 PM
         // await processInventoryDeductionsForSale(items, newOrder.order_number);
 
-        // Notify admins & vendors
+        // Notify admins, vendors & operators
         const staff = await prisma.user.findMany({
-          where: { role: { in: ['admin', 'vendedor'] }, NOT: { id: user.user_id } },
+          where: { role: { in: ['admin', 'vendedor', 'operador'] }, NOT: { id: user.user_id } },
         });
         for (const u of staff) {
           await prisma.notification.create({
@@ -3229,6 +3859,19 @@ app.post('/api/orders', requireRoles('admin', 'vendedor'), async (req: AuthReque
             });
           }
         }
+
+        // Save delivery location to the customer profile for future orders
+        if (isDelivery && finalCustomerId && coords) {
+          await saveCustomerDeliveryLocation(
+            finalCustomerId,
+            coords[0],
+            coords[1],
+            addressToStore,
+            data.formatted_address,
+            data.short_address
+          );
+          broadcastEvent('customers_changed');
+        }
       } catch (postProcErr) {
         console.warn('Non-fatal error in order post-processing notifications/deductions:', postProcErr);
       }
@@ -3246,7 +3889,7 @@ app.post('/api/orders', requireRoles('admin', 'vendedor'), async (req: AuthReque
   }
 });
 
-app.patch('/api/orders/:order_id', requireRoles('admin', 'vendedor'), async (req: Request, res: Response) => {
+app.patch('/api/orders/:order_id', requireRoles('admin', 'vendedor', 'operador'), async (req: Request, res: Response) => {
   try {
     const { order_id } = req.params;
     const order = await prisma.order.findUnique({ where: { id: order_id }, include: { items: true } });
@@ -3257,6 +3900,104 @@ app.patch('/api/orders/:order_id', requireRoles('admin', 'vendedor'), async (req
     const data = req.body || {};
     const updateData: any = {};
 
+    let effectiveItemsTotal = order.items_total;
+    let stockChanged = false;
+
+    const nextScheduledFor = data.scheduled_for !== undefined ? data.scheduled_for : order.scheduled_for;
+    const oldConsumedStock =
+      !isScheduledForFutureVeDay(order.scheduled_for, order.paid_at || order.created_at) &&
+      !isScheduledForFutureVeDay(order.scheduled_for);
+    const newConsumedStock = !isScheduledForFutureVeDay(nextScheduledFor);
+
+    // Support editing order items (adding/removing portions) or shifting schedule between today and a future day
+    if (Array.isArray(data.items) || oldConsumedStock !== newConsumedStock) {
+      const sourceItems = Array.isArray(data.items) ? data.items : (order.items || []);
+      const validItems = sourceItems
+        .map((it: any) => ({
+          flavor_id: String(it.flavor_id || it.id || ''),
+          flavor_name: String(it.flavor_name || it.name || 'Sabor'),
+          quantity: Math.max(0, parseInt(String(it.quantity || 0), 10)),
+          price_usd: Number(it.price_usd || 0),
+        }))
+        .filter((it: any) => it.flavor_id && it.quantity > 0);
+
+      if (validItems.length === 0) {
+        res.status(400).json({ detail: 'El pedido debe tener al menos una porción' });
+        return;
+      }
+
+      const oldQtyMap = new Map<string, number>();
+      for (const oldIt of order.items || []) {
+        oldQtyMap.set(oldIt.flavor_id, (oldQtyMap.get(oldIt.flavor_id) || 0) + Number(oldIt.quantity || 0));
+      }
+
+      const newQtyMap = new Map<string, number>();
+      for (const newIt of validItems) {
+        newQtyMap.set(newIt.flavor_id, (newQtyMap.get(newIt.flavor_id) || 0) + newIt.quantity);
+      }
+
+      const allFlavorIds = new Set<string>([...oldQtyMap.keys(), ...newQtyMap.keys()]);
+
+      // Check and adjust stock if this is an active (non-quote, non-cancelled) order
+      if (!order.is_quote && order.status !== 'cancelado') {
+        const flavorRecords = new Map<string, any>();
+        for (const fid of allFlavorIds) {
+          const fl = await prisma.flavor.findUnique({ where: { id: fid } });
+          if (fl) flavorRecords.set(fid, fl);
+        }
+
+        // First validate stock availability for any increase against today's stock
+        for (const fid of allFlavorIds) {
+          const oldQ = oldConsumedStock ? (oldQtyMap.get(fid) || 0) : 0;
+          const newQ = newConsumedStock ? (newQtyMap.get(fid) || 0) : 0;
+          const delta = newQ - oldQ; // > 0 means taking more from today's stock
+          if (delta > 0) {
+            const fl = flavorRecords.get(fid);
+            if (fl && !fl.stock_unlimited && (fl.stock || 0) < delta) {
+              res.status(400).json({
+                detail: `Stock insuficiente para ${fl.name}: intentas agregar ${delta} más y quedan ${fl.stock || 0} disponibles para hoy`,
+              });
+              return;
+            }
+          }
+        }
+
+        // Apply stock deltas
+        for (const fid of allFlavorIds) {
+          const oldQ = oldConsumedStock ? (oldQtyMap.get(fid) || 0) : 0;
+          const newQ = newConsumedStock ? (newQtyMap.get(fid) || 0) : 0;
+          const delta = newQ - oldQ;
+          if (delta !== 0) {
+            const fl = flavorRecords.get(fid);
+            if (fl && !fl.stock_unlimited) {
+              await prisma.flavor.update({
+                where: { id: fid },
+                data: { stock: Math.max(0, (fl.stock || 0) - delta) },
+              });
+              stockChanged = true;
+            }
+          }
+        }
+      }
+
+      if (Array.isArray(data.items)) {
+        effectiveItemsTotal =
+          Math.round(validItems.reduce((sum: number, it: any) => sum + it.price_usd * it.quantity, 0) * 100) / 100;
+        updateData.items_total = effectiveItemsTotal;
+
+        await prisma.orderItem.deleteMany({ where: { order_id } });
+        updateData.items = {
+          create: validItems.map((it: any) => ({
+            id: uuidv4(),
+            flavor_id: it.flavor_id,
+            flavor_name: it.flavor_name,
+            quantity: it.quantity,
+            price_usd: it.price_usd,
+          })),
+        };
+      }
+    }
+
     const newOrderType = data.order_type !== undefined ? data.order_type : order.order_type;
     updateData.order_type = newOrderType;
 
@@ -3266,26 +4007,33 @@ app.patch('/api/orders/:order_id', requireRoles('admin', 'vendedor'), async (req
       updateData.delivery_name = newOrderType === 'pickup' ? 'Pickup en tienda' : 'Venta en tienda';
       updateData.lat = null;
       updateData.lng = null;
-      updateData.total_usd = Math.round((order.items_total) * 100) / 100;
+      updateData.total_usd = Math.round(effectiveItemsTotal * 100) / 100;
       if (data.delivery_address !== undefined) updateData.delivery_address = '';
     } else {
-      if (data.delivery_address !== undefined) {
-        updateData.delivery_address = data.delivery_address;
-        if (data.lat == null && data.lng == null && data.delivery_address) {
-          const coords = parseCoordsFromUrl(data.delivery_address);
-          if (coords) {
-            updateData.lat = coords[0];
-            updateData.lng = coords[1];
-          }
-        }
+      let resolvedCoords: [number, number] | null = null;
+      if (typeof data.lat === 'number' && typeof data.lng === 'number') {
+        resolvedCoords = [data.lat, data.lng];
+      } else if (data.delivery_address) {
+        const resolved = await resolveCoordsFromUrl(data.delivery_address);
+        if (resolved) resolvedCoords = resolved.coords;
       }
-      if (data.lat !== undefined) updateData.lat = data.lat;
-      if (data.lng !== undefined) updateData.lng = data.lng;
+      if (resolvedCoords) {
+        updateData.lat = resolvedCoords[0];
+        updateData.lng = resolvedCoords[1];
+      }
+      if (data.delivery_address !== undefined) {
+        const coordsForAddr: [number, number] | null =
+          resolvedCoords ||
+          (typeof order.lat === 'number' && typeof order.lng === 'number' ? [order.lat, order.lng] : null);
+        updateData.delivery_address = coordsForAddr
+          ? normalizeDeliveryAddressWithCoords(data.delivery_address, coordsForAddr)
+          : data.delivery_address;
+      }
 
       const rawFee = data.delivery_fee !== undefined ? parseFloat(data.delivery_fee || 0) : order.delivery_fee;
       const fee = Math.round(rawFee * 10) / 10;
       updateData.delivery_fee = fee;
-      updateData.total_usd = Math.round((order.items_total + fee) * 100) / 100;
+      updateData.total_usd = Math.round((effectiveItemsTotal + fee) * 100) / 100;
     }
 
     if (data.scheduled_for !== undefined) updateData.scheduled_for = data.scheduled_for;
@@ -3296,6 +4044,12 @@ app.patch('/api/orders/:order_id', requireRoles('admin', 'vendedor'), async (req
       updateData.wait_for_notice = Boolean(data.wait_for_notice);
     }
     if (data.notes !== undefined) updateData.notes = data.notes;
+    if (data.receiver_name !== undefined) {
+      updateData.receiver_name = data.receiver_name ? String(data.receiver_name).trim() : null;
+    }
+    if (data.receiver_phone !== undefined) {
+      updateData.receiver_phone = data.receiver_phone ? String(data.receiver_phone).trim() : null;
+    }
 
     if (data.customer_id && data.customer_id !== order.customer_id) {
       const cust = await prisma.customer.findUnique({ where: { id: data.customer_id } });
@@ -3313,8 +4067,30 @@ app.patch('/api/orders/:order_id', requireRoles('admin', 'vendedor'), async (req
       include: { items: true },
     });
 
-    broadcastEvent('orders_changed', { order_id, action: 'update' });
-    res.json(formatOrder(updated));
+    if (
+      !updated.is_quote &&
+      updated.order_type === 'delivery' &&
+      updated.customer_id &&
+      typeof updated.lat === 'number' &&
+      typeof updated.lng === 'number'
+    ) {
+      await saveCustomerDeliveryLocation(
+        updated.customer_id,
+        updated.lat,
+        updated.lng,
+        updated.delivery_address,
+        data.formatted_address,
+        data.short_address
+      ).catch(() => {});
+      broadcastEvent('customers_changed');
+    }
+
+    const formatted = formatOrder(updated);
+    broadcastEvent('orders_changed', { order_id, order: formatted, action: 'update' });
+    if (stockChanged) {
+      broadcastEvent('flavors_changed');
+    }
+    res.json(formatted);
   } catch (err: any) {
     console.error('Error updating order:', err);
     res.status(500).json({ detail: 'Error al actualizar pedido' });
@@ -3449,6 +4225,10 @@ app.post('/api/orders/:order_id/unassign-delivery', requireRoles('admin', 'vende
     }
 
     const newStatus = order.status === 'en_camino' ? 'pendiente' : order.status;
+    const nextQuoteDesc =
+      order.status === 'en_camino'
+        ? clearOrderEnCaminoTimestamp(order_id, order.quote_description)
+        : order.quote_description;
 
     await prisma.order.update({
       where: { id: order_id },
@@ -3456,6 +4236,7 @@ app.post('/api/orders/:order_id/unassign-delivery', requireRoles('admin', 'vende
         delivery_id: null,
         delivery_name: null,
         status: newStatus,
+        quote_description: nextQuoteDesc,
       },
     });
 
@@ -3493,8 +4274,12 @@ app.delete('/api/orders/:order_id', requireRoles('admin', 'vendedor'), async (re
       return;
     }
 
-    if (!order.is_quote && !['cotizacion', 'cancelado'].includes(order.status)) {
-      // Restore flavor stock
+    const orderConsumedStock =
+      !isScheduledForFutureVeDay(order.scheduled_for, order.paid_at || order.created_at) &&
+      !isScheduledForFutureVeDay(order.scheduled_for);
+
+    if (!order.is_quote && !['cotizacion', 'cancelado'].includes(order.status) && orderConsumedStock) {
+      // Restore flavor stock only if it had deducted from today's stock
       for (const item of order.items) {
         const f = await prisma.flavor.findUnique({ where: { id: item.flavor_id } });
         if (f && !f.stock_unlimited) {
@@ -3508,6 +4293,7 @@ app.delete('/api/orders/:order_id', requireRoles('admin', 'vendedor'), async (re
 
     await prisma.orderItem.deleteMany({ where: { order_id } });
     await prisma.order.delete({ where: { id: order_id } });
+    activeOrderViewerLocations.delete(order_id);
     broadcastEvent('orders_changed', { order_id, action: 'delete' });
     broadcastEvent('flavors_changed');
     res.json({ message: 'Pedido eliminado', order_id });
@@ -3522,7 +4308,11 @@ app.patch('/api/orders/:order_id/status', authMiddleware, async (req: AuthReques
     const { order_id } = req.params;
     const user = req.user!;
     const newStatus = req.body?.status;
-    const order = await prisma.order.findUnique({ where: { id: order_id } });
+    const selectedGender = req.body?.gender === 'M' || req.body?.gender === 'F' ? req.body.gender : null;
+    const customerMode = req.body?.customer_mode === 'new' ? 'new' : req.body?.customer_mode === 'recurring' ? 'recurring' : null;
+    const requestedCustomerId = typeof req.body?.customer_id === 'string' && req.body.customer_id.trim() ? req.body.customer_id.trim() : null;
+    const customNameFromBody = typeof req.body?.customer_name === 'string' && req.body.customer_name.trim() ? req.body.customer_name.trim() : null;
+    const order = await prisma.order.findUnique({ where: { id: order_id }, include: { items: true } });
     if (!order) {
       res.status(404).json({ detail: 'Pedido no encontrado' });
       return;
@@ -3541,15 +4331,151 @@ app.patch('/api/orders/:order_id/status', authMiddleware, async (req: AuthReques
     const oldStatus = order.status;
     const now = new Date();
     const updateData: any = { status: newStatus };
+    let customerChanged = false;
+    let flavorsChanged = false;
 
-    if (['sin_pagar', 'cotizacion'].includes(oldStatus) && !['sin_pagar', 'cotizacion', 'cancelado'].includes(newStatus) && !order.paid_at) {
-      updateData.paid_at = now;
+    if (['sin_pagar', 'cotizacion'].includes(oldStatus) && !['sin_pagar', 'cotizacion', 'cancelado'].includes(newStatus)) {
+      if (!order.paid_at) {
+        updateData.paid_at = now;
+      }
+
+      // When approving an online order (sin_pagar -> pendiente), resolve customer contact card:
+      // - If customerMode === 'new', explicitly create a brand new customer with the order's input name & phone.
+      // - Otherwise (customerMode === 'recurring' or default), if recurring customer exists by id or phone, assign to them and take their saved name.
+      if (oldStatus === 'sin_pagar') {
+        const qd = String(order.quote_description || '');
+        const mInputName = qd.match(/INPUT_NAME:([^|]*)/);
+        const inputNameFromQd = mInputName && mInputName[1] ? mInputName[1].trim() : null;
+        const effectiveNewName = customNameFromBody || inputNameFromQd || order.customer_name || 'Cliente';
+
+        let matchedCustomer: any = null;
+        if (customerMode !== 'new') {
+          if (requestedCustomerId) {
+            matchedCustomer = await prisma.customer.findUnique({ where: { id: requestedCustomerId } });
+          }
+          if (!matchedCustomer) {
+            matchedCustomer = await findExistingCustomerByPhone(order.customer_phone || '');
+          }
+          if (!matchedCustomer && order.customer_id) {
+            matchedCustomer = await prisma.customer.findUnique({ where: { id: order.customer_id } });
+          }
+        }
+
+        if (matchedCustomer && customerMode !== 'new') {
+          const updatedGender = selectedGender || matchedCustomer.gender || order.customer_gender || null;
+          await prisma.customer.update({
+            where: { id: matchedCustomer.id },
+            data: {
+              order_count: (matchedCustomer.order_count || 0) + 1,
+              ...(selectedGender && !matchedCustomer.gender ? { gender: selectedGender } : {}),
+            },
+          }).catch(() => {});
+
+          updateData.customer_id = matchedCustomer.id;
+          updateData.customer_name = matchedCustomer.name;
+          updateData.customer_phone = matchedCustomer.phone || order.customer_phone;
+          updateData.customer_gender = updatedGender;
+          customerChanged = true;
+        } else if (effectiveNewName && order.customer_phone) {
+          const { canonicalPhone } = normalizeVePhone(order.customer_phone || '');
+          const nextNum = await getNextCustomerNumber();
+          const rawName = effectiveNewName.trim();
+          const capitalizedName = rawName ? rawName.charAt(0).toUpperCase() + rawName.slice(1) : 'Cliente';
+          const newCust = await prisma.customer.create({
+            data: {
+              id: uuidv4(),
+              customer_number: nextNum,
+              name: capitalizedName,
+              phone: canonicalPhone || order.customer_phone || '',
+              gender: selectedGender || order.customer_gender || null,
+              order_count: 1,
+            },
+          });
+          updateData.customer_id = newCust.id;
+          updateData.customer_name = newCust.name;
+          updateData.customer_phone = newCust.phone;
+          updateData.customer_gender = newCust.gender;
+          customerChanged = true;
+          void syncCustomerToGoogleContacts(
+            {
+              id: newCust.id,
+              name: newCust.name,
+              phone: newCust.phone,
+              customer_number: newCust.customer_number,
+              gender: newCust.gender,
+            },
+            'web_approval'
+          );
+        }
+
+        const resolvedCustId = updateData.customer_id || order.customer_id;
+        if (resolvedCustId && order.order_type === 'delivery' && typeof order.lat === 'number' && typeof order.lng === 'number') {
+          await saveCustomerDeliveryLocation(
+            resolvedCustId,
+            order.lat,
+            order.lng,
+            order.delivery_address
+          ).catch(() => {});
+          customerChanged = true;
+        }
+      }
     }
+
+    // If order is being cancelled and was not previously cancelled, restore flavor stock (only if it wasn't a future-day order)
+    const orderConsumedStockOnCancel =
+      !isScheduledForFutureVeDay(order.scheduled_for, order.paid_at || order.created_at) &&
+      !isScheduledForFutureVeDay(order.scheduled_for);
+
+    if (newStatus === 'cancelado' && oldStatus !== 'cancelado' && !order.is_quote && orderConsumedStockOnCancel) {
+      for (const item of order.items || []) {
+        const f = await prisma.flavor.findUnique({ where: { id: item.flavor_id } });
+        if (f && !f.stock_unlimited) {
+          await prisma.flavor.update({
+            where: { id: item.flavor_id },
+            data: { stock: f.stock + item.quantity },
+          });
+          flavorsChanged = true;
+        }
+      }
+    }
+
+    // When an unapproved web order (sin_pagar) is rejected, only delete the order itself.
+    // New customers are only created in the Customer table upon approval, and existing customers must never be deleted.
+    if (oldStatus === 'sin_pagar' && newStatus === 'cancelado') {
+      activeOrderViewerLocations.delete(order_id);
+      await prisma.orderItem.deleteMany({ where: { order_id } }).catch(() => {});
+      await prisma.notification.deleteMany({ where: { order_id } }).catch(() => {});
+      await prisma.order.delete({ where: { id: order_id } });
+
+      broadcastEvent('orders_changed', {
+        order_id,
+        action: 'delete',
+        previous_status: oldStatus,
+        status: 'cancelado',
+        deleted: true,
+      });
+      if (flavorsChanged) {
+        broadcastEvent('flavors_changed');
+      }
+      broadcastEvent('notifications_changed');
+      res.json({
+        message: 'Pedido web rechazado y eliminado',
+        status: 'cancelado',
+        deleted: true,
+        order_id,
+      });
+      return;
+    }
+
+    if (newStatus === 'entregado' || newStatus === 'cancelado') {
+      activeOrderViewerLocations.delete(order_id);
+    }
+
     if (newStatus === 'entregado' && oldStatus !== 'entregado') {
       updateData.delivered_at = now;
       updateData.route_polyline = null;
 
-      const adminVendors = await prisma.user.findMany({ where: { role: { in: ['admin', 'vendedor'] } } });
+      const adminVendors = await prisma.user.findMany({ where: { role: { in: ['admin', 'vendedor', 'operador'] } } });
       for (const u of adminVendors) {
         if (u.id !== user.user_id) {
           await prisma.notification.create({
@@ -3567,7 +4493,7 @@ app.patch('/api/orders/:order_id/status', authMiddleware, async (req: AuthReques
     if (oldStatus === 'entregado' && newStatus !== 'entregado') {
       updateData.delivered_at = null;
 
-      const adminVendors = await prisma.user.findMany({ where: { role: { in: ['admin', 'vendedor'] } } });
+      const adminVendors = await prisma.user.findMany({ where: { role: { in: ['admin', 'vendedor', 'operador'] } } });
       for (const u of adminVendors) {
         if (u.id !== user.user_id) {
           await prisma.notification.create({
@@ -3581,6 +4507,19 @@ app.patch('/api/orders/:order_id/status', authMiddleware, async (req: AuthReques
           });
         }
       }
+    }
+
+    if (newStatus === 'en_camino' && oldStatus !== 'en_camino') {
+      updateData.quote_description = recordOrderEnCaminoTimestamp(
+        order_id,
+        order.quote_description,
+        now.getTime()
+      );
+    } else if (oldStatus === 'en_camino' && newStatus !== 'en_camino') {
+      updateData.quote_description = clearOrderEnCaminoTimestamp(
+        order_id,
+        order.quote_description
+      );
     }
 
     if (
@@ -3613,18 +4552,75 @@ app.patch('/api/orders/:order_id/status', authMiddleware, async (req: AuthReques
       include: { items: true },
     });
 
+    // When an order in review ('sin_pagar') is approved to 'pendiente', notify staff & delivery drivers just like a normal order
+    if (oldStatus === 'sin_pagar' && newStatus === 'pendiente') {
+      recordsCache = null;
+      try {
+        const staffToNotify = await prisma.user.findMany({
+          where: { role: { in: ['admin', 'vendedor', 'operador'] }, NOT: { id: user.user_id } },
+        });
+        for (const u of staffToNotify) {
+          await prisma.notification.create({
+            data: {
+              id: uuidv4(),
+              user_id: u.id,
+              type: 'order_paid',
+              order_id: updatedOrder.id,
+              message: `Pedido #${updatedOrder.order_number} aprobado`,
+            },
+          });
+        }
+
+        if (updatedOrder.order_type === 'delivery') {
+          const deliveries = await prisma.user.findMany({ where: { role: 'delivery' } });
+          for (const u of deliveries) {
+            await prisma.notification.create({
+              data: {
+                id: uuidv4(),
+                user_id: u.id,
+                type: 'order_available_for_delivery',
+                order_id: updatedOrder.id,
+                message: `Pedido #${updatedOrder.order_number} disponible`,
+              },
+            });
+          }
+        }
+      } catch (notifErr) {
+        console.warn('Non-fatal error notifying staff/delivery on approve:', notifErr);
+      }
+    }
+
+    if (newStatus === 'entregado' || newStatus === 'cancelado') {
+      activeOrderViewerLocations.delete(order_id);
+    }
+
+    const formattedUpdatedOrder = formatOrder(updatedOrder);
+
     broadcastEvent('orders_changed', {
       order_id,
       action: 'status_change',
+      previous_status: oldStatus,
       status: newStatus,
+      order: {
+        ...formattedUpdatedOrder,
+        viewer_locations: ['pendiente', 'en_camino'].includes(newStatus)
+          ? getActiveViewerLocationsForOrder(order_id)
+          : [],
+      },
       delivered_at: updateData.delivered_at,
       updated_at: updatedOrder.updated_at,
       route_polyline: updateData.route_polyline || updatedOrder.route_polyline,
       route_origin_lat: updateData.route_origin_lat || updatedOrder.route_origin_lat,
       route_origin_lng: updateData.route_origin_lng || updatedOrder.route_origin_lng,
     });
+    if (customerChanged) {
+      broadcastEvent('customers_changed');
+    }
+    if (flavorsChanged) {
+      broadcastEvent('flavors_changed');
+    }
     broadcastEvent('notifications_changed');
-    res.json({ message: 'Estado actualizado', status: newStatus, order: updatedOrder });
+    res.json({ message: 'Estado actualizado', status: newStatus, order: formattedUpdatedOrder });
   } catch (err: any) {
     console.error('Error updating order status:', err);
     res.status(500).json({ detail: 'Error al actualizar estado de pedido' });
@@ -3634,7 +4630,7 @@ app.patch('/api/orders/:order_id/status', authMiddleware, async (req: AuthReques
 app.get('/api/orders/heatmap', requireRoles('admin'), async (req: Request, res: Response) => {
   try {
     const orders = await prisma.order.findMany({
-      where: { status: { not: 'cancelado' } },
+      where: { status: { notIn: ['cancelado', 'sin_pagar', 'cotizacion'] }, is_quote: false },
     });
     const points: any[] = [];
     orders.forEach((o) => {
@@ -3659,16 +4655,16 @@ app.get('/api/orders/heatmap', requireRoles('admin'), async (req: Request, res: 
 
 app.get('/api/settings', authMiddleware, async (req: Request, res: Response) => {
   try {
-    const settings = await prisma.appSettings.findUnique({ where: { key: 'app_settings' } });
+    const settings = await getLightAppSettings();
     const ve = getVeDateTimeParts();
     const currentMinutes = ve.hour * 60 + ve.minute;
     const autoSchedule = settings?.tracking_auto_schedule ?? true;
-    const autoStart = settings?.tracking_auto_start || '13:00';
-    const autoEnd = settings?.tracking_auto_end || '21:15';
+    const autoStart = settings?.tracking_auto_start || '10:00';
+    const autoEnd = settings?.tracking_auto_end || '19:15';
     const [startH, startM] = autoStart.split(':').map((n: string) => parseInt(n, 10));
     const [endH, endM] = autoEnd.split(':').map((n: string) => parseInt(n, 10));
-    const startMinutes = (isNaN(startH) ? 13 : startH) * 60 + (isNaN(startM) ? 0 : startM);
-    const endMinutes = (isNaN(endH) ? 21 : endH) * 60 + (isNaN(endM) ? 15 : endM);
+    const startMinutes = (isNaN(startH) ? 10 : startH) * 60 + (isNaN(startM) ? 0 : startM);
+    const endMinutes = (isNaN(endH) ? 19 : endH) * 60 + (isNaN(endM) ? 15 : endM);
     const isInSchedule = currentMinutes >= startMinutes && currentMinutes < endMinutes;
 
     res.json(
@@ -3692,6 +4688,8 @@ app.get('/api/settings', authMiddleware, async (req: Request, res: Response) => 
             tracking_auto_start: autoStart,
             tracking_auto_end: autoEnd,
             tracking_in_schedule: isInSchedule,
+            store_is_open: settings.store_is_open ?? true,
+            store_closed_reason: settings.store_closed_reason || '',
             ve_current_time: ve.timeStr,
             updated_at: settings.updated_at ? settings.updated_at.toISOString() : undefined,
           }
@@ -3707,9 +4705,11 @@ app.get('/api/settings', authMiddleware, async (req: Request, res: Response) => 
             app_subtitle: 'Gestión y Logística',
             tracking_enabled: true,
             tracking_auto_schedule: true,
-            tracking_auto_start: '13:00',
-            tracking_auto_end: '21:15',
+            tracking_auto_start: '10:00',
+            tracking_auto_end: '19:15',
             tracking_in_schedule: isInSchedule,
+            store_is_open: true,
+            store_closed_reason: '',
             ve_current_time: ve.timeStr,
           }
     );
@@ -3738,9 +4738,17 @@ app.put('/api/settings', requireRoles('admin'), async (req: Request, res: Respon
       tracking_auto_schedule,
       tracking_auto_start,
       tracking_auto_end,
+      store_is_open,
+      store_closed_reason,
     } = req.body || {};
     const updateData: any = {};
 
+    if (store_is_open !== undefined) {
+      updateData.store_is_open = store_is_open === true || store_is_open === 'true';
+    }
+    if (store_closed_reason !== undefined) {
+      updateData.store_closed_reason = String(store_closed_reason || '').trim();
+    }
     if (tracking_enabled !== undefined) {
       const boolVal = tracking_enabled === true || tracking_enabled === 'true';
       updateData.tracking_enabled = boolVal;
@@ -3773,11 +4781,11 @@ app.put('/api/settings', requireRoles('admin'), async (req: Request, res: Respon
         updateData.central_point_lat = null;
         updateData.central_point_lng = null;
       } else {
-        const coords = parseCoordsFromUrl(central_point_url);
-        if (coords) {
+        const resolved = await resolveCoordsFromUrl(central_point_url);
+        if (resolved) {
           updateData.central_point_url = central_point_url;
-          updateData.central_point_lat = coords[0];
-          updateData.central_point_lng = coords[1];
+          updateData.central_point_lat = resolved.coords[0];
+          updateData.central_point_lng = resolved.coords[1];
         } else {
           res.status(400).json({ detail: 'No se pudieron extraer coordenadas del link' });
           return;
@@ -3804,8 +4812,10 @@ app.put('/api/settings', requireRoles('admin'), async (req: Request, res: Respon
         app_subtitle: updateData.app_subtitle ?? 'Gestión y Logística',
         tracking_enabled: updateData.tracking_enabled ?? true,
         tracking_auto_schedule: updateData.tracking_auto_schedule ?? true,
-        tracking_auto_start: updateData.tracking_auto_start ?? '13:00',
-        tracking_auto_end: updateData.tracking_auto_end ?? '21:15',
+        tracking_auto_start: updateData.tracking_auto_start ?? '10:00',
+        tracking_auto_end: updateData.tracking_auto_end ?? '19:15',
+        store_is_open: updateData.store_is_open ?? true,
+        store_closed_reason: updateData.store_closed_reason ?? '',
         ...updateData,
       },
     });
@@ -3815,12 +4825,12 @@ app.put('/api/settings', requireRoles('admin'), async (req: Request, res: Respon
     const ve = getVeDateTimeParts();
     const currentMinutes = ve.hour * 60 + ve.minute;
     const autoSchedule = settings.tracking_auto_schedule ?? true;
-    const autoStart = settings.tracking_auto_start || '13:00';
-    const autoEnd = settings.tracking_auto_end || '21:15';
+    const autoStart = settings.tracking_auto_start || '10:00';
+    const autoEnd = settings.tracking_auto_end || '19:15';
     const [startH, startM] = autoStart.split(':').map((n: string) => parseInt(n, 10));
     const [endH, endM] = autoEnd.split(':').map((n: string) => parseInt(n, 10));
-    const startMinutes = (isNaN(startH) ? 13 : startH) * 60 + (isNaN(startM) ? 0 : startM);
-    const endMinutes = (isNaN(endH) ? 21 : endH) * 60 + (isNaN(endM) ? 15 : endM);
+    const startMinutes = (isNaN(startH) ? 10 : startH) * 60 + (isNaN(startM) ? 0 : startM);
+    const endMinutes = (isNaN(endH) ? 19 : endH) * 60 + (isNaN(endM) ? 15 : endM);
     const isInSchedule = currentMinutes >= startMinutes && currentMinutes < endMinutes;
 
     res.json({
@@ -3842,12 +4852,80 @@ app.put('/api/settings', requireRoles('admin'), async (req: Request, res: Respon
       tracking_auto_start: autoStart,
       tracking_auto_end: autoEnd,
       tracking_in_schedule: isInSchedule,
+      store_is_open: settings.store_is_open ?? true,
+      store_closed_reason: settings.store_closed_reason || '',
       ve_current_time: ve.timeStr,
       updated_at: settings.updated_at ? settings.updated_at.toISOString() : undefined,
     });
   } catch (err: any) {
     console.error('Error updating settings:', err);
     res.status(500).json({ detail: 'Error al actualizar configuración' });
+  }
+});
+
+// ── GOOGLE CONTACTS SYNC (Apps Script Web App) ──
+
+app.get('/api/contacts-sync/config', requireRoles('admin'), async (_req: Request, res: Response) => {
+  try {
+    const config = await getGoogleContactsSyncConfig();
+    res.json(config);
+  } catch (err: any) {
+    console.error('Error getting contacts sync config:', err);
+    res.status(500).json({ detail: 'Error al obtener configuración de Google Contactos' });
+  }
+});
+
+app.put('/api/contacts-sync/config', requireRoles('admin'), async (req: Request, res: Response) => {
+  try {
+    const { enabled, webhook_url, secret_token, name_prefix, sync_on_web_approval, regenerate_secret } = req.body || {};
+    const result = await updateGoogleContactsSyncConfig({
+      enabled,
+      webhook_url,
+      secret_token,
+      name_prefix,
+      sync_on_web_approval,
+      regenerate_secret: Boolean(regenerate_secret),
+    });
+    if (!result.ok) {
+      res.status(400).json({ detail: result.error || 'Configuración inválida' });
+      return;
+    }
+    res.json(result.config);
+  } catch (err: any) {
+    console.error('Error updating contacts sync config:', err);
+    res.status(500).json({ detail: 'Error al guardar configuración de Google Contactos' });
+  }
+});
+
+app.post('/api/contacts-sync/test', requireRoles('admin'), async (req: Request, res: Response) => {
+  try {
+    const { webhook_url, secret_token } = req.body || {};
+    const result = await testGoogleContactsSync({
+      webhook_url: webhook_url !== undefined ? String(webhook_url) : undefined,
+      secret_token: secret_token !== undefined ? String(secret_token) : undefined,
+    });
+    if (!result.ok) {
+      res.status(400).json({ detail: result.error || 'No se pudo verificar el script', ...result });
+      return;
+    }
+    res.json(result);
+  } catch (err: any) {
+    console.error('Error testing contacts sync:', err);
+    res.status(500).json({ detail: 'Error al probar conexión con Google Contactos' });
+  }
+});
+
+app.get('/api/contacts-sync/export', requireRoles('admin', 'vendedor'), async (req: Request, res: Response) => {
+  try {
+    const format = req.query.format === 'vcf' ? 'vcf' : 'csv';
+    const exported = await buildGoogleContactsExport(format);
+    res.setHeader('Content-Type', exported.mimeType);
+    res.setHeader('Content-Disposition', `attachment; filename="${exported.filename}"`);
+    res.setHeader('X-Contacts-Count', String(exported.count));
+    res.send(exported.content);
+  } catch (err: any) {
+    console.error('Error exporting Google Contacts:', err);
+    res.status(500).json({ detail: 'Error al exportar base de datos de contactos' });
   }
 });
 
@@ -3938,7 +5016,7 @@ const receiptStore = new Map<string, {
   createdAt: string;
 }>();
 
-function getVenezuelaSchedule() {
+function getVenezuelaSchedule(settings?: any) {
   const now = new Date();
   const caracasFormatter = new Intl.DateTimeFormat('en-US', {
     timeZone: 'America/Caracas',
@@ -3954,26 +5032,45 @@ function getVenezuelaSchedule() {
   const minute = parseInt(map.minute || '0', 10);
   const timeVal = hour + minute / 60;
 
-  // Tuesday to Sunday, 1:00 PM (13:00) to 9:00 PM (21:00)
+  // Si fue cerrado manualmente por administración (ej. hoy no vamos a trabajar):
+  const isManuallyClosed = settings?.store_is_open === false;
+  const closedReason = settings?.store_closed_reason || '';
+  if (isManuallyClosed) {
+    return {
+      isOpen: false,
+      isManuallyClosed: true,
+      closedReason,
+      statusText: closedReason ? `Cerrado hoy (${closedReason})` : 'Cerrado por hoy (hoy no vamos a trabajar)',
+      scheduleDescription: 'Martes a Domingo: 10:00 AM a 7:00 PM',
+      caracasTime: `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`,
+      weekday,
+    };
+  }
+
+  // Tuesday to Sunday, 10:00 AM (10:00) to 7:00 PM (19:00)
   const isWorkingDay = ['Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].includes(weekday);
-  const isOpenHours = timeVal >= 13.0 && timeVal < 21.0;
+  const isOpenHours = timeVal >= 10.0 && timeVal < 19.0;
   const isOpen = isWorkingDay && isOpenHours;
 
   let statusText = '';
   if (isOpen) {
-    statusText = 'Abierto hoy hasta las 9:00 PM';
+    statusText = 'Abierto hoy hasta las 7:00 PM';
   } else if (weekday === 'Mon') {
-    statusText = 'Cerrado hoy lunes (abrimos mañana martes a la 1:00 PM)';
-  } else if (timeVal < 13.0) {
-    statusText = 'Cerrado por ahora (abrimos hoy a la 1:00 PM)';
+    statusText = 'Cerrado hoy lunes (abrimos mañana martes a las 10:00 AM)';
+  } else if (timeVal < 10.0) {
+    statusText = 'Cerrado por ahora (abrimos hoy a las 10:00 AM)';
   } else {
-    statusText = 'Cerrado por hoy (abrimos mañana a la 1:00 PM)';
+    statusText = weekday === 'Sun'
+      ? 'Cerrado por hoy (abrimos el martes a las 10:00 AM)'
+      : 'Cerrado por hoy (abrimos mañana a las 10:00 AM)';
   }
 
   return {
     isOpen,
+    isManuallyClosed: false,
+    closedReason: '',
     statusText,
-    scheduleDescription: 'Martes a Domingo: 1:00 PM a 9:00 PM',
+    scheduleDescription: 'Martes a Domingo: 10:00 AM a 7:00 PM',
     caracasTime: `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`,
     weekday,
   };
@@ -3981,7 +5078,7 @@ function getVenezuelaSchedule() {
 
 const FLAVOR_DESCRIPTIONS: Record<string, string> = {
   'Clásico': 'El auténtico tiramisú italiano: bizcocho soletilla embebido en espresso recién extraído, crema mascarpone sedosa y cacao puro.',
-  'Cacao Denso': 'Para los amantes del chocolate: ganache de cacao venezolano oscuro, mascarpone artesanal y café suave.',
+  'Chocolate Denso': 'Para los amantes del chocolate: ganache de cacao venezolano oscuro, mascarpone artesanal y café suave.',
   'Pistacho Cream': 'Auténtica pasta de pistacho tostado de Sicilia, suave crema de mascarpone y textura crocante inconfundible.',
   'Nutella Crunch': 'Capas irresistibles de Nutella cremosa con crocante de avellanas tostadas y mascarpone artesanal.',
   'Frutos Rojos': 'Contraste fresco y delicioso de coulis artesanal de fresas, moras y frambuesas con mascarpone italiano.',
@@ -3992,7 +5089,7 @@ const DEFAULT_FLAVOR_GALLERIES: Record<string, string[]> = {
     'https://images.unsplash.com/photo-1571877227200-a0d98ea607e9?w=800&auto=format&fit=crop&q=80',
     'https://images.unsplash.com/photo-1586040140372-024f2b9ca044?w=800&auto=format&fit=crop&q=80',
   ],
-  'Cacao Denso': [
+  'Chocolate Denso': [
     'https://images.unsplash.com/photo-1606313564200-e75d5e30476c?w=800&auto=format&fit=crop&q=80',
     'https://images.unsplash.com/photo-1578985545062-69928b1d9587?w=800&auto=format&fit=crop&q=80',
   ],
@@ -4045,60 +5142,757 @@ const DEFAULT_SALES_BANNERS = [
   },
 ];
 
-async function getPersistedSalesWebConfig(): Promise<Record<string, any>> {
-  try {
-    const settings = await prisma.appSettings.findUnique({
-      where: { key: 'app_settings' },
-      select: { sales_web_config: true },
-    });
-    if (settings?.sales_web_config && typeof settings.sales_web_config === 'object' && Object.keys(settings.sales_web_config).length > 0) {
-      return settings.sales_web_config as Record<string, any>;
+const DEFAULT_ORDER_COMBINATIONS = [
+  { id: 'combo_1', name: '1 Clásico MED', image: '', order_count: 1311, active: true },
+  { id: 'combo_2', name: '1 Chocolate denso MED', image: '', order_count: 674, active: true },
+  { id: 'combo_3', name: '1 Clásico IND', image: '', order_count: 583, active: true },
+  { id: 'combo_4', name: '1 Chocolate denso IND', image: '', order_count: 286, active: true },
+  { id: 'combo_5', name: '1 Chocolate denso IND + 1 Clásico IND', image: '', order_count: 151, active: true },
+  { id: 'combo_6', name: '1 Chocolate denso MED + 1 Clásico MED', image: '', order_count: 127, active: true },
+  { id: 'combo_7', name: '1 Clásico GRD', image: '', order_count: 113, active: true },
+  { id: 'combo_8', name: '1 Clásico Mediano', image: '', order_count: 113, active: true },
+  { id: 'combo_9', name: '1 Clásico Pequeño', image: '', order_count: 67, active: true },
+  { id: 'combo_10', name: '1 Chocolate denso Mediano', image: '', order_count: 60, active: true },
+  { id: 'combo_11', name: '1 Chocolate denso IND + 1 Clásico MED', image: '', order_count: 59, active: true },
+  { id: 'combo_12', name: '2 Clásico MED', image: '', order_count: 59, active: true },
+  { id: 'combo_13', name: '2 Clásico IND', image: '', order_count: 50, active: true },
+  { id: 'combo_14', name: '1 Chocolate denso GRN', image: '', order_count: 48, active: true },
+  { id: 'combo_15', name: '1 Chocolate denso Pequeño', image: '', order_count: 44, active: true },
+  { id: 'combo_16', name: '1 Chocolate denso MED + 1 Clásico IND', image: '', order_count: 33, active: true },
+  { id: 'combo_17', name: '2 Chocolate denso MED', image: '', order_count: 31, active: true },
+  { id: 'combo_18', name: '1 Clásico IND + 1 Clásico MED', image: '', order_count: 31, active: true },
+  { id: 'combo_19', name: '1 Chocolate denso Pequeño + 1 Clásico Pequeño', image: '', order_count: 19, active: true },
+  { id: 'combo_20', name: '1 Clásico Grande', image: '', order_count: 11, active: true },
+];
+
+const DEFAULT_SOCIAL_SHARE = {
+  title: "Lubo's Tiramisú | Auténtico Tiramisú Artesanal en Maracay",
+  description: "Pide tu tiramisú artesanal favorito en Maracay con delivery rápido en tiempo real o pickup.",
+  image: "https://images.unsplash.com/photo-1571877227200-a0d98ea607e9?w=1200&auto=format&fit=crop&q=80",
+  updated_at: 0,
+};
+
+let cachedSalesWebConfigMemory: { data: Record<string, any>; expiresAt: number } | null = null;
+
+// ── CUSTOMER PAGE VISITS & FUNNEL COUNTER (Ultra-economical: in-memory O(1) + debounced DB/file flush) ──
+interface PageVisitsEntry {
+  sales: number;
+  tracking: number;
+  cart_started?: number;
+  details_reached?: number;
+  payment_reached?: number;
+}
+const PAGE_VISITS_FILE = path.join(process.cwd(), 'page_visits.json');
+let pageVisitsMemory: Record<string, PageVisitsEntry> | null = null;
+let pageVisitsLoadPromise: Promise<Record<string, PageVisitsEntry>> | null = null;
+let pageVisitsFlushTimer: ReturnType<typeof setTimeout> | null = null;
+
+async function ensurePageVisitsLoaded(): Promise<Record<string, PageVisitsEntry>> {
+  if (pageVisitsMemory) return pageVisitsMemory;
+  if (pageVisitsLoadPromise) return pageVisitsLoadPromise;
+
+  pageVisitsLoadPromise = (async () => {
+    const merged: Record<string, PageVisitsEntry> = {};
+
+    // 1. Read local fallback file if present
+    if (fs.existsSync(PAGE_VISITS_FILE)) {
+      try {
+        const raw = JSON.parse(fs.readFileSync(PAGE_VISITS_FILE, 'utf-8'));
+        if (raw && typeof raw === 'object') {
+          for (const [dateKey, val] of Object.entries(raw)) {
+            if (val && typeof val === 'object') {
+              merged[dateKey] = {
+                sales: Math.max(0, Number((val as any).sales) || 0),
+                tracking: Math.max(0, Number((val as any).tracking) || 0),
+                cart_started: Math.max(0, Number((val as any).cart_started) || 0),
+                payment_reached: Math.max(0, Number((val as any).payment_reached) || 0),
+              };
+            }
+          }
+        }
+      } catch {}
     }
+
+    // 2. Read from AppSettings row 'page_visits'
+    try {
+      const row = await prisma.appSettings.findUnique({
+        where: { key: 'page_visits' },
+        select: { sales_web_config: true },
+      });
+      const dbData = row?.sales_web_config;
+      if (dbData && typeof dbData === 'object') {
+        for (const [dateKey, val] of Object.entries(dbData as Record<string, any>)) {
+          if (val && typeof val === 'object') {
+            const cur = merged[dateKey] || { sales: 0, tracking: 0, cart_started: 0, payment_reached: 0 };
+            merged[dateKey] = {
+              sales: Math.max(cur.sales, Number(val.sales) || 0),
+              tracking: Math.max(cur.tracking, Number(val.tracking) || 0),
+              cart_started: Math.max(cur.cart_started || 0, Number(val.cart_started) || 0),
+              payment_reached: Math.max(cur.payment_reached || 0, Number(val.payment_reached) || 0),
+            };
+          }
+        }
+      }
+    } catch (err) {
+      console.warn('[PageVisits] Fallback to local memory/file:', err);
+    }
+
+    pageVisitsMemory = merged;
+    pageVisitsLoadPromise = null;
+    return merged;
+  })();
+
+  return pageVisitsLoadPromise;
+}
+
+function schedulePageVisitsFlush() {
+  if (pageVisitsFlushTimer) return;
+  pageVisitsFlushTimer = setTimeout(async () => {
+    pageVisitsFlushTimer = null;
+    if (!pageVisitsMemory) return;
+    const snapshot = { ...pageVisitsMemory };
+    try {
+      fs.writeFileSync(PAGE_VISITS_FILE, JSON.stringify(snapshot, null, 2), 'utf-8');
+    } catch {}
+    try {
+      await prisma.appSettings.upsert({
+        where: { key: 'page_visits' },
+        update: { sales_web_config: snapshot },
+        create: { key: 'page_visits', sales_web_config: snapshot },
+      });
+    } catch (err) {
+      console.warn('[PageVisits] Error flushing to DB:', err);
+    }
+  }, 4000);
+}
+
+async function recordCustomerPageVisit(pageType: 'sales' | 'tracking') {
+  try {
+    const store = await ensurePageVisitsLoaded();
+    const todayStr = getVeTodayStr();
+    const current = store[todayStr] || { sales: 0, tracking: 0, cart_started: 0, payment_reached: 0 };
+    if (pageType === 'sales') {
+      current.sales = (current.sales || 0) + 1;
+    } else {
+      current.tracking = (current.tracking || 0) + 1;
+    }
+    store[todayStr] = current;
+    schedulePageVisitsFlush();
+    broadcastEvent('page_visits_updated', {
+      date: todayStr,
+      sales: current.sales,
+      tracking: current.tracking,
+      cart_started: current.cart_started || 0,
+      details_reached: current.details_reached || 0,
+      payment_reached: current.payment_reached || 0,
+      total: current.sales + current.tracking,
+    });
   } catch (err) {
-    console.warn('[SalesWebConfig] Fallback to file/memory:', err);
+    console.warn('[PageVisits] Error recording visit:', err);
+  }
+}
+
+async function recordCustomerWebEvent(event: 'cart_started' | 'details_reached' | 'payment_reached') {
+  try {
+    const store = await ensurePageVisitsLoaded();
+    const todayStr = getVeTodayStr();
+    const current = store[todayStr] || { sales: 0, tracking: 0, cart_started: 0, details_reached: 0, payment_reached: 0 };
+    if (event === 'cart_started') {
+      current.cart_started = (current.cart_started || 0) + 1;
+    } else if (event === 'details_reached') {
+      current.details_reached = (current.details_reached || 0) + 1;
+    } else if (event === 'payment_reached') {
+      current.payment_reached = (current.payment_reached || 0) + 1;
+    }
+    store[todayStr] = current;
+    schedulePageVisitsFlush();
+    broadcastEvent('page_visits_updated', {
+      date: todayStr,
+      sales: current.sales,
+      tracking: current.tracking,
+      cart_started: current.cart_started || 0,
+      details_reached: current.details_reached || 0,
+      payment_reached: current.payment_reached || 0,
+      total: current.sales + current.tracking,
+    });
+  } catch (err) {
+    console.warn('[PageVisits] Error recording web event:', err);
+  }
+}
+
+async function getPageVisitsStats(startDateStr: string, endDateStr: string) {
+  const store = await ensurePageVisitsLoaded();
+  let sales_visits = 0;
+  let tracking_visits = 0;
+  let cart_started = 0;
+  let details_reached = 0;
+  let payment_reached = 0;
+  const daily: Array<{
+    date: string;
+    sales_visits: number;
+    tracking_visits: number;
+    cart_started: number;
+    details_reached: number;
+    payment_reached: number;
+    total_visits: number;
+  }> = [];
+
+  const validStart = startDateStr && !isNaN(new Date(`${startDateStr}T00:00:00.000Z`).getTime());
+  const validEnd = endDateStr && !isNaN(new Date(`${endDateStr}T00:00:00.000Z`).getTime());
+
+  if (validStart && validEnd) {
+    const curDate = new Date(`${startDateStr}T00:00:00.000Z`);
+    const endDate = new Date(`${endDateStr}T00:00:00.000Z`);
+    while (curDate <= endDate) {
+      const dStr = curDate.toISOString().substring(0, 10);
+      const entry = store[dStr] || { sales: 0, tracking: 0, cart_started: 0, details_reached: 0, payment_reached: 0 };
+      const s = Number(entry.sales) || 0;
+      const t = Number(entry.tracking) || 0;
+      const c = Number(entry.cart_started) || 0;
+      const d = Number(entry.details_reached) || 0;
+      const p = Number(entry.payment_reached) || 0;
+      sales_visits += s;
+      tracking_visits += t;
+      cart_started += c;
+      details_reached += d;
+      payment_reached += p;
+      daily.push({
+        date: dStr,
+        sales_visits: s,
+        tracking_visits: t,
+        cart_started: c,
+        details_reached: d,
+        payment_reached: p,
+        total_visits: s + t,
+      });
+      curDate.setDate(curDate.getDate() + 1);
+    }
+  } else {
+    const sortedDates = Object.keys(store).sort();
+    for (const dStr of sortedDates) {
+      if (startDateStr && dStr < startDateStr) continue;
+      if (endDateStr && dStr > endDateStr) continue;
+      const entry = store[dStr] || { sales: 0, tracking: 0, cart_started: 0, details_reached: 0, payment_reached: 0 };
+      const s = Number(entry.sales) || 0;
+      const t = Number(entry.tracking) || 0;
+      const c = Number(entry.cart_started) || 0;
+      const d = Number(entry.details_reached) || 0;
+      const p = Number(entry.payment_reached) || 0;
+      sales_visits += s;
+      tracking_visits += t;
+      cart_started += c;
+      details_reached += d;
+      payment_reached += p;
+      daily.push({
+        date: dStr,
+        sales_visits: s,
+        tracking_visits: t,
+        cart_started: c,
+        details_reached: d,
+        payment_reached: p,
+        total_visits: s + t,
+      });
+    }
   }
 
-  if (fs.existsSync(SALES_WEB_CONFIG_FILE)) {
-    try {
-      const data = JSON.parse(fs.readFileSync(SALES_WEB_CONFIG_FILE, 'utf-8'));
-      if (data && typeof data === 'object') return data;
-    } catch {}
+  return {
+    sales_visits,
+    tracking_visits,
+    cart_started,
+    details_reached,
+    payment_reached,
+    total_visits: sales_visits + tracking_visits,
+    daily,
+  };
+}
+
+function replaceCacaoDensoText(text: string): string {
+  if (!text || typeof text !== 'string') return text;
+  return text
+    .replace(/CACAO\s+DENSO/g, 'CHOCOLATE DENSO')
+    .replace(/Cacao\s+Denso/g, 'Chocolate Denso')
+    .replace(/Cacao\s+denso/g, 'Chocolate denso')
+    .replace(/cacao\s+denso/gi, 'Chocolate denso');
+}
+
+function sanitizeCacaoDensoInValue(val: any): { value: any; changed: boolean } {
+  if (typeof val === 'string') {
+    // Skip base64 data URLs and huge strings so regex never scans megabytes of image data
+    if (val.length > 500 || val.startsWith('data:')) {
+      return { value: val, changed: false };
+    }
+    if (/cacao\s+denso/i.test(val)) {
+      const next = replaceCacaoDensoText(val);
+      return { value: next, changed: next !== val };
+    }
+    return { value: val, changed: false };
   }
-  return {};
+  if (Array.isArray(val)) {
+    let anyChanged = false;
+    const nextArr = val.map((item) => {
+      const res = sanitizeCacaoDensoInValue(item);
+      if (res.changed) anyChanged = true;
+      return res.value;
+    });
+    return { value: anyChanged ? nextArr : val, changed: anyChanged };
+  }
+  if (val && typeof val === 'object') {
+    let anyChanged = false;
+    const nextObj: Record<string, any> = {};
+    for (const [k, v] of Object.entries(val)) {
+      const nextKey = /cacao\s+denso/i.test(k) ? replaceCacaoDensoText(k) : k;
+      if (nextKey !== k) anyChanged = true;
+      const res = sanitizeCacaoDensoInValue(v);
+      if (res.changed) anyChanged = true;
+      nextObj[nextKey] = res.value;
+    }
+    return { value: anyChanged ? nextObj : val, changed: anyChanged };
+  }
+  return { value: val, changed: false };
+}
+
+let salesWebConfigInFlightPromise: Promise<Record<string, any>> | null = null;
+
+async function getPersistedSalesWebConfig(): Promise<Record<string, any>> {
+  const now = Date.now();
+  if (cachedSalesWebConfigMemory && cachedSalesWebConfigMemory.expiresAt > now) {
+    return cachedSalesWebConfigMemory.data;
+  }
+  if (salesWebConfigInFlightPromise) {
+    return salesWebConfigInFlightPromise;
+  }
+
+  salesWebConfigInFlightPromise = (async () => {
+    let resultConfig: Record<string, any> = {};
+    try {
+      const settings = await prisma.appSettings.findUnique({
+        where: { key: 'app_settings' },
+        select: { sales_web_config: true },
+      });
+      if (settings?.sales_web_config && typeof settings.sales_web_config === 'object' && Object.keys(settings.sales_web_config).length > 0) {
+        resultConfig = settings.sales_web_config as Record<string, any>;
+      }
+    } catch (err) {
+      console.warn('[SalesWebConfig] Fallback to file/memory:', err);
+    }
+
+    if (Object.keys(resultConfig).length === 0 && fs.existsSync(SALES_WEB_CONFIG_FILE)) {
+      try {
+        const data = JSON.parse(fs.readFileSync(SALES_WEB_CONFIG_FILE, 'utf-8'));
+        if (data && typeof data === 'object') resultConfig = data;
+      } catch {}
+    }
+
+    if (!Array.isArray(resultConfig.order_combinations) && !Array.isArray(resultConfig.combinations)) {
+      resultConfig.order_combinations = DEFAULT_ORDER_COMBINATIONS;
+      resultConfig.combinations = DEFAULT_ORDER_COMBINATIONS;
+    }
+
+    if (!resultConfig.social_share || typeof resultConfig.social_share !== 'object') {
+      resultConfig.social_share = { ...DEFAULT_SOCIAL_SHARE };
+    } else {
+      resultConfig.social_share = {
+        title: String(resultConfig.social_share.title || DEFAULT_SOCIAL_SHARE.title).trim(),
+        description: String(resultConfig.social_share.description || DEFAULT_SOCIAL_SHARE.description).trim(),
+        image: String(resultConfig.social_share.image ?? DEFAULT_SOCIAL_SHARE.image).trim(),
+        updated_at: Number(resultConfig.social_share.updated_at || 0),
+      };
+    }
+
+    const sanitized = sanitizeCacaoDensoInValue(resultConfig);
+    if (sanitized.changed) {
+      resultConfig = sanitized.value;
+      void prisma.appSettings
+        .upsert({
+          where: { key: 'app_settings' },
+          update: { sales_web_config: resultConfig },
+          create: { key: 'app_settings', sales_web_config: resultConfig },
+        })
+        .catch(() => {});
+      try {
+        fs.writeFileSync(SALES_WEB_CONFIG_FILE, JSON.stringify(resultConfig, null, 2), 'utf-8');
+      } catch {}
+    }
+
+    cachedSalesWebConfigMemory = { data: resultConfig, expiresAt: Date.now() + 1800000 };
+    return resultConfig;
+  })().finally(() => {
+    salesWebConfigInFlightPromise = null;
+  });
+
+  return salesWebConfigInFlightPromise;
 }
 
 async function savePersistedSalesWebConfig(config: Record<string, any>) {
+  const sanitized = sanitizeCacaoDensoInValue(config);
+  const finalConfig = sanitized.value;
+  publicStoreInfoCache = null;
+  cachedSalesWebConfigMemory = { data: finalConfig, expiresAt: Date.now() + 1800000 };
   try {
     await prisma.appSettings.upsert({
       where: { key: 'app_settings' },
-      update: { sales_web_config: config },
-      create: { key: 'app_settings', sales_web_config: config },
+      update: { sales_web_config: finalConfig },
+      create: { key: 'app_settings', sales_web_config: finalConfig },
     });
   } catch (err) {
     console.error('[SalesWebConfig] Error saving to PostgreSQL:', err);
   }
 
   try {
-    fs.writeFileSync(SALES_WEB_CONFIG_FILE, JSON.stringify(config, null, 2), 'utf-8');
+    fs.writeFileSync(SALES_WEB_CONFIG_FILE, JSON.stringify(finalConfig, null, 2), 'utf-8');
   } catch {}
+
+  void syncHistoricalOrderItemFlavorNames();
+}
+
+// ── CANONICAL INTERNAL VS CUSTOMER WEB FLAVOR NAME RESOLUTION (0 EXTRA DB QUERIES) ──
+const flavorCanonicalCache: {
+  byId: Map<string, string>;
+  byNorm: Map<string, string>;
+  webById: Map<string, string>;
+  webByNorm: Map<string, string>;
+} = {
+  byId: new Map(),
+  byNorm: new Map(),
+  webById: new Map(),
+  webByNorm: new Map(),
+};
+
+function normalizeFlavorKeyForMatch(s: string): string {
+  return (s || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\bcacao\s+denso\b/g, 'chocolate denso')
+    .replace(/\b(tiramisu|porcion|postre)\b/g, ' ')
+    .replace(/\bindividual\b/g, 'pequeno')
+    .replace(/\bind\b/g, 'pequeno')
+    .replace(/\bpeq\b/g, 'pequeno')
+    .replace(/\bmed\b/g, 'mediano')
+    .replace(/\b(grd|grn)\b/g, 'grande')
+    .replace(/[^a-z0-9]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function stripRedundantTiramisuPrefix(rawName: string): string {
+  const clean = (rawName || '').trim();
+  if (!clean) return clean;
+  if (/^tiramis[uú]\s+/i.test(clean)) {
+    const stripped = clean.replace(/^tiramis[uú]\s+/i, '').trim();
+    if (stripped.length > 0) {
+      return stripped.charAt(0).toUpperCase() + stripped.slice(1);
+    }
+  }
+  return clean;
+}
+
+function refreshFlavorCanonicalCache(
+  flavorsList?: Array<{ id: string; name: string }>,
+  salesConfig?: Record<string, any> | null
+) {
+  if (!Array.isArray(flavorsList) || flavorsList.length === 0) return;
+  const cfgMap = salesConfig || cachedSalesWebConfigMemory?.data || {};
+  flavorCanonicalCache.byId.clear();
+  flavorCanonicalCache.byNorm.clear();
+  flavorCanonicalCache.webById.clear();
+  flavorCanonicalCache.webByNorm.clear();
+
+  for (const f of flavorsList) {
+    if (!f || !f.name) continue;
+    const internalName = f.name.trim();
+    const cfg = cfgMap[f.id] || cfgMap[f.name] || {};
+    const webTitle = String(cfg.web_title || internalName).trim();
+
+    if (f.id) {
+      flavorCanonicalCache.byId.set(f.id, internalName);
+      flavorCanonicalCache.webById.set(f.id, webTitle);
+    }
+
+    const normInternal = normalizeFlavorKeyForMatch(internalName);
+    if (normInternal) {
+      flavorCanonicalCache.byNorm.set(normInternal, internalName);
+      flavorCanonicalCache.webByNorm.set(normInternal, webTitle);
+    }
+
+    const normWeb = normalizeFlavorKeyForMatch(webTitle);
+    if (normWeb) {
+      flavorCanonicalCache.byNorm.set(normWeb, internalName);
+      flavorCanonicalCache.webByNorm.set(normWeb, webTitle);
+    }
+
+    // Also index exact lowercase strings
+    flavorCanonicalCache.byNorm.set(internalName.toLowerCase(), internalName);
+    flavorCanonicalCache.byNorm.set(webTitle.toLowerCase(), internalName);
+    flavorCanonicalCache.webByNorm.set(internalName.toLowerCase(), webTitle);
+    flavorCanonicalCache.webByNorm.set(webTitle.toLowerCase(), webTitle);
+  }
+}
+
+function resolveInternalFlavorName(
+  flavorId?: string | null,
+  rawName?: string | null,
+  flavorsList?: Array<{ id: string; name: string }>,
+  salesConfig?: Record<string, any> | null
+): string {
+  if (flavorsList && flavorsList.length > 0) {
+    refreshFlavorCanonicalCache(flavorsList, salesConfig);
+  }
+
+  if (flavorId) {
+    const byId = flavorCanonicalCache.byId.get(flavorId);
+    if (byId) return byId;
+  }
+
+  const cleanRaw = String(rawName || '').trim();
+  if (cleanRaw) {
+    const byExact = flavorCanonicalCache.byNorm.get(cleanRaw.toLowerCase());
+    if (byExact) return byExact;
+
+    const normKey = normalizeFlavorKeyForMatch(cleanRaw);
+    if (normKey) {
+      const byNorm = flavorCanonicalCache.byNorm.get(normKey);
+      if (byNorm) return byNorm;
+    }
+
+    return stripRedundantTiramisuPrefix(cleanRaw);
+  }
+
+  return 'Sin sabor';
+}
+
+function resolveCustomerWebFlavorName(
+  flavorId?: string | null,
+  rawName?: string | null,
+  flavorsList?: Array<{ id: string; name: string }>,
+  salesConfig?: Record<string, any> | null
+): string {
+  if (flavorsList && flavorsList.length > 0) {
+    refreshFlavorCanonicalCache(flavorsList, salesConfig);
+  }
+
+  if (flavorId) {
+    const byId = flavorCanonicalCache.webById.get(flavorId);
+    if (byId) return byId;
+  }
+
+  const cleanRaw = String(rawName || '').trim();
+  if (cleanRaw) {
+    const byExact = flavorCanonicalCache.webByNorm.get(cleanRaw.toLowerCase());
+    if (byExact) return byExact;
+
+    const normKey = normalizeFlavorKeyForMatch(cleanRaw);
+    if (normKey) {
+      const byNorm = flavorCanonicalCache.webByNorm.get(normKey);
+      if (byNorm) return byNorm;
+    }
+
+    return cleanRaw;
+  }
+
+  return 'Tiramisú';
+}
+
+// Register canonicalizer so formatOrder() automatically unifies flavor names across the entire internal app
+registerFlavorNameCanonicalizer((flavorId, flavorName) =>
+  resolveInternalFlavorName(flavorId, flavorName)
+);
+
+async function migrateCacaoDensoToChocolateDensoInDb() {
+  try {
+    let anyDbChanged = false;
+
+    // 1. Flavors table
+    const allFlavors = await prisma.flavor.findMany({
+      select: { id: true, name: true, description: true },
+    });
+    for (const fl of allFlavors) {
+      const nextName = replaceCacaoDensoText(fl.name || '');
+      const nextDesc = fl.description ? replaceCacaoDensoText(fl.description) : fl.description;
+      if (nextName !== fl.name || nextDesc !== fl.description) {
+        await prisma.flavor.update({
+          where: { id: fl.id },
+          data: { name: nextName, description: nextDesc },
+        });
+        anyDbChanged = true;
+      }
+    }
+
+    // 2. StockMovement table
+    const stockMovs = await prisma.stockMovement.findMany({
+      where: {
+        OR: [
+          { flavor_name: { contains: 'cacao denso', mode: 'insensitive' } },
+          { description: { contains: 'cacao denso', mode: 'insensitive' } },
+        ],
+      },
+      select: { id: true, flavor_name: true, description: true },
+    });
+    for (const sm of stockMovs) {
+      const nextFlavorName = replaceCacaoDensoText(sm.flavor_name || '');
+      const nextDesc = replaceCacaoDensoText(sm.description || '');
+      if (nextFlavorName !== sm.flavor_name || nextDesc !== sm.description) {
+        await prisma.stockMovement.update({
+          where: { id: sm.id },
+          data: { flavor_name: nextFlavorName, description: nextDesc },
+        });
+        anyDbChanged = true;
+      }
+    }
+
+    // 3. Recipe table
+    const recipes = await prisma.recipe.findMany({
+      where: {
+        OR: [
+          { name: { contains: 'cacao denso', mode: 'insensitive' } },
+          { flavor_name: { contains: 'cacao denso', mode: 'insensitive' } },
+        ],
+      },
+      select: { id: true, name: true, flavor_name: true },
+    });
+    for (const r of recipes) {
+      const nextName = replaceCacaoDensoText(r.name || '');
+      const nextFlavorName = r.flavor_name ? replaceCacaoDensoText(r.flavor_name) : r.flavor_name;
+      if (nextName !== r.name || nextFlavorName !== r.flavor_name) {
+        await prisma.recipe.update({
+          where: { id: r.id },
+          data: { name: nextName, flavor_name: nextFlavorName },
+        });
+        anyDbChanged = true;
+      }
+    }
+
+    // 4. ProductionFormula table
+    const formulas = await prisma.productionFormula.findMany({
+      select: { id: true, name: true, flavors: true },
+    });
+    for (const pf of formulas) {
+      const nextName = replaceCacaoDensoText(pf.name || '');
+      const sanitizedFlavors = sanitizeCacaoDensoInValue(pf.flavors);
+      if (nextName !== pf.name || sanitizedFlavors.changed) {
+        await prisma.productionFormula.update({
+          where: { id: pf.id },
+          data: { name: nextName, flavors: sanitizedFlavors.value },
+        });
+        anyDbChanged = true;
+      }
+    }
+
+    // 5. DailyProduction table
+    const dailyProds = await prisma.dailyProduction.findMany({
+      select: { id: true, preparations: true, products_yield: true, notes: true },
+    });
+    for (const dp of dailyProds) {
+      const sanPrep = sanitizeCacaoDensoInValue(dp.preparations);
+      const sanYield = sanitizeCacaoDensoInValue(dp.products_yield);
+      const nextNotes = dp.notes ? replaceCacaoDensoText(dp.notes) : dp.notes;
+      if (sanPrep.changed || sanYield.changed || nextNotes !== dp.notes) {
+        await prisma.dailyProduction.update({
+          where: { id: dp.id },
+          data: {
+            preparations: sanPrep.value,
+            products_yield: sanYield.value,
+            notes: nextNotes,
+          },
+        });
+        anyDbChanged = true;
+      }
+    }
+
+    // 6. OrderItem direct fallback for any unlinked items containing "cacao denso"
+    const cacaoOrderItems = await prisma.orderItem.findMany({
+      where: { flavor_name: { contains: 'cacao denso', mode: 'insensitive' } },
+      select: { flavor_name: true },
+      distinct: ['flavor_name'],
+    });
+    for (const oi of cacaoOrderItems) {
+      if (oi.flavor_name) {
+        const nextName = replaceCacaoDensoText(oi.flavor_name);
+        if (nextName !== oi.flavor_name) {
+          await prisma.orderItem.updateMany({
+            where: { flavor_name: oi.flavor_name },
+            data: { flavor_name: nextName },
+          });
+          anyDbChanged = true;
+        }
+      }
+    }
+
+    if (anyDbChanged) {
+      publicStoreInfoCache = null;
+      recordsCache = null;
+    }
+  } catch (err) {
+    console.warn('[CacaoDensoMigration] Non-fatal error migrating Cacao denso -> Chocolate denso:', err);
+  }
+}
+
+async function syncHistoricalOrderItemFlavorNames() {
+  try {
+    await migrateCacaoDensoToChocolateDensoInDb();
+
+    const [flavors, salesWebConfig] = await Promise.all([
+      prisma.flavor.findMany({ select: { id: true, name: true } }),
+      getPersistedSalesWebConfig(),
+    ]);
+    refreshFlavorCanonicalCache(flavors, salesWebConfig);
+
+    // 1. Update any OrderItem linked by flavor_id whose flavor_name differs from the official internal flavor.name
+    for (const f of flavors) {
+      const internalName = (f.name || '').trim();
+      if (!f.id || !internalName) continue;
+      await prisma.orderItem.updateMany({
+        where: {
+          flavor_id: f.id,
+          NOT: { flavor_name: internalName },
+        },
+        data: { flavor_name: internalName },
+      });
+    }
+
+    // 2. Also check distinct flavor_name values in OrderItem that might use web_title or "Tiramisú ..." prefix
+    const allItems = await prisma.orderItem.findMany({
+      select: { flavor_id: true, flavor_name: true },
+    });
+    const distinctRawNames = new Set<string>();
+    for (const it of allItems) {
+      if (it.flavor_name) distinctRawNames.add(it.flavor_name);
+    }
+    for (const rName of distinctRawNames) {
+      const canonical = resolveInternalFlavorName(null, rName, flavors, salesWebConfig);
+      if (canonical && canonical !== 'Sin sabor' && canonical !== rName) {
+        await prisma.orderItem.updateMany({
+          where: { flavor_name: rName },
+          data: { flavor_name: canonical },
+        });
+      }
+    }
+    publicStoreInfoCache = null;
+    recordsCache = null;
+  } catch (err) {
+    console.warn('[FlavorCanonicalSync] Non-fatal error syncing order item flavor names:', err);
+  }
 }
 
 app.get('/api/sales-web/config', async (_req: Request, res: Response) => {
   try {
     const data = await getPersistedSalesWebConfig();
-    if (!Array.isArray(data.__banners) && !Array.isArray(data.banners)) {
-      data.__banners = DEFAULT_SALES_BANNERS;
-    }
-    const banners = data.__banners || data.banners || DEFAULT_SALES_BANNERS;
-    return res.json({ success: true, config: data, banners });
+    const banners = Array.isArray(data.__banners)
+      ? data.__banners
+      : Array.isArray(data.banners)
+      ? data.banners
+      : [];
+    const social_share = data.social_share || DEFAULT_SOCIAL_SHARE;
+    const carousels = Array.isArray(data.carousels) ? data.carousels : [];
+    return res.json({ success: true, config: data, banners, social_share, carousels });
   } catch (err: any) {
-    res.json({ success: true, config: { __banners: DEFAULT_SALES_BANNERS }, banners: DEFAULT_SALES_BANNERS });
+    res.json({ success: true, config: { __banners: [], social_share: DEFAULT_SOCIAL_SHARE, carousels: [] }, banners: [], social_share: DEFAULT_SOCIAL_SHARE, carousels: [] });
   }
 });
 
-app.put('/api/sales-web/config', requireRoles('admin'), async (req: Request, res: Response) => {
+app.put('/api/sales-web/config', requireRoles('admin', 'operador'), async (req: Request, res: Response) => {
   try {
-    const { config, banners } = req.body || {};
+    const { config, banners, order_combinations, combinations, social_share, carousels } = req.body || {};
     if (typeof config === 'object' && config !== null) {
       const existingData = await getPersistedSalesWebConfig();
       const mergedConfig = { ...existingData, ...config };
@@ -4109,9 +5903,38 @@ app.put('/api/sales-web/config', requireRoles('admin'), async (req: Request, res
         mergedConfig.__banners = existingData.__banners;
       }
 
+      const combosToSave = Array.isArray(order_combinations)
+        ? order_combinations
+        : (Array.isArray(combinations) ? combinations : null);
+
+      if (combosToSave) {
+        mergedConfig.order_combinations = combosToSave;
+        mergedConfig.combinations = combosToSave;
+      }
+
+      if (Array.isArray(carousels)) {
+        mergedConfig.carousels = carousels;
+      }
+
+      if (social_share && typeof social_share === 'object') {
+        mergedConfig.social_share = {
+          title: String(social_share.title ?? existingData.social_share?.title ?? DEFAULT_SOCIAL_SHARE.title).trim(),
+          description: String(social_share.description ?? existingData.social_share?.description ?? DEFAULT_SOCIAL_SHARE.description).trim(),
+          image: String(social_share.image ?? existingData.social_share?.image ?? DEFAULT_SOCIAL_SHARE.image).trim(),
+          updated_at: Date.now(),
+        };
+      }
+
       await savePersistedSalesWebConfig(mergedConfig);
       broadcastEvent('sales_web_updated', mergedConfig);
-      res.json({ success: true, config: mergedConfig, banners: mergedConfig.__banners || DEFAULT_SALES_BANNERS });
+      res.json({
+        success: true,
+        config: mergedConfig,
+        banners: mergedConfig.__banners || DEFAULT_SALES_BANNERS,
+        combinations: mergedConfig.order_combinations || [],
+        social_share: mergedConfig.social_share || DEFAULT_SOCIAL_SHARE,
+        carousels: mergedConfig.carousels || [],
+      });
     } else {
       res.status(400).json({ detail: 'Configuración inválida' });
     }
@@ -4120,6 +5943,79 @@ app.put('/api/sales-web/config', requireRoles('admin'), async (req: Request, res
     res.status(500).json({ detail: 'Error al guardar configuración de web de ventas' });
   }
 });
+
+app.put('/api/sales-web/carousels', requireRoles('admin', 'operador'), async (req: Request, res: Response) => {
+  try {
+    const { carousels } = req.body || {};
+    if (!Array.isArray(carousels)) {
+      return res.status(400).json({ detail: 'Formato inválido: carousels debe ser una lista' });
+    }
+    const data = await getPersistedSalesWebConfig();
+    data.carousels = carousels;
+    await savePersistedSalesWebConfig(data);
+    broadcastEvent('sales_web_updated', data);
+    res.json({ success: true, carousels });
+  } catch (err: any) {
+    console.error('Error saving sales web carousels:', err);
+    res.status(500).json({ detail: 'Error al guardar carruseles de la web de ventas' });
+  }
+});
+
+app.put('/api/sales-web/social-share', requireRoles('admin', 'operador'), async (req: Request, res: Response) => {
+  try {
+    const { title, description, image } = req.body || {};
+    const existingData = await getPersistedSalesWebConfig();
+    const updatedSocial = {
+      title: String(title ?? existingData.social_share?.title ?? DEFAULT_SOCIAL_SHARE.title).trim() || DEFAULT_SOCIAL_SHARE.title,
+      description: String(description ?? existingData.social_share?.description ?? DEFAULT_SOCIAL_SHARE.description).trim() || DEFAULT_SOCIAL_SHARE.description,
+      image: String(image ?? existingData.social_share?.image ?? DEFAULT_SOCIAL_SHARE.image).trim(),
+      updated_at: Date.now(),
+    };
+    existingData.social_share = updatedSocial;
+    await savePersistedSalesWebConfig(existingData);
+    broadcastEvent('sales_web_updated', existingData);
+    res.json({ success: true, social_share: updatedSocial });
+  } catch (err: any) {
+    console.error('Error saving social share config:', err);
+    res.status(500).json({ detail: 'Error al guardar configuración de compartir en redes sociales' });
+  }
+});
+
+// Public OG Image endpoint so base64 uploaded images or external URLs work reliably on WhatsApp, Instagram, Facebook, X, Telegram
+const servePublicOgImage = async (_req: Request, res: Response) => {
+  try {
+    const data = await getPersistedSalesWebConfig();
+    const rawImg = String(
+      data?.social_share?.image ||
+      data?.__banners?.[0]?.image ||
+      DEFAULT_SOCIAL_SHARE.image
+    ).trim();
+
+    if (rawImg.startsWith('data:image/')) {
+      const matches = rawImg.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
+      if (matches && matches[1] && matches[2]) {
+        const mimeType = matches[1];
+        const buffer = Buffer.from(matches[2], 'base64');
+        res.setHeader('Content-Type', mimeType);
+        res.setHeader('Cache-Control', 'public, max-age=3600');
+        res.send(buffer);
+        return;
+      }
+    }
+
+    if (rawImg.startsWith('http://') || rawImg.startsWith('https://')) {
+      res.redirect(302, rawImg);
+      return;
+    }
+
+    res.redirect(302, DEFAULT_SOCIAL_SHARE.image);
+  } catch (err) {
+    res.redirect(302, DEFAULT_SOCIAL_SHARE.image);
+  }
+};
+
+app.get('/api/public/og-image.jpg', servePublicOgImage);
+app.get('/api/public/og-image', servePublicOgImage);
 
 // Dedicated Banners endpoints
 app.get('/api/sales-web/banners', async (_req: Request, res: Response) => {
@@ -4132,7 +6028,7 @@ app.get('/api/sales-web/banners', async (_req: Request, res: Response) => {
   }
 });
 
-app.put('/api/sales-web/banners', requireRoles('admin'), async (req: Request, res: Response) => {
+app.put('/api/sales-web/banners', requireRoles('admin', 'operador'), async (req: Request, res: Response) => {
   try {
     const { banners } = req.body || {};
     if (!Array.isArray(banners)) {
@@ -4151,35 +6047,295 @@ app.put('/api/sales-web/banners', requireRoles('admin'), async (req: Request, re
   }
 });
 
+// Dedicated Combinations endpoints
+app.get('/api/sales-web/combinations', async (_req: Request, res: Response) => {
+  try {
+    const data = await getPersistedSalesWebConfig();
+    const combinations = data.order_combinations || data.combinations || [];
+    res.json({ success: true, combinations });
+  } catch (err: any) {
+    res.json({ success: true, combinations: [] });
+  }
+});
+
+app.put('/api/sales-web/combinations', requireRoles('admin', 'operador'), async (req: Request, res: Response) => {
+  try {
+    const { combinations, order_combinations } = req.body || {};
+    const combos = Array.isArray(combinations) ? combinations : (Array.isArray(order_combinations) ? order_combinations : null);
+    if (!combos) {
+      res.status(400).json({ detail: 'Lista de combinaciones inválida' });
+      return;
+    }
+    const data = await getPersistedSalesWebConfig();
+    data.order_combinations = combos;
+    data.combinations = combos;
+    await savePersistedSalesWebConfig(data);
+    broadcastEvent('sales_web_updated', data);
+    res.json({ success: true, combinations: combos });
+  } catch (err: any) {
+    console.error('Error saving combinations:', err);
+    res.status(500).json({ detail: 'Error al guardar combinaciones: ' + (err.message || '') });
+  }
+});
+
+// Individual combination update endpoint for instant atomic saving
+app.put('/api/sales-web/combinations/:id', requireRoles('admin', 'operador'), async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    const updates = req.body || {};
+    const data = await getPersistedSalesWebConfig();
+    let combos = [...(data.order_combinations || data.combinations || [])];
+    let found = false;
+    combos = combos.map((c: any) => {
+      if (c && c.id === id) {
+        found = true;
+        return { ...c, ...updates };
+      }
+      return c;
+    });
+
+    if (!found) {
+      combos.unshift({ id, ...updates });
+    }
+
+    data.order_combinations = combos;
+    data.combinations = combos;
+    await savePersistedSalesWebConfig(data);
+    broadcastEvent('sales_web_updated', data);
+    res.json({ success: true, combination: combos.find((c: any) => c.id === id), combinations: combos });
+  } catch (err: any) {
+    console.error('Error updating single combination:', err);
+    res.status(500).json({ detail: 'Error al actualizar combinación' });
+  }
+});
+
+// Direct photo upload endpoint for combinations
+app.post('/api/sales-web/upload-combination-photo', requireRoles('admin', 'operador'), async (req: Request, res: Response) => {
+  try {
+    const { combination_id, image, name, items } = req.body || {};
+    if (!combination_id) {
+      res.status(400).json({ detail: 'combination_id es requerido' });
+      return;
+    }
+    if (typeof image !== 'string' || !image) {
+      res.status(400).json({ detail: 'image es requerida' });
+      return;
+    }
+
+    const data = await getPersistedSalesWebConfig();
+    let combos = [...(data.order_combinations || data.combinations || [])];
+    let found = false;
+    combos = combos.map((c: any) => {
+      if (c && c.id === combination_id) {
+        found = true;
+        return {
+          ...c,
+          image,
+          ...(name !== undefined ? { name } : {}),
+          ...(items && typeof items === 'object' ? { items } : {}),
+        };
+      }
+      return c;
+    });
+
+    if (!found) {
+      combos.unshift({
+        id: combination_id,
+        name: name || 'Nueva Combinación',
+        ...(items && typeof items === 'object' ? { items } : {}),
+        image,
+        active: true,
+      });
+    }
+
+    data.order_combinations = combos;
+    data.combinations = combos;
+    await savePersistedSalesWebConfig(data);
+    broadcastEvent('sales_web_updated', data);
+
+    const savedCombo = combos.find((c: any) => c.id === combination_id);
+    res.json({ success: true, combination: savedCombo, combinations: combos });
+  } catch (err: any) {
+    console.error('Error uploading combination photo:', err);
+    res.status(500).json({ detail: 'Error al guardar foto de la combinación' });
+  }
+});
+
+// History combinations analysis endpoint
+app.get('/api/sales-web/history-combinations', requireRoles('admin'), async (_req: Request, res: Response) => {
+  try {
+    const [orders, flavors, salesWebConfig] = await Promise.all([
+      prisma.order.findMany({ include: { items: true } }),
+      prisma.flavor.findMany({ orderBy: [{ sort_order: 'asc' }, { name: 'asc' }] }),
+      getPersistedSalesWebConfig(),
+    ]);
+
+    const norm = (s: string) =>
+      (s || '')
+        .toLowerCase()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/\b(tiramisu|porcion)\b/g, ' ')
+        .replace(/\bind\b/g, 'pequeno')
+        .replace(/\bmed\b/g, 'mediano')
+        .replace(/\b(grd|grn)\b/g, 'grande')
+        .replace(/[^a-z0-9]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+
+    const getWebTitle = (f: any) => {
+      const cfg = salesWebConfig[f.id] || salesWebConfig[f.name] || {};
+      return (cfg.web_title || f.name || 'Tiramisú').trim();
+    };
+
+    const resolveFlavor = (flavorId?: string, flavorName?: string) => {
+      if (flavorId) {
+        const byId = flavors.find((f) => f.id === flavorId);
+        if (byId) return byId;
+      }
+      if (flavorName) {
+        const targetNorm = norm(flavorName);
+        const byNorm = flavors.find(
+          (f) => norm(f.name) === targetNorm || norm(getWebTitle(f)) === targetNorm
+        );
+        if (byNorm) return byNorm;
+      }
+      return null;
+    };
+
+    const comboMap: Record<string, { name: string; count: number; itemsSummary: string; items: Record<string, number> }> = {};
+    for (const o of orders) {
+      if (!o.items || o.items.length === 0) continue;
+      const itemsById: Record<string, number> = {};
+      let allMatched = true;
+      for (const it of o.items) {
+        const qty = Number(it.quantity) || 1;
+        if (qty <= 0) continue;
+        const matchedFlavor = resolveFlavor(it.flavor_id, it.flavor_name);
+        if (matchedFlavor) {
+          itemsById[matchedFlavor.id] = (itemsById[matchedFlavor.id] || 0) + qty;
+        } else {
+          allMatched = false;
+        }
+      }
+
+      if (!allMatched || Object.keys(itemsById).length === 0) continue;
+
+      const keyParts = flavors
+        .filter((f) => itemsById[f.id] > 0)
+        .map((f) => `${itemsById[f.id]} ${getWebTitle(f)}`);
+      const key = keyParts.join(' + ');
+      if (!key) continue;
+
+      if (!comboMap[key]) {
+        comboMap[key] = { name: key, count: 0, itemsSummary: key, items: itemsById };
+      }
+      comboMap[key].count++;
+    }
+    const sorted = Object.values(comboMap).sort((a, b) => b.count - a.count);
+    res.json({ success: true, totalOrders: orders.length, combinations: sorted });
+  } catch (err: any) {
+    console.error('Error analyzing history combinations:', err);
+    res.status(500).json({ detail: 'Error al analizar combinaciones' });
+  }
+});
+
 app.get('/api/public/banners', async (_req: Request, res: Response) => {
   try {
     const data = await getPersistedSalesWebConfig();
-    const rawBanners = data.__banners || data.banners || DEFAULT_SALES_BANNERS;
+    const rawBanners = data.__banners || data.banners || [];
     const activeBanners = Array.isArray(rawBanners)
       ? rawBanners.filter((b: any) => b && b.active !== false)
-      : DEFAULT_SALES_BANNERS;
+      : [];
     res.json({ success: true, banners: activeBanners });
   } catch {
-    res.json({ success: true, banners: DEFAULT_SALES_BANNERS });
+    res.json({ success: true, banners: [] });
   }
+});
+
+const MAX_SCHEDULED_DELIVERIES_PER_SLOT = 5;
+
+function getVeSlotTime24(hour: number, minute: number): string {
+  const slotMin = minute >= 30 ? '30' : '00';
+  return `${String(hour).padStart(2, '0')}:${slotMin}`;
+}
+
+async function getScheduledDeliverySlotCounts(): Promise<Record<string, Record<string, number>>> {
+  const todayStr = getVeTodayStr();
+  const { startUtc } = getVeStartAndEndUtc(todayStr);
+  const scheduledOrders = await prisma.order.findMany({
+    where: {
+      order_type: 'delivery',
+      is_quote: false,
+      status: { notIn: ['cancelado', 'cotizacion'] },
+      scheduled_for: { gte: startUtc.toISOString() },
+    },
+    select: {
+      scheduled_for: true,
+    },
+  });
+
+  const counts: Record<string, Record<string, number>> = {};
+  for (const o of scheduledOrders) {
+    if (!o.scheduled_for) continue;
+    const parts = getVeDateTimeParts(o.scheduled_for);
+    const slot24 = getVeSlotTime24(parts.hour, parts.minute);
+    if (!counts[parts.dateStr]) counts[parts.dateStr] = {};
+    counts[parts.dateStr][slot24] = (counts[parts.dateStr][slot24] || 0) + 1;
+  }
+  return counts;
+}
+
+app.post('/api/public/web-event', async (req: Request, res: Response) => {
+  try {
+    let event = req.body?.event;
+    if (!event && typeof req.body === 'string') {
+      try {
+        const parsed = JSON.parse(req.body);
+        event = parsed.event;
+      } catch {}
+    }
+    if (event === 'cart_started' || event === 'details_reached' || event === 'payment_reached') {
+      void recordCustomerWebEvent(event);
+    }
+  } catch {}
+  res.json({ ok: true });
 });
 
 app.get('/api/public/store-info', async (req: Request, res: Response) => {
   try {
-    const schedule = getVenezuelaSchedule();
-    const settings = await prisma.appSettings.findUnique({ where: { key: 'app_settings' } });
+    if (req.query.visit === '1') {
+      void recordCustomerPageVisit('sales');
+    }
+    const now = Date.now();
+    if (publicStoreInfoCache && publicStoreInfoCache.expiresAt > now) {
+      res.json(publicStoreInfoCache.data);
+      return;
+    }
+
+    await ensureDefaultFinancialAccounts();
+    const [settings, salesWebConfig, bankLogos, flavors, accounts, scheduledDeliveryCounts] = await Promise.all([
+      getLightAppSettings(),
+      getPersistedSalesWebConfig(),
+      getBankLogosMap(),
+      prisma.flavor.findMany({
+        where: { available: true },
+        orderBy: [{ sort_order: 'asc' }, { name: 'asc' }],
+      }),
+      prisma.financialAccount.findMany({
+        where: { is_active: true },
+      }),
+      getScheduledDeliverySlotCounts(),
+    ]);
+
+    const schedule = getVenezuelaSchedule(settings);
+    refreshFlavorCanonicalCache(flavors, salesWebConfig);
+
     const exchangeRate = settings?.exchange_rate_ves || 36.5;
     const centralPoint = {
       lat: settings?.central_point_lat || 10.2469,
       lng: settings?.central_point_lng || -67.5958,
     };
-
-    const salesWebConfig = await getPersistedSalesWebConfig();
-
-    const flavors = await prisma.flavor.findMany({
-      where: { available: true },
-      orderBy: [{ sort_order: 'asc' }, { name: 'asc' }],
-    });
 
     const enrichedFlavors = flavors
       .filter((f) => {
@@ -4209,21 +6365,15 @@ app.get('/api/public/store-info', async (req: Request, res: Response) => {
           stock_unlimited: isUnlimited,
           is_low_stock: isLowStock,
           is_sold_out: isSoldOut,
-          stock_badge: isLowStock ? `¡Últimas ${stock} unidades!` : (isSoldOut ? 'Agotado por hoy' : null),
+          stock_badge: isUnlimited ? 'Bajo pedido' : (isLowStock ? `¡Últimas ${stock} unidades!` : (isSoldOut ? 'Agotado por hoy' : null)),
           description: cfg.web_description || f.description || FLAVOR_DESCRIPTIONS[f.name] || 'Delicioso tiramisú artesanal elaborado con ingredientes italianos de primera calidad.',
           highlight_text: cfg.web_highlight || cfg.highlight_text || null,
           web_highlight: cfg.web_highlight || cfg.highlight_text || null,
           image: images[0],
-          images: images,
+          images: images.length > 1 ? images : undefined,
           visible_on_web: cfg.visible_on_web !== false,
         };
       });
-
-    // Payment details from FinancialAccount or defaults
-    await ensureDefaultFinancialAccounts();
-    const accounts = await prisma.financialAccount.findMany({
-      where: { is_active: true },
-    });
 
     const pagoMovilAcc = accounts.find((a) => a.type === 'banco_ves') || {
       bank_name: 'Banesco (0134)',
@@ -4239,19 +6389,29 @@ app.get('/api/public/store-info', async (req: Request, res: Response) => {
       holder_name: 'Jhonny Lubo',
     };
 
-    const rawBanners = salesWebConfig.__banners || salesWebConfig.banners || DEFAULT_SALES_BANNERS;
+    const rawBanners = salesWebConfig.__banners || salesWebConfig.banners || [];
     const activeBanners = Array.isArray(rawBanners)
       ? rawBanners.filter((b: any) => b && b.active !== false)
-      : DEFAULT_SALES_BANNERS;
+      : [];
 
-    res.json({
+    const orderCombinations = salesWebConfig.order_combinations || salesWebConfig.combinations || [];
+
+    const payload = {
       schedule,
+      store_is_open: settings?.store_is_open ?? true,
+      store_closed_reason: settings?.store_closed_reason || '',
       exchange_rate_ves: exchangeRate,
       central_point: centralPoint,
       banners: activeBanners,
+      carousels: Array.isArray(salesWebConfig.carousels) ? salesWebConfig.carousels : [],
+      order_combinations: orderCombinations,
+      social_share: salesWebConfig.social_share || DEFAULT_SOCIAL_SHARE,
       whatsapp_phone: '584124563406',
       whatsapp_display: '+58 412-4563406',
       flavors: enrichedFlavors,
+      bank_logos: bankLogos,
+      scheduled_delivery_counts: scheduledDeliveryCounts,
+      max_scheduled_deliveries_per_slot: MAX_SCHEDULED_DELIVERIES_PER_SLOT,
       payment_methods: {
         pago_movil: {
           bank_name: pagoMovilAcc.bank_name || 'Banco Exterior (0115)',
@@ -4266,7 +6426,10 @@ app.get('/api/public/store-info', async (req: Request, res: Response) => {
           currency: 'USDT',
         },
       },
-    });
+    };
+
+    publicStoreInfoCache = { data: payload, expiresAt: now + 300000 };
+    res.json(payload);
   } catch (err: any) {
     console.error('Error in /api/public/store-info:', err);
     res.status(500).json({ detail: 'Error al obtener información de la tienda' });
@@ -4386,6 +6549,100 @@ app.get('/api/public/receipts/:id', async (req: Request, res: Response) => {
   }
 });
 
+function normalizeVePhone(rawPhone: string): { cleanPhone: string; last10: string; canonicalPhone: string } {
+  const digits = (rawPhone || '').replace(/[^0-9]/g, '');
+  let last10 = digits;
+  if (digits.length === 11 && digits.startsWith('0')) {
+    last10 = digits.slice(1);
+  } else if (digits.length === 12 && digits.startsWith('58')) {
+    last10 = digits.slice(2);
+  } else if (digits.length > 10) {
+    last10 = digits.slice(-10);
+  }
+  const canonicalPhone = last10.length === 10 && /^4\d{9}$/.test(last10)
+    ? `+58${last10}`
+    : (rawPhone || '').trim();
+  return { cleanPhone: digits, last10, canonicalPhone };
+}
+
+async function findExistingCustomerByPhone(rawPhone: string) {
+  const { cleanPhone, last10 } = normalizeVePhone(rawPhone);
+  if (!cleanPhone || cleanPhone.length < 7) return null;
+  const searchKey = last10.length >= 7 ? last10.slice(-7) : cleanPhone;
+  let candidates = await prisma.customer.findMany({
+    where: {
+      phone: { contains: searchKey },
+    },
+    orderBy: { created_at: 'asc' },
+  });
+  if (candidates.length === 0 && last10.length >= 4) {
+    candidates = await prisma.customer.findMany({
+      where: {
+        phone: { contains: last10.slice(-4) },
+      },
+      orderBy: { created_at: 'asc' },
+    });
+  }
+  const targetCompare = last10.length >= 10 ? last10.slice(-10) : cleanPhone;
+  for (const c of candidates) {
+    const cDigits = (c.phone || '').replace(/[^0-9]/g, '');
+    if (!cDigits) continue;
+    const cLast10 = cDigits.length >= 10 ? cDigits.slice(-10) : cDigits;
+    if (cLast10 === targetCompare || cDigits === cleanPhone) {
+      return c;
+    }
+  }
+  return null;
+}
+
+async function enrichSinPagarOrdersWithMatchedCustomers(formattedOrders: any[]): Promise<any[]> {
+  const sinPagar = formattedOrders.filter((o) => o && o.status === 'sin_pagar');
+  if (sinPagar.length === 0) return formattedOrders;
+
+  await Promise.all(
+    sinPagar.map(async (uo) => {
+      try {
+        const qd = String(uo.quote_description || '');
+        const mInputName = qd.match(/INPUT_NAME:([^|]*)/);
+        const inputNameFromQd = mInputName && mInputName[1] ? mInputName[1].trim() : null;
+        uo.input_customer_name = inputNameFromQd || uo.customer_name;
+
+        let matched = await findExistingCustomerByPhone(uo.customer_phone || '');
+        if (!matched && uo.customer_id) {
+          matched = await prisma.customer.findUnique({ where: { id: uo.customer_id } });
+        }
+        if (matched) {
+          const { last10 } = normalizeVePhone(uo.customer_phone || matched.phone || '');
+          const dbOrdersCount = await prisma.order.count({
+            where: {
+              is_quote: false,
+              status: { notIn: ['cancelado', 'sin_pagar', 'cotizacion'] },
+              OR: [
+                { customer_id: matched.id },
+                ...(last10.length >= 10 ? [{ customer_phone: { contains: last10 } }] : []),
+              ],
+            },
+          });
+          const prevOrdersCount = Math.max(matched.order_count || 0, dbOrdersCount, 1);
+          uo.matched_customer = {
+            id: matched.id,
+            name: matched.name,
+            phone: matched.phone,
+            gender: matched.gender || null,
+            order_count: prevOrdersCount,
+          };
+        } else {
+          uo.matched_customer = null;
+        }
+      } catch {
+        // non-fatal
+      }
+    })
+  );
+
+  return formattedOrders;
+}
+
 app.post('/api/public/online-order', async (req: Request, res: Response) => {
   try {
     const data = req.body || {};
@@ -4407,6 +6664,9 @@ app.post('/api/public/online-order', async (req: Request, res: Response) => {
       payment_reference = '',
       receipt_id = '',
       receipt_url = '',
+      is_scheduled = false,
+      scheduled_date = '',
+      scheduled_time = '',
     } = data;
 
     if (!customer_name || !customer_name.trim()) {
@@ -4419,92 +6679,166 @@ app.post('/api/public/online-order', async (req: Request, res: Response) => {
     }
 
     const cleanPhone = (customer_phone || '').replace(/[^0-9+]/g, '');
-    if (!cleanPhone || cleanPhone.length < 8) {
+    const { cleanPhone: phoneDigits, last10, canonicalPhone } = normalizeVePhone(cleanPhone);
+    if (!phoneDigits || phoneDigits.length < 8) {
       res.status(400).json({ detail: 'Número de teléfono celular válido requerido' });
       return;
     }
 
-    // Find or create customer
-    let existingCustomer = await prisma.customer.findFirst({
-      where: {
-        OR: [
-          { phone: cleanPhone },
-          { phone: cleanPhone.startsWith('+58') ? '0' + cleanPhone.slice(3) : '+58' + cleanPhone.replace(/^0/, '') },
-        ],
-      },
-    });
-
+    // Find existing customer by phone without overwriting their saved contact name
+    const existingCustomer = await findExistingCustomerByPhone(cleanPhone);
     const isNewCustomer = !existingCustomer;
-    let customer = existingCustomer;
 
-    if (!customer) {
-      const nextNum = await getNextCustomerNumber();
-      customer = await prisma.customer.create({
-        data: {
-          id: uuidv4(),
-          customer_number: nextNum,
-          name: customer_name.trim(),
-          phone: cleanPhone,
-          order_count: 1,
+    let prevOrdersCount = 0;
+    if (existingCustomer) {
+      const dbOrdersCount = await prisma.order.count({
+        where: {
+          is_quote: false,
+          status: { notIn: ['cancelado', 'sin_pagar', 'cotizacion'] },
+          OR: [
+            { customer_id: existingCustomer.id },
+            ...(last10.length >= 10 ? [{ customer_phone: { contains: last10 } }] : []),
+          ],
         },
       });
-    } else {
-      await prisma.customer.update({
-        where: { id: customer.id },
-        data: {
-          order_count: customer.order_count + 1,
-          name: customer_name.trim() || customer.name,
-        },
-      });
+      prevOrdersCount = Math.max(existingCustomer.order_count || 0, dbOrdersCount, 1);
     }
+
+    const rawInputName = customer_name.trim();
+    const formattedInputName = rawInputName.charAt(0).toUpperCase() + rawInputName.slice(1);
+    // Keep the customer's submitted name on the sin_pagar order so the review card can let staff choose between recurring or new
+    const effectiveCustomerName = formattedInputName;
+    const effectiveCustomerPhone = existingCustomer ? (existingCustomer.phone || canonicalPhone || cleanPhone) : (canonicalPhone || cleanPhone);
 
     const isDelivery = order_type === 'delivery';
     const itemsTotal = items.reduce((sum: number, i: any) => sum + (i.quantity || 0) * (i.price_usd || 0), 0);
-    const fee = isDelivery ? Math.round(parseFloat(String(delivery_fee || 0)) * 10) / 10 : 0;
+    const parsedFee = parseFloat(String(delivery_fee || 0));
+    // Todas las ubicaciones para delivery se cotizan sí o sí, mínimo 0.5$ (tramo 0 a 1 km)
+    const fee = isDelivery ? (parsedFee > 0 ? Math.max(0.5, Math.round(parsedFee * 10) / 10) : 1.5) : 0;
     const totalUsd = Math.round((itemsTotal + fee) * 100) / 100;
     const orderId = uuidv4();
     const orderNumber = `WEB-${orderId.substring(0, 8).toUpperCase()}`;
 
-    let addressToStore = isDelivery ? (delivery_address || '') : 'Retiro en Tienda (Pickup)';
-    if (isDelivery && lat && lng && !addressToStore.includes('http')) {
-      addressToStore = `${addressToStore} (https://www.google.com/maps/?q=${lat},${lng})`.trim();
+    let parsedLat = isDelivery && lat != null && !isNaN(Number(lat)) ? Number(lat) : null;
+    let parsedLng = isDelivery && lng != null && !isNaN(Number(lng)) ? Number(lng) : null;
+    if (isDelivery && (parsedLat == null || parsedLng == null) && delivery_address) {
+      const resolved = await resolveCoordsFromUrl(delivery_address);
+      if (resolved) {
+        [parsedLat, parsedLng] = resolved.coords;
+      }
+    }
+
+    let addressToStore = isDelivery ? (delivery_address || '') : '';
+    if (isDelivery && parsedLat != null && parsedLng != null) {
+      addressToStore = normalizeDeliveryAddressWithCoords(addressToStore, [parsedLat, parsedLng]);
+
+      const activeBlockedZones = await prisma.deliveryZone.findMany({
+        where: { is_active: true, rule_type: 'blocked' },
+      });
+      for (const bz of activeBlockedZones) {
+        const poly = Array.isArray(bz.polygon) ? (bz.polygon as any) : [];
+        if (pointInPolygon(parsedLat, parsedLng, poly)) {
+          res.status(400).json({
+            detail: 'No llegamos hasta esa zona. Escríbanos al whatsapp para nosotros consultar si algún delivery llega.',
+            blocked: true,
+          });
+          return;
+        }
+      }
     }
 
     const paymentLabel = payment_method === 'binance' ? 'Binance Pay' : 'Pago Móvil';
-    const structuredNotes = [
-      `[PEDIDO EN LÍNEA - ${paymentLabel.toUpperCase()}]`,
-      payment_bank ? `Banco emisor: ${payment_bank}` : '',
-      payment_reference ? `Ref (últimos 4): ${payment_reference}` : '',
-      isNewCustomer ? `Cliente: Nuevo cliente sumándose a la BD` : `Cliente: Registrado previamente (${existingCustomer?.name}, ${existingCustomer?.order_count} pedidos)`,
-      receipt_url ? `Capture de pago: ${receipt_url}` : '',
-      notes ? `Nota cliente: ${notes}` : '',
-    ].filter(Boolean).join('\n');
 
-    const quoteDesc = `ONLINE_ORDER|BANK:${payment_bank || ''}|REF:${payment_reference || ''}|STATUS:${isNewCustomer ? 'NEW_CUSTOMER' : 'EXISTING_CUSTOMER'}|PREV_ORDERS:${existingCustomer?.order_count || 0}`;
+    // Parse scheduled order details
+    let scheduledForIso: string | null = null;
+    let scheduledHumanLabel: string | null = null;
+    if (Boolean(is_scheduled) && scheduled_date && scheduled_time) {
+      let time24 = '14:00';
+      const timeMatch = String(scheduled_time).match(/(\d{1,2}):(\d{2})\s*(AM|PM)?/i);
+      if (timeMatch) {
+        let h = parseInt(timeMatch[1], 10);
+        const m = timeMatch[2];
+        const ampm = (timeMatch[3] || '').toUpperCase();
+        if (ampm === 'PM' && h < 12) h += 12;
+        if (ampm === 'AM' && h === 12) h = 0;
+        time24 = `${String(h).padStart(2, '0')}:${m}`;
+      } else if (/^\d{2}:\d{2}$/.test(String(scheduled_time))) {
+        time24 = String(scheduled_time);
+      }
+      try {
+        scheduledForIso = new Date(`${scheduled_date}T${time24}:00-04:00`).toISOString();
+        scheduledHumanLabel = `${scheduled_date} a las ${scheduled_time}`;
+      } catch (e) {
+        scheduledForIso = null;
+      }
+    }
+
+    // Enforce max 5 scheduled delivery orders per time slot
+    if (isDelivery && scheduledForIso) {
+      const parts = getVeDateTimeParts(scheduledForIso);
+      const slot24 = getVeSlotTime24(parts.hour, parts.minute);
+      const currentCounts = await getScheduledDeliverySlotCounts();
+      const slotCount = currentCounts[parts.dateStr]?.[slot24] || 0;
+      if (slotCount >= MAX_SCHEDULED_DELIVERIES_PER_SLOT) {
+        res.status(409).json({
+          detail: `El horario de las ${scheduled_time} para el ${scheduled_date} ya alcanzó el máximo de ${MAX_SCHEDULED_DELIVERIES_PER_SLOT} deliverys programados. Por favor selecciona otro horario disponible.`,
+          slot_full: true,
+        });
+        return;
+      }
+    }
+
+    const cleanCustomerNotes = notes ? String(notes).trim() : '';
+
+    // Extraer y limpiar punto de referencia de entrega
+    const rawDeliveryRef = String(data.delivery_reference || delivery_address || '').trim();
+    const cleanDeliveryRef = rawDeliveryRef
+      .replace(/https?:\/\/[^\s)"'<>]+/gi, '')
+      .replace(/[()]/g, '')
+      .replace(/\s{2,}/g, ' ')
+      .trim();
+    const isCleanRefValid = Boolean(
+      cleanDeliveryRef &&
+      cleanDeliveryRef !== 'Ubicación GPS fijada en mapa' &&
+      cleanDeliveryRef !== 'Delivery' &&
+      cleanDeliveryRef !== 'Pickup en Tienda' &&
+      !/^[-0-9., ]+$/.test(cleanDeliveryRef)
+    );
+
+    const safeInputName = formattedInputName.replace(/\|/g, ' ');
+    const safeExistingName = existingCustomer ? String(existingCustomer.name || '').replace(/\|/g, ' ') : '';
+    const quoteDesc = `ONLINE_ORDER|BANK:${payment_bank || ''}|REF:${payment_reference || ''}|STATUS:${isNewCustomer ? 'NEW_CUSTOMER' : 'EXISTING_CUSTOMER'}|PREV_ORDERS:${prevOrdersCount}|INPUT_NAME:${safeInputName}${existingCustomer ? `|EXISTING_ID:${existingCustomer.id}|EXISTING_NAME:${safeExistingName}` : ''}${isCleanRefValid ? `|DIR_REF:${cleanDeliveryRef.replace(/\|/g, ' ')}` : ''}${scheduledHumanLabel ? `|PROGRAMADO:${scheduledHumanLabel}` : ''}`;
+
+    const [dbFlavors, salesWebConfig] = await Promise.all([
+      prisma.flavor.findMany(),
+      getPersistedSalesWebConfig(),
+    ]);
+    refreshFlavorCanonicalCache(dbFlavors, salesWebConfig);
+    const dbFlavorById = new Map<string, any>(dbFlavors.map((f: any) => [f.id, f]));
 
     const newOrder = await prisma.order.create({
       data: {
         id: orderId,
         order_number: orderNumber,
-        customer_id: customer.id,
-        customer_name: customer_name.trim(),
-        customer_phone: cleanPhone,
-        customer_gender: customer.gender || null,
+        customer_id: existingCustomer ? existingCustomer.id : null,
+        customer_name: effectiveCustomerName,
+        customer_phone: effectiveCustomerPhone,
+        customer_gender: existingCustomer ? (existingCustomer.gender || null) : null,
         order_type: isDelivery ? 'delivery' : 'pickup',
         delivery_address: addressToStore,
-        lat: isDelivery && typeof lat === 'number' ? lat : null,
-        lng: isDelivery && typeof lng === 'number' ? lng : null,
+        lat: parsedLat,
+        lng: parsedLng,
         delivery_id: null,
         delivery_name: isDelivery ? null : 'Pickup en tienda',
         delivery_fee: fee,
-        status: 'sin_pagar', // For admin review in "Pedidos" tab
+        status: 'sin_pagar', // Pedido en revisión (not visible in approved lists/maps until approved)
         quote_description: quoteDesc,
         is_quote: false,
-        scheduled_for: null,
+        scheduled_for: scheduledForIso,
         wait_for_notice: false,
         total_usd: totalUsd,
         items_total: itemsTotal,
-        notes: structuredNotes,
+        notes: cleanCustomerNotes,
         velitas: Boolean(velitas),
         receiver_name: receiver_name ? receiver_name.trim() : null,
         receiver_phone: receiver_phone ? receiver_phone.trim() : null,
@@ -4515,7 +6849,7 @@ app.post('/api/public/online-order', async (req: Request, res: Response) => {
           create: items.map((i: any) => ({
             id: uuidv4(),
             flavor_id: i.flavor_id,
-            flavor_name: i.flavor_name,
+            flavor_name: resolveInternalFlavorName(i.flavor_id, i.flavor_name, dbFlavors, salesWebConfig),
             quantity: i.quantity,
             price_usd: i.price_usd,
           })),
@@ -4524,31 +6858,61 @@ app.post('/api/public/online-order', async (req: Request, res: Response) => {
       include: { items: true },
     });
 
-    // Deduct flavor stock
-    for (const item of items) {
-      const flavor = await prisma.flavor.findUnique({ where: { id: item.flavor_id } });
-      if (flavor && !flavor.stock_unlimited && flavor.stock >= item.quantity) {
-        await prisma.flavor.update({
-          where: { id: item.flavor_id },
-          data: { stock: Math.max(0, flavor.stock - item.quantity) },
-        });
+    // Deduct flavor stock using already-fetched flavors (only if not scheduled for a future day)
+    if (!isScheduledForFutureVeDay(scheduledForIso)) {
+      for (const item of items) {
+        const flavor = dbFlavorById.get(item.flavor_id);
+        if (flavor && !flavor.stock_unlimited) {
+          await prisma.flavor.update({
+            where: { id: item.flavor_id },
+            data: { stock: Math.max(0, flavor.stock - item.quantity) },
+          });
+        }
       }
     }
 
-    // Create notification for admin
-    await prisma.notification.create({
-      data: {
-        id: uuidv4(),
-        user_id: 'admin',
-        type: 'online_order',
-        order_id: newOrder.id,
-        message: `Nuevo pedido online #${orderNumber} (${customer_name.trim()})`,
-        read: false,
-      },
-    }).catch(() => {});
+    // Create notifications for all admins and vendors
+    try {
+      const staffUsers = await prisma.user.findMany({
+        where: { role: { in: ['admin', 'vendedor', 'operador'] } },
+      });
+      for (const staff of staffUsers) {
+        await prisma.notification.create({
+          data: {
+            id: uuidv4(),
+            user_id: staff.id,
+            type: 'online_order',
+            order_id: newOrder.id,
+            message: `Nuevo pedido online #${orderNumber} (${customer_name.trim()})${scheduledHumanLabel ? ` - Programado: ${scheduledHumanLabel}` : ''}`,
+            read: false,
+          },
+        }).catch(() => {});
+      }
+      broadcastEvent('notifications_changed');
+    } catch (notifErr) {
+      console.warn('Error creating staff notifications for online order:', notifErr);
+    }
+
+    const formattedNewOrder: any = formatOrder(newOrder);
+    formattedNewOrder.input_customer_name = formattedInputName;
+    formattedNewOrder.matched_customer = existingCustomer
+      ? {
+          id: existingCustomer.id,
+          name: existingCustomer.name,
+          phone: existingCustomer.phone,
+          gender: existingCustomer.gender || null,
+          order_count: prevOrdersCount,
+        }
+      : null;
 
     // Broadcast SSE to all open dashboards
-    broadcastEvent('orders_changed', { order_id: newOrder.id, action: 'create', is_online: true });
+    broadcastEvent('flavors_changed');
+    broadcastEvent('orders_changed', {
+      order_id: newOrder.id,
+      action: 'create',
+      is_online: true,
+      order: formattedNewOrder,
+    });
     broadcastEvent('new_online_order', {
       order_id: newOrder.id,
       order_number: newOrder.order_number,
@@ -4558,16 +6922,23 @@ app.post('/api/public/online-order', async (req: Request, res: Response) => {
       payment_bank: payment_bank || null,
       payment_reference: payment_reference || null,
       is_new_customer: isNewCustomer,
+      is_scheduled: Boolean(is_scheduled),
+      scheduled_for: scheduledForIso,
     });
 
-    // Build WhatsApp message text
-    const itemsSummary = items.map((i: any) => `• ${i.flavor_name} x${i.quantity}`).join('\n');
-    const settings = await prisma.appSettings.findUnique({ where: { key: 'app_settings' } });
+    // Build WhatsApp message text (preserve customer-facing web title for the customer's WhatsApp summary)
+    const itemsSummary = items
+      .map((i: any) => `• ${i.web_flavor_name || resolveCustomerWebFlavorName(i.flavor_id, i.flavor_name, dbFlavors, salesWebConfig)} x${i.quantity}`)
+      .join('\n');
+    const settings = await getLightAppSettings();
     const bcvRate = settings?.exchange_rate_ves || 36.5;
     const totalVes = Math.round(totalUsd * bcvRate);
 
     let waText = `¡Hola Lubo's! Mi nombre es ${customer_name.trim()}.\n`;
     waText += `Ya realicé mi pedido #${orderNumber} en línea.\n\n`;
+    if (scheduledHumanLabel) {
+      waText += `📅 *Pedido programado:* ${scheduledHumanLabel}\n\n`;
+    }
     waText += `🍰 Sabores seleccionados:\n${itemsSummary}\n\n`;
     waText += `📍 Tipo: ${isDelivery ? 'Delivery' : 'Pickup en tienda'}\n`;
     if (isDelivery && delivery_address) {
@@ -4604,10 +6975,378 @@ app.post('/api/public/online-order', async (req: Request, res: Response) => {
       whatsapp_message: waText,
       is_new_customer: isNewCustomer,
       existing_customer: existingCustomer,
+      tracking_url: isDelivery ? `/rastreo/${newOrder.id}` : null,
     });
   } catch (err: any) {
     console.error('Error creating online order:', err);
     res.status(500).json({ detail: 'Error al crear pedido en línea: ' + (err.message || err) });
+  }
+});
+
+// ── PÁGINA PÚBLICA DE RASTREO DE PEDIDO CON LINK ÚNICO (EXCLUSIVO PARA DELIVERY) ──
+app.get('/api/public/orders/:order_id/tracking', async (req: Request, res: Response) => {
+  try {
+    const rawId = String(req.params.order_id || '').trim();
+    if (!rawId) {
+      res.json({ expired: true, redirect_to: '/lubos' });
+      return;
+    }
+
+    let order = await prisma.order.findUnique({
+      where: { id: rawId },
+      include: { items: true },
+    });
+
+    if (!order) {
+      order = await prisma.order.findFirst({
+        where: { order_number: rawId },
+        include: { items: true },
+      });
+    }
+
+    if (!order || order.is_quote || order.status === 'cancelado' || order.order_type !== 'delivery') {
+      res.json({ expired: true, redirect_to: '/lubos' });
+      return;
+    }
+
+    const nowMs = Date.now();
+    const ONE_HOUR_MS = 60 * 60 * 1000;
+    const deliveredAtDate = order.delivered_at || (order.status === 'entregado' ? order.updated_at : null);
+    const deliveredAtMs = deliveredAtDate ? new Date(deliveredAtDate).getTime() : null;
+
+    // Si ya fue entregado hace 1 hora o más, el link queda inhabilitado y redirige a la página de ventas
+    if (order.status === 'entregado' && deliveredAtMs && !isNaN(deliveredAtMs)) {
+      if (nowMs - deliveredAtMs >= ONE_HOUR_MS) {
+        res.json({ expired: true, redirect_to: '/lubos' });
+        return;
+      }
+    }
+
+    if (req.query.visit === '1') {
+      void recordCustomerPageVisit('tracking');
+    }
+
+    const [central, settings] = await Promise.all([
+      getCachedCentralPoint(),
+      getLightAppSettings(),
+    ]);
+
+    // Enrich items with the exact cover image shown on the sales page (OnlineOrderPage)
+    const flavorIds = (order.items || []).map((i: any) => i.flavor_id).filter(Boolean);
+    const flavorMap = new Map<string, string | null>();
+    try {
+      const [salesWebConfig, flavors] = await Promise.all([
+        getPersistedSalesWebConfig(),
+        flavorIds.length > 0
+          ? prisma.flavor.findMany({
+              where: { id: { in: flavorIds } },
+              select: { id: true, name: true, image: true },
+            })
+          : Promise.resolve([]),
+      ]);
+
+      for (const f of flavors) {
+        const cfg = salesWebConfig[f.id] || salesWebConfig[f.name] || {};
+        const fallbackImages =
+          DEFAULT_FLAVOR_GALLERIES[f.name] ||
+          (f.image ? [f.image] : ['https://images.unsplash.com/photo-1571877227200-a0d98ea607e9?w=800&auto=format&fit=crop&q=80']);
+        const images =
+          Array.isArray(cfg.web_images) && cfg.web_images.length > 0
+            ? cfg.web_images
+            : fallbackImages;
+        flavorMap.set(f.id, images[0] || f.image || null);
+      }
+
+      // Also fallback by flavor_name if flavor_id was not matched
+      for (const it of order.items || []) {
+        if (it.flavor_id && flavorMap.get(it.flavor_id)) continue;
+        const nameKey = String(it.flavor_name || '').trim();
+        if (!nameKey) continue;
+        const cfg = salesWebConfig[nameKey] || {};
+        const fallbackImages =
+          DEFAULT_FLAVOR_GALLERIES[nameKey] ||
+          ['https://images.unsplash.com/photo-1571877227200-a0d98ea607e9?w=800&auto=format&fit=crop&q=80'];
+        const images =
+          Array.isArray(cfg.web_images) && cfg.web_images.length > 0
+            ? cfg.web_images
+            : fallbackImages;
+        flavorMap.set(it.flavor_id || nameKey, images[0] || null);
+      }
+    } catch {}
+
+    let driverData: any = null;
+    if (order.delivery_id || order.delivery_name) {
+      let driverUser = order.delivery_id
+        ? await prisma.user.findUnique({
+            where: { id: order.delivery_id },
+            select: {
+              id: true,
+              name: true,
+              username: true,
+              photo_data_url: true,
+              phone: true,
+              color: true,
+              location_lat: true,
+              location_lng: true,
+              location_updated_at: true,
+            },
+          })
+        : null;
+
+      if (!driverUser && order.delivery_name) {
+        const cleanName = String(order.delivery_name).trim();
+        if (cleanName) {
+          driverUser = await prisma.user.findFirst({
+            where: {
+              OR: [
+                { name: { equals: cleanName, mode: 'insensitive' } },
+                { username: { equals: cleanName, mode: 'insensitive' } },
+                { name: { contains: cleanName, mode: 'insensitive' } },
+              ],
+            },
+            select: {
+              id: true,
+              name: true,
+              username: true,
+              photo_data_url: true,
+              phone: true,
+              color: true,
+              location_lat: true,
+              location_lng: true,
+              location_updated_at: true,
+            },
+          });
+        }
+      }
+
+      if (driverUser) {
+        const memLoc = activeDriverLocations.get(driverUser.id) || activeDriverLocations.get(`order_${order.id}`);
+        const dbTime = driverUser.location_updated_at ? driverUser.location_updated_at.getTime() : 0;
+        const memTime = memLoc?.updated_at ? new Date(memLoc.updated_at).getTime() : 0;
+        const useMem = Boolean(memLoc && memTime >= dbTime);
+
+        const rawLat = useMem ? memLoc!.lat : driverUser.location_lat;
+        const rawLng = useMem ? memLoc!.lng : driverUser.location_lng;
+        const hasValidGps = typeof rawLat === 'number' && typeof rawLng === 'number' && !isNaN(rawLat) && !isNaN(rawLng);
+        const lat = hasValidGps ? rawLat : central.lat;
+        const lng = hasValidGps ? rawLng : central.lng;
+        const updatedAt = useMem
+          ? memLoc!.updated_at
+          : driverUser.location_updated_at
+          ? driverUser.location_updated_at.toISOString()
+          : new Date().toISOString();
+
+        driverData = {
+          id: driverUser.id,
+          name: driverUser.name || driverUser.username || order.delivery_name || 'Repartidor',
+          photo_url: driverUser.photo_data_url || null,
+          phone: driverUser.phone || null,
+          color: driverUser.color || '#501122',
+          // Solo compartir coordenadas en tiempo real del repartidor cuando el estado sea "en_camino"
+          // (Si aún no ha emitido GPS fuera de tienda, inicia en las coordenadas de la tienda)
+          location:
+            order.status === 'en_camino' && typeof lat === 'number' && typeof lng === 'number'
+              ? {
+                  lat,
+                  lng,
+                  heading: useMem ? memLoc!.heading || 0 : 0,
+                  speed: useMem ? memLoc!.speed || 0 : 0,
+                  updated_at: updatedAt,
+                }
+              : null,
+        };
+      } else if (order.delivery_name || order.delivery_id) {
+        driverData = {
+          id: order.delivery_id || 'driver',
+          name: order.delivery_name || 'Repartidor',
+          photo_url: null,
+          phone: null,
+          color: '#501122',
+          location:
+            order.status === 'en_camino' && typeof central.lat === 'number' && typeof central.lng === 'number'
+              ? {
+                  lat: central.lat,
+                  lng: central.lng,
+                  heading: 0,
+                  speed: 0,
+                  updated_at: new Date().toISOString(),
+                }
+              : null,
+        };
+      }
+    } else if (order.status === 'en_camino') {
+      driverData = {
+        id: 'driver',
+        name: 'Repartidor',
+        photo_url: null,
+        phone: null,
+        color: '#501122',
+        location:
+          typeof central.lat === 'number' && typeof central.lng === 'number'
+            ? {
+                lat: central.lat,
+                lng: central.lng,
+                heading: 0,
+                speed: 0,
+                updated_at: new Date().toISOString(),
+              }
+            : null,
+      };
+    }
+
+    // Calcular paradas previas en curso del mismo repartidor (pedidos a los que se les dio "En camino" antes que a este pedido y que aún no se han entregado)
+    let priorStops: Array<{ id: string; lat: number; lng: number; stop_number: number; en_camino_at_ms: number }> = [];
+    const currentOrderEnCaminoMs = extractEnCaminoAtMs(order);
+    const activeDriverId = driverData?.id || order.delivery_id;
+
+    if (order.status === 'en_camino' && activeDriverId) {
+      try {
+        const driverActiveEnCaminoOrders = await prisma.order.findMany({
+          where: {
+            delivery_id: activeDriverId,
+            status: 'en_camino',
+            is_quote: false,
+            order_type: 'delivery',
+          },
+          select: {
+            id: true,
+            lat: true,
+            lng: true,
+            status: true,
+            wait_for_notice: true,
+            quote_description: true,
+            updated_at: true,
+            created_at: true,
+          },
+        });
+
+        const validChain = (driverActiveEnCaminoOrders || [])
+          .filter(
+            (o: any) =>
+              o &&
+              !o.wait_for_notice &&
+              typeof o.lat === 'number' &&
+              typeof o.lng === 'number' &&
+              !isNaN(o.lat) &&
+              !isNaN(o.lng)
+          )
+          .map((o: any) => ({
+            id: String(o.id),
+            lat: Number(o.lat),
+            lng: Number(o.lng),
+            en_camino_at_ms: extractEnCaminoAtMs(o) || 0,
+            created_ms: o.created_at ? new Date(o.created_at).getTime() : 0,
+          }))
+          .sort((a: any, b: any) => {
+            if (a.en_camino_at_ms !== b.en_camino_at_ms) {
+              return a.en_camino_at_ms - b.en_camino_at_ms;
+            }
+            return a.created_ms - b.created_ms;
+          });
+
+        const myIdx = validChain.findIndex((o: any) => o.id === String(order.id));
+        if (myIdx > 0) {
+          priorStops = validChain.slice(0, myIdx).map((stop: any, idx: number) => ({
+            id: stop.id,
+            lat: stop.lat,
+            lng: stop.lng,
+            stop_number: idx + 1,
+            en_camino_at_ms: stop.en_camino_at_ms,
+          }));
+        }
+      } catch (chainErr) {
+        console.warn('Non-fatal error computing prior_stops:', chainErr);
+      }
+    }
+
+    res.json({
+      expired: false,
+      server_time_ms: nowMs,
+      prior_stops: priorStops,
+      order: {
+        id: order.id,
+        order_number: order.order_number,
+        customer_name: order.customer_name,
+        order_type: order.order_type,
+        delivery_address: order.delivery_address,
+        lat: order.lat,
+        lng: order.lng,
+        status: order.status,
+        en_camino_at_ms: currentOrderEnCaminoMs,
+        prepared: Boolean(order.prepared),
+        prepared_at: order.prepared_at ? order.prepared_at.toISOString() : null,
+        paid_at: order.paid_at ? order.paid_at.toISOString() : null,
+        delivered_at: deliveredAtDate ? new Date(deliveredAtDate).toISOString() : null,
+        delivered_at_ms: deliveredAtMs,
+        scheduled_for: order.scheduled_for || null,
+        velitas: Boolean(order.velitas),
+        receiver_name: order.receiver_name || null,
+        notes: order.notes || '',
+        total_usd: order.total_usd,
+        items_total: order.items_total,
+        delivery_fee: order.delivery_fee,
+        created_at: order.created_at.toISOString(),
+        updated_at: order.updated_at.toISOString(),
+        items: (order.items || []).map((it: any) => ({
+          id: it.id,
+          flavor_id: it.flavor_id,
+          flavor_name: resolveCustomerWebFlavorName(it.flavor_id, it.flavor_name),
+          quantity: it.quantity,
+          price_usd: it.price_usd,
+          image: flavorMap.get(it.flavor_id) || flavorMap.get(String(it.flavor_name || '').trim()) || null,
+        })),
+      },
+      driver: driverData,
+      store: {
+        lat: central.lat,
+        lng: central.lng,
+        whatsapp_phone: '584221013580',
+        store_is_open: settings?.store_is_open !== false,
+        store_closed_reason: settings?.store_closed_reason || '',
+      },
+    });
+  } catch (err: any) {
+    console.error('Error in GET /api/public/orders/:order_id/tracking:', err);
+    res.status(500).json({ detail: 'Error al obtener seguimiento del pedido' });
+  }
+});
+
+// Recibe la ubicación compartida por quien abre el link único del pedido (almacenamiento en memoria, 0 consultas a BD)
+app.post('/api/public/orders/:order_id/viewer-location', (req: Request, res: Response) => {
+  try {
+    const rawId = String(req.params.order_id || '').trim();
+    const { viewer_id, lat, lng, accuracy } = req.body || {};
+
+    if (!rawId || !viewer_id || typeof lat !== 'number' || typeof lng !== 'number' || isNaN(lat) || isNaN(lng)) {
+      res.status(400).json({ detail: 'Datos de ubicación incompletos' });
+      return;
+    }
+
+    const cleanViewerId = String(viewer_id).trim().slice(0, 64);
+    const parsedAcc = typeof accuracy === 'number' && !isNaN(accuracy) && accuracy >= 0 ? Math.round(accuracy) : null;
+    const updatedAt = new Date().toISOString();
+    const entry = {
+      viewer_id: cleanViewerId,
+      order_id: rawId,
+      lat,
+      lng,
+      accuracy: parsedAcc,
+      updated_at: updatedAt,
+    };
+
+    let orderMap = activeOrderViewerLocations.get(rawId);
+    if (!orderMap) {
+      orderMap = new Map();
+      activeOrderViewerLocations.set(rawId, orderMap);
+    }
+    orderMap.set(cleanViewerId, entry);
+
+    broadcastEvent('viewer_location_update', entry);
+
+    res.json({ ok: true });
+  } catch (err: any) {
+    console.error('Error in POST /api/public/orders/:order_id/viewer-location:', err);
+    res.status(500).json({ detail: 'Error al registrar ubicación' });
   }
 });
 
@@ -4664,7 +7403,7 @@ app.get('/api/bcv-rate', authMiddleware, async (req: Request, res: Response) => 
   try {
     const isCachedOnly = req.query.cached === 'true';
     if (isCachedOnly) {
-      const settings = await prisma.appSettings.findUnique({ where: { key: 'app_settings' } });
+      const settings = await getLightAppSettings();
       const rate = settings?.exchange_rate_ves || 36.5;
       return res.json({ rate, tomorrowRate: scheduledNextDayBcvRate, source: 'cached', updated: false });
     }
@@ -4689,7 +7428,7 @@ app.get('/api/bcv-rate', authMiddleware, async (req: Request, res: Response) => 
       });
     } else {
       // Fallback to currently stored rate
-      const settings = await prisma.appSettings.findUnique({ where: { key: 'app_settings' } });
+      const settings = await getLightAppSettings();
       const rate = settings?.exchange_rate_ves || 36.5;
       res.json({ rate, source: 'bcv_official', updated: false, message: 'Fallback to DB rate' });
     }
@@ -4709,8 +7448,24 @@ app.get('/api/finance/daily', requireRoles('admin'), async (req: Request, res: R
 
     const dbDrivers = await prisma.user.findMany({ where: { role: { in: ['repartidor', 'delivery'] } } });
 
+    // Bound SQL query to the requested date window (with 36h padding for Caracas timezone safety)
+    // instead of scanning all historical orders in the database
+    const startBoundMs = new Date(`${startDateStr}T00:00:00Z`).getTime() - 36 * 60 * 60 * 1000;
+    const endBoundMs = new Date(`${endDateStr}T23:59:59Z`).getTime() + 36 * 60 * 60 * 1000;
+    const whereOrders: any = { is_quote: false };
+    if (!Number.isNaN(startBoundMs) && !Number.isNaN(endBoundMs)) {
+      const startBound = new Date(startBoundMs);
+      const endBound = new Date(endBoundMs);
+      whereOrders.OR = [
+        { created_at: { gte: startBound, lte: endBound } },
+        { paid_at: { gte: startBound, lte: endBound } },
+        { delivered_at: { gte: startBound, lte: endBound } },
+        { updated_at: { gte: startBound, lte: endBound } },
+      ];
+    }
+
     const allOrders = await prisma.order.findMany({
-      where: { is_quote: false },
+      where: whereOrders,
       include: { items: true },
     });
 
@@ -4724,11 +7479,11 @@ app.get('/api/finance/daily', requireRoles('admin'), async (req: Request, res: R
     const revenueDelivery = salesOrders.reduce((sum, o) => sum + (o.delivery_fee || 0), 0);
     const revenueProducts = revenueTotal - revenueDelivery;
 
-    // Flavors breakdown
+    // Flavors breakdown (unified using canonical internal flavor names)
     const flavorMap = new Map<string, { id: string; name: string; quantity: number; revenue: number }>();
     salesOrders.forEach((o) => {
       o.items.forEach((it) => {
-        const name = it.flavor_name || it.flavor_id || 'Sin sabor';
+        const name = resolveInternalFlavorName(it.flavor_id, it.flavor_name);
         const entry = flavorMap.get(name) || { id: name, name: name, quantity: 0, revenue: 0 };
         entry.quantity += it.quantity;
         entry.revenue += it.quantity * it.price_usd;
@@ -4792,7 +7547,10 @@ app.get('/api/finance/daily', requireRoles('admin'), async (req: Request, res: R
         customer_name: o.customer_name,
         delivery_fee: driverEarned,
         delivered_at: o.delivered_at || o.updated_at || o.created_at,
-        items: (o.items || []).map((it) => ({ quantity: it.quantity, flavor_name: it.flavor_name })),
+        items: (o.items || []).map((it) => ({
+          quantity: it.quantity,
+          flavor_name: resolveInternalFlavorName(it.flavor_id, it.flavor_name),
+        })),
       };
 
       if (driverKey && driverMap.has(driverKey)) {
@@ -4827,9 +7585,9 @@ app.get('/api/finance/daily', requireRoles('admin'), async (req: Request, res: R
       }
     });
 
-    // Pending orders on dateStr
+    // Pending orders on dateStr (exclude unapproved sin_pagar orders)
     const pendingOrders = allOrders.filter((o) => {
-      if (o.status === 'cancelado' || o.status === 'entregado' || o.status === 'cotizacion' || o.order_type === 'pickup' || o.order_type === 'tienda') return false;
+      if (o.status === 'cancelado' || o.status === 'entregado' || o.status === 'cotizacion' || o.status === 'sin_pagar' || o.order_type === 'pickup' || o.order_type === 'tienda') return false;
       const dt = getVeDateStr(o.created_at);
       return dt >= startDateStr && dt <= endDateStr;
     });
@@ -5576,7 +8334,7 @@ app.get('/api/finance/overview', requireRoles('admin'), async (req: Request, res
     const { startUtc } = getVeStartAndEndUtc(startDateStr);
     const { endUtc } = getVeStartAndEndUtc(endDateStr);
 
-    const appSettings = await prisma.appSettings.findUnique({ where: { key: 'app_settings' } });
+    const appSettings = await getLightAppSettings();
     const currentRate = appSettings?.exchange_rate_ves || 36.5;
     const driverPct = appSettings?.delivery_driver_pct !== undefined && appSettings?.delivery_driver_pct !== null ? appSettings.delivery_driver_pct : 85.0;
     const companyDeliveryPct = Math.max(0, 100 - driverPct); // e.g. 15%
@@ -5767,7 +8525,7 @@ app.get('/api/dashboard/client-stats', requireRoles('admin', 'vendedor'), async 
     const total_customers = await prisma.customer.count();
 
     const deliveredOrders = await prisma.order.findMany({
-      where: { status: { not: 'cancelado' }, is_quote: false },
+      where: { status: { notIn: ['cancelado', 'sin_pagar', 'cotizacion'] }, is_quote: false },
       select: { customer_id: true, customer_phone: true },
     });
 
@@ -5905,93 +8663,94 @@ app.get('/api/dashboard/stats', requireRoles('admin', 'vendedor'), async (req: R
   }
 });
 
-// In-memory cache for dashboard records to prevent repeated heavy aggregations
-let recordsCache: { data: any; expiresAt: number } | null = null;
+async function computeDashboardRecords() {
+  const now = Date.now();
+  if (recordsCache && recordsCache.expiresAt > now) {
+    return recordsCache.data;
+  }
 
-app.get('/api/dashboard/records', requireRoles('admin', 'vendedor'), async (req: Request, res: Response) => {
+  const orders = await prisma.order.findMany({
+    where: {
+      is_quote: false,
+      status: { notIn: ['cancelado', 'cotizacion', 'sin_pagar'] },
+    },
+    select: { created_at: true, paid_at: true, total_usd: true },
+  });
+
+  const daysMap: Record<string, number> = {};
+  const monthsMap: Record<string, number> = {};
+
+  orders.forEach((o) => {
+    const dt = o.paid_at || o.created_at;
+    const dStr = getVeDateStr(dt);
+    const mStr = dStr.substring(0, 7);
+
+    daysMap[dStr] = (daysMap[dStr] || 0) + (o.total_usd || 0);
+    monthsMap[mStr] = (monthsMap[mStr] || 0) + (o.total_usd || 0);
+  });
+
+  const todayStr = getVeTodayStr();
+  const currentMonthStr = todayStr.substring(0, 7);
+
+  const todayRev = Math.round((daysMap[todayStr] || 0) * 100) / 100;
+  const currentMonthRev = Math.round((monthsMap[currentMonthStr] || 0) * 100) / 100;
+
+  const pastDaysList = Object.entries(daysMap)
+    .filter(([d]) => d !== todayStr)
+    .map(([date, total]) => ({ date, total: Math.round(total * 100) / 100 }))
+    .sort((a, b) => b.total - a.total);
+
+  const top_days = pastDaysList.slice(0, 5);
+
+  const pastMaxDayRecord = pastDaysList.length > 0 ? pastDaysList[0].total : todayRev;
+  const pastMaxDayRecordDate = pastDaysList.length > 0 ? pastDaysList[0].date : todayStr;
+  const dailyBroken = pastDaysList.length > 0 ? todayRev > pastMaxDayRecord : false;
+
+  const pastMonthsList = Object.entries(monthsMap)
+    .filter(([m]) => m !== currentMonthStr)
+    .map(([month, total]) => ({ month, total: Math.round(total * 100) / 100 }))
+    .sort((a, b) => b.total - a.total);
+
+  const monthNamesES = [
+    'Enero', 'Febrero', 'Marzo', 'Abril', 'Mayo', 'Junio',
+    'Julio', 'Agosto', 'Septiembre', 'Octubre', 'Noviembre', 'Diciembre',
+  ];
+
+  const formatMonthName = (mStr: string) => {
+    if (!mStr) return '';
+    const [y, m] = mStr.split('-').map(Number);
+    return `${monthNamesES[(m || 1) - 1]} ${y}`;
+  };
+
+  const isFirstMonth = pastMonthsList.length === 0;
+  const pastMaxMonthRecord = !isFirstMonth ? pastMonthsList[0].total : currentMonthRev;
+  const pastMaxMonthRecordName = !isFirstMonth ? formatMonthName(pastMonthsList[0].month) : formatMonthName(currentMonthStr);
+  const monthlyBroken = !isFirstMonth ? currentMonthRev > pastMaxMonthRecord : false;
+
+  const result = {
+    today: {
+      revenue: todayRev,
+      record: pastMaxDayRecord,
+      record_date: pastMaxDayRecordDate,
+      broken: dailyBroken,
+    },
+    month: {
+      revenue: currentMonthRev,
+      record: pastMaxMonthRecord,
+      record_month: pastMaxMonthRecordName,
+      broken: monthlyBroken,
+      is_first_month: isFirstMonth,
+    },
+    top_days,
+  };
+
+  recordsCache = { data: result, expiresAt: now + 300000 };
+  return result;
+}
+
+app.get('/api/dashboard/records', requireRoles('admin'), async (_req: Request, res: Response) => {
   try {
-    const now = Date.now();
-    if (recordsCache && recordsCache.expiresAt > now) {
-      res.json(recordsCache.data);
-      return;
-    }
-
-    const orders = await prisma.order.findMany({
-      where: {
-        is_quote: false,
-        status: { notIn: ['cancelado', 'cotizacion', 'sin_pagar'] },
-      },
-      select: { created_at: true, paid_at: true, total_usd: true },
-    });
-
-    const daysMap: Record<string, number> = {};
-    const monthsMap: Record<string, number> = {};
-
-    orders.forEach((o) => {
-      const dt = o.paid_at || o.created_at;
-      const dStr = getVeDateStr(dt);
-      const mStr = dStr.substring(0, 7);
-
-      daysMap[dStr] = (daysMap[dStr] || 0) + (o.total_usd || 0);
-      monthsMap[mStr] = (monthsMap[mStr] || 0) + (o.total_usd || 0);
-    });
-
-    const todayStr = getVeTodayStr();
-    const currentMonthStr = todayStr.substring(0, 7);
-
-    const todayRev = Math.round((daysMap[todayStr] || 0) * 100) / 100;
-    const currentMonthRev = Math.round((monthsMap[currentMonthStr] || 0) * 100) / 100;
-
-    const pastDaysList = Object.entries(daysMap)
-      .filter(([d]) => d !== todayStr)
-      .map(([date, total]) => ({ date, total: Math.round(total * 100) / 100 }))
-      .sort((a, b) => b.total - a.total);
-
-    const top_days = pastDaysList.slice(0, 5);
-
-    const pastMaxDayRecord = pastDaysList.length > 0 ? pastDaysList[0].total : todayRev;
-    const pastMaxDayRecordDate = pastDaysList.length > 0 ? pastDaysList[0].date : todayStr;
-    const dailyBroken = pastDaysList.length > 0 ? todayRev > pastMaxDayRecord : false;
-
-    const pastMonthsList = Object.entries(monthsMap)
-      .filter(([m]) => m !== currentMonthStr)
-      .map(([month, total]) => ({ month, total: Math.round(total * 100) / 100 }))
-      .sort((a, b) => b.total - a.total);
-
-    const monthNamesES = [
-      'Enero', 'Febrero', 'Marzo', 'Abril', 'Mayo', 'Junio',
-      'Julio', 'Agosto', 'Septiembre', 'Octubre', 'Noviembre', 'Diciembre',
-    ];
-
-    const formatMonthName = (mStr: string) => {
-      if (!mStr) return '';
-      const [y, m] = mStr.split('-').map(Number);
-      return `${monthNamesES[(m || 1) - 1]} ${y}`;
-    };
-
-    const isFirstMonth = pastMonthsList.length === 0;
-    const pastMaxMonthRecord = !isFirstMonth ? pastMonthsList[0].total : currentMonthRev;
-    const pastMaxMonthRecordName = !isFirstMonth ? formatMonthName(pastMonthsList[0].month) : formatMonthName(currentMonthStr);
-    const monthlyBroken = !isFirstMonth ? currentMonthRev > pastMaxMonthRecord : false;
-
-    const result = {
-      today: {
-        revenue: todayRev,
-        record: pastMaxDayRecord,
-        record_date: pastMaxDayRecordDate,
-        broken: dailyBroken,
-      },
-      month: {
-        revenue: currentMonthRev,
-        record: pastMaxMonthRecord,
-        record_month: pastMaxMonthRecordName,
-        broken: monthlyBroken,
-        is_first_month: isFirstMonth,
-      },
-      top_days,
-    };
-
-    recordsCache = { data: result, expiresAt: now + 30000 };
+    const result = await computeDashboardRecords();
     res.json(result);
   } catch (err: any) {
     console.error('Error fetching records:', err);
@@ -5999,7 +8758,209 @@ app.get('/api/dashboard/records', requireRoles('admin', 'vendedor'), async (req:
   }
 });
 
-app.get('/api/dashboard/report', requireRoles('admin'), async (req: Request, res: Response) => {
+// Unified initial load endpoint for Admin / Vendor Dashboard to replace ~10 separate HTTP calls on mount
+app.get('/api/dashboard/bootstrap', authMiddleware, async (req: AuthRequest, res: Response) => {
+  try {
+    await Promise.all([
+      ensureUserWhatsappAccessColumn(),
+      ensurePagoMovilVerifiedSourceColumn(),
+    ]);
+    const user = req.user!;
+    const isAdmin = user.role === 'admin';
+    const mondayStr = getVeMondayStr();
+    const mondayStartUtc = getVeStartAndEndUtc(mondayStr).startUtc;
+    const pendingStatuses = ['pendiente', 'en_camino', 'sin_pagar'];
+
+    const orderWhere: any = {
+      is_quote: false,
+      OR: [
+        { status: { in: pendingStatuses } },
+        { created_at: { gte: mondayStartUtc } },
+        { scheduled_for: { gte: mondayStr } },
+      ],
+    };
+
+    const ve = getVeDateTimeParts();
+    const targetDateStr = `${ve.year}-${String(ve.month).padStart(2, '0')}-${String(ve.day).padStart(2, '0')}`;
+    const startOfDay = new Date(`${targetDateStr}T00:00:00-04:00`);
+    const endOfDay = new Date(`${targetDateStr}T23:59:59.999-04:00`);
+    const pmWhere = { created_at: { gte: startOfDay, lte: endOfDay } };
+
+    const [
+      rawOrders,
+      allUsers,
+      flavorsList,
+      settings,
+      records,
+      notificationsList,
+      pmNotifications,
+      pmUnverifiedCount,
+    ] = await Promise.all([
+      prisma.order.findMany({
+        where: orderWhere,
+        include: { items: true },
+        orderBy: { created_at: 'desc' },
+        take: 350,
+      }),
+      prisma.user.findMany({ orderBy: { created_at: 'asc' } }),
+      prisma.flavor.findMany({
+        orderBy: [{ sort_order: 'asc' }, { name: 'asc' }],
+      }),
+      getLightAppSettings(),
+      isAdmin ? computeDashboardRecords() : Promise.resolve(null),
+      prisma.notification.findMany({
+        where: { user_id: user.user_id },
+        orderBy: { created_at: 'desc' },
+        take: 40,
+      }),
+      prisma.pagoMovilNotification.findMany({
+        where: pmWhere,
+        orderBy: [{ created_at: 'desc' }],
+      }),
+      prisma.pagoMovilNotification.count({
+        where: { ...pmWhere, verified: false },
+      }),
+    ]);
+
+    const photoMap = new Map<string, string | null>();
+    allUsers.forEach((u) => {
+      if (u.role === 'delivery') {
+        photoMap.set(u.id, u.photo_data_url || null);
+      }
+    });
+
+    refreshFlavorCanonicalCache(
+      flavorsList,
+      cachedSalesWebConfigMemory?.data && typeof cachedSalesWebConfigMemory.data === 'object'
+        ? cachedSalesWebConfigMemory.data
+        : undefined
+    );
+
+    let orders = rawOrders.map((o) => {
+      const formatted = formatOrder(o);
+      return {
+        ...formatted,
+        delivery_photo_url: formatted.delivery_id ? photoMap.get(formatted.delivery_id) || null : null,
+      };
+    });
+
+    orders = await enrichSinPagarOrdersWithMatchedCustomers(orders);
+
+    const fiveMinutesAgoMs = Date.now() - 5 * 60 * 1000;
+    const delivery_locations = allUsers
+      .filter(
+        (u) =>
+          u.location_lat !== null &&
+          u.location_lng !== null &&
+          u.location_updated_at &&
+          u.location_updated_at.getTime() >= fiveMinutesAgoMs
+      )
+      .map((u) => {
+        const memLoc = activeDriverLocations.get(u.id);
+        const dbTime = u.location_updated_at ? u.location_updated_at.getTime() : 0;
+        const memTime = memLoc?.updated_at ? new Date(memLoc.updated_at).getTime() : 0;
+        const useMem = memLoc && memTime > dbTime;
+        return {
+          delivery_id: u.id,
+          driver_id: u.id,
+          name: u.name || u.username,
+          username: u.username,
+          photo_url: u.photo_data_url || null,
+          color: u.color || null,
+          lat: useMem ? memLoc.lat : u.location_lat!,
+          lng: useMem ? memLoc.lng : u.location_lng!,
+          speed: useMem ? memLoc.speed : 0,
+          bearing: useMem ? memLoc.heading : 0,
+          updated_at: useMem
+            ? memLoc.updated_at
+            : u.location_updated_at
+            ? u.location_updated_at.toISOString()
+            : new Date().toISOString(),
+        };
+      });
+
+    const visibleUsers = (isAdmin ? allUsers : allUsers.filter((u) => u.role === 'delivery')).map((u) => {
+      const formatted = formatUser(u);
+      const { password_hash, ...rest } = formatted;
+      return rest;
+    });
+
+    const currentMinutes = ve.hour * 60 + ve.minute;
+    const autoSchedule = settings?.tracking_auto_schedule ?? true;
+    const autoStart = settings?.tracking_auto_start || '10:00';
+    const autoEnd = settings?.tracking_auto_end || '19:15';
+    const [startH, startM] = autoStart.split(':').map((n: string) => parseInt(n, 10));
+    const [endH, endM] = autoEnd.split(':').map((n: string) => parseInt(n, 10));
+    const startMinutes = (isNaN(startH) ? 10 : startH) * 60 + (isNaN(startM) ? 0 : startM);
+    const endMinutes = (isNaN(endH) ? 19 : endH) * 60 + (isNaN(endM) ? 15 : endM);
+    const isInSchedule = currentMinutes >= startMinutes && currentMinutes < endMinutes;
+
+    const formattedSettings = settings
+      ? {
+          key: settings.key,
+          exchange_rate_ves: settings.exchange_rate_ves ?? 36.5,
+          delivery_driver_pct: settings.delivery_driver_pct ?? 85.0,
+          central_point_url: settings.central_point_url,
+          central_point_lat: settings.central_point_lat,
+          central_point_lng: settings.central_point_lng,
+          logo_url: settings.logo_url || '/logo.svg',
+          favicon_url: settings.favicon_url || '/isotipo.webp',
+          font_family: settings.font_family || 'Playfair Display',
+          primary_color: settings.primary_color || '#501122',
+          secondary_color: settings.secondary_color || '#FBF7F0',
+          app_title: settings.app_title || "Lubo's Tiramisú",
+          app_subtitle: settings.app_subtitle || 'Gestión y Logística',
+          tracking_enabled: settings.tracking_enabled ?? true,
+          tracking_auto_schedule: autoSchedule,
+          tracking_auto_start: autoStart,
+          tracking_auto_end: autoEnd,
+          tracking_in_schedule: isInSchedule,
+          ve_current_time: ve.timeStr,
+          updated_at: settings.updated_at ? settings.updated_at.toISOString() : undefined,
+        }
+      : {
+          exchange_rate_ves: 36.5,
+          delivery_driver_pct: 85.0,
+          logo_url: '/logo.svg',
+          favicon_url: '/isotipo.webp',
+          font_family: 'Playfair Display',
+          primary_color: '#501122',
+          secondary_color: '#FBF7F0',
+          app_title: "Lubo's Tiramisú",
+          app_subtitle: 'Gestión y Logística',
+          tracking_enabled: true,
+          tracking_auto_schedule: true,
+          tracking_auto_start: '10:00',
+          tracking_auto_end: '19:15',
+          tracking_in_schedule: isInSchedule,
+          ve_current_time: ve.timeStr,
+        };
+
+    const bank_logos =
+      settings?.bank_logos && typeof settings.bank_logos === 'object' ? settings.bank_logos : {};
+
+    res.json({
+      orders,
+      delivery_locations,
+      flavors: flavorsList.map(formatFlavor),
+      users: visibleUsers,
+      settings: formattedSettings,
+      records: isAdmin ? records : null,
+      notifications: notificationsList.map(formatNotification),
+      pagomovil: {
+        notifications: pmNotifications,
+        unverified_count: pmUnverifiedCount,
+        status: getStoredPagoMovilStatus(),
+      },
+      bank_logos,
+    });
+  } catch (err: any) {
+    console.error('Error in /api/dashboard/bootstrap:', err);
+    res.status(500).json({ detail: 'Error al cargar datos iniciales' });
+  }
+});
+
+app.get('/api/dashboard/report', requireRoles('admin', 'operador', 'vendedor'), async (req: Request, res: Response) => {
   try {
     const { preset = 'today', date_from, date_to, status } = req.query as Record<string, string>;
 
@@ -6009,7 +8970,15 @@ app.get('/api/dashboard/report', requireRoles('admin'), async (req: Request, res
     let startDateStr = '';
     let endDateStr = '';
 
-    if (preset === 'today') {
+    if (preset === 'custom' || date_from || date_to) {
+      startDateStr = (date_from || date_to || todayStr).trim();
+      endDateStr = (date_to || date_from || todayStr).trim();
+      if (startDateStr && endDateStr && startDateStr > endDateStr) {
+        const tmp = startDateStr;
+        startDateStr = endDateStr;
+        endDateStr = tmp;
+      }
+    } else if (preset === 'today') {
       startDateStr = todayStr;
       endDateStr = todayStr;
     } else if (preset === 'yesterday') {
@@ -6043,9 +9012,6 @@ app.get('/api/dashboard/report', requireRoles('admin'), async (req: Request, res
       const lastDayNum = new Date(Date.UTC(prevYear, prevMonth, 0)).getUTCDate();
       startDateStr = `${pStr}-01`;
       endDateStr = `${pStr}-${String(lastDayNum).padStart(2, '0')}`;
-    } else if (preset === 'custom' || date_from || date_to) {
-      if (date_from) startDateStr = date_from;
-      if (date_to) endDateStr = date_to;
     }
 
     const statusFilterList = status && status !== 'all' ? status.split(',') : null;
@@ -6069,16 +9035,18 @@ app.get('/api/dashboard/report', requireRoles('admin'), async (req: Request, res
     }
     if (statusFilterList) {
       whereReport.status = { in: statusFilterList };
+    } else {
+      whereReport.status = { notIn: ['sin_pagar', 'cotizacion'] };
     }
 
-    const [filteredOrders, allHistoricalOrders, dbDrivers] = await Promise.all([
+    const [filteredOrders, allHistoricalOrders, dbDrivers, dbFlavors, salesWebConfig] = await Promise.all([
       prisma.order.findMany({
         where: whereReport,
         include: { items: true },
         orderBy: { created_at: 'asc' },
       }),
       prisma.order.findMany({
-        where: { status: { not: 'cancelado' }, is_quote: false },
+        where: { status: { notIn: ['cancelado', 'sin_pagar', 'cotizacion'] }, is_quote: false },
         select: { id: true, created_at: true, customer_id: true, customer_phone: true, customer_name: true, order_type: true },
         orderBy: { created_at: 'asc' },
       }),
@@ -6086,10 +9054,17 @@ app.get('/api/dashboard/report', requireRoles('admin'), async (req: Request, res
         where: { role: { in: ['repartidor', 'delivery'] } },
         select: { id: true, name: true }
       }),
+      prisma.flavor.findMany({
+        orderBy: { sort_order: 'asc' },
+        select: { id: true, name: true, available: true, sort_order: true }
+      }),
+      getPersistedSalesWebConfig(),
     ]);
 
+    refreshFlavorCanonicalCache(dbFlavors, salesWebConfig);
+
     const total_orders = filteredOrders.length;
-    const paidOrders = filteredOrders.filter((o) => o.status !== 'cancelado');
+    const paidOrders = filteredOrders.filter((o) => o.status !== 'cancelado' && o.status !== 'sin_pagar' && o.status !== 'cotizacion');
     const cancelledOrders = filteredOrders.filter((o) => o.status === 'cancelado');
     const total_delivered = paidOrders.length;
     const total_cancelled = cancelledOrders.length;
@@ -6195,16 +9170,21 @@ app.get('/api/dashboard/report', requireRoles('admin'), async (req: Request, res
     const pct_4_plus_orders = agenda_customers > 0 ? Math.round((customers_4_plus_orders / agenda_customers) * 100) : 0;
 
     // Daily Chart
-    const dailyMap = new Map<string, { revenue: number; orders: number }>();
+    const dailyMap = new Map<string, { revenue: number; product_revenue: number; delivery_revenue: number; orders: number }>();
     paidOrders.forEach((o) => {
       const dStr = getVeDateStr(o.created_at);
-      const cur = dailyMap.get(dStr) || { revenue: 0, orders: 0 };
-      cur.revenue += o.total_usd || 0;
+      const cur = dailyMap.get(dStr) || { revenue: 0, product_revenue: 0, delivery_revenue: 0, orders: 0 };
+      const orderTotal = o.total_usd || 0;
+      const orderDel = o.delivery_fee || 0;
+      const orderProd = Math.max(0, orderTotal - orderDel);
+      cur.revenue += orderTotal;
+      cur.product_revenue += orderProd;
+      cur.delivery_revenue += orderDel;
       cur.orders += 1;
       dailyMap.set(dStr, cur);
     });
 
-    const daily_chart: Array<{ date: string; revenue: number; orders: number }> = [];
+    const daily_chart: Array<{ date: string; revenue: number; product_revenue: number; delivery_revenue: number; orders: number }> = [];
     const validStart = startDateStr && !isNaN(new Date(`${startDateStr}T00:00:00.000Z`).getTime());
     const validEnd = endDateStr && !isNaN(new Date(`${endDateStr}T00:00:00.000Z`).getTime());
     if (validStart && validEnd) {
@@ -6212,10 +9192,12 @@ app.get('/api/dashboard/report', requireRoles('admin'), async (req: Request, res
       const endDate = new Date(`${endDateStr}T00:00:00.000Z`);
       while (curDate <= endDate) {
         const dStr = curDate.toISOString().substring(0, 10);
-        const entry = dailyMap.get(dStr) || { revenue: 0, orders: 0 };
+        const entry = dailyMap.get(dStr) || { revenue: 0, product_revenue: 0, delivery_revenue: 0, orders: 0 };
         daily_chart.push({
           date: dStr,
           revenue: Math.round(entry.revenue * 100) / 100,
+          product_revenue: Math.round(entry.product_revenue * 100) / 100,
+          delivery_revenue: Math.round(entry.delivery_revenue * 100) / 100,
           orders: entry.orders,
         });
         curDate.setDate(curDate.getDate() + 1);
@@ -6227,6 +9209,8 @@ app.get('/api/dashboard/report', requireRoles('admin'), async (req: Request, res
         daily_chart.push({
           date: dStr,
           revenue: Math.round(entry.revenue * 100) / 100,
+          product_revenue: Math.round(entry.product_revenue * 100) / 100,
+          delivery_revenue: Math.round(entry.delivery_revenue * 100) / 100,
           orders: entry.orders,
         });
       });
@@ -6281,17 +9265,26 @@ app.get('/api/dashboard/report', requireRoles('admin'), async (req: Request, res
       };
     });
 
-    // Top Flavors
+    // Top Flavors & Daily Flavor Rotation
     const flavorStatsMap = new Map<string, { quantity: number; revenue: number }>();
+    const dailyFlavorMap = new Map<string, Map<string, number>>();
     let totalFlavorQty = 0;
     paidOrders.forEach((o) => {
+      const dStr = getVeDateStr(o.created_at);
+      let dayFMap = dailyFlavorMap.get(dStr);
+      if (!dayFMap) {
+        dayFMap = new Map<string, number>();
+        dailyFlavorMap.set(dStr, dayFMap);
+      }
       o.items.forEach((it) => {
-        const name = it.flavor_name || 'Sin sabor';
+        const name = resolveInternalFlavorName(it.flavor_id, it.flavor_name, dbFlavors, salesWebConfig);
+        const qty = it.quantity || 0;
         const cur = flavorStatsMap.get(name) || { quantity: 0, revenue: 0 };
-        cur.quantity += it.quantity;
-        cur.revenue += it.quantity * it.price_usd;
-        totalFlavorQty += it.quantity;
+        cur.quantity += qty;
+        cur.revenue += qty * it.price_usd;
+        totalFlavorQty += qty;
         flavorStatsMap.set(name, cur);
+        dayFMap!.set(name, (dayFMap!.get(name) || 0) + qty);
       });
     });
 
@@ -6307,6 +9300,62 @@ app.get('/api/dashboard/report', requireRoles('admin'), async (req: Request, res
       .sort((a, b) => b.quantity - a.quantity)
       .slice(0, 10);
 
+    // Build Flavor Rotation Series & Daily Line Chart Data (matching exact colors from top_flavors)
+    const topFlavorColorMap = new Map<string, string>();
+    top_flavors.forEach((f) => {
+      if (f.name) topFlavorColorMap.set(f.name.trim(), f.color);
+    });
+
+    const allFlavorNamesSet = new Set<string>();
+    // Put top_flavors first so order & colors match "Sabores Más Vendidos"
+    top_flavors.forEach((f) => {
+      if (f.name && f.name.trim()) allFlavorNamesSet.add(f.name.trim());
+    });
+    dbFlavors.forEach((f) => {
+      if (f.name && f.name.trim()) allFlavorNamesSet.add(f.name.trim());
+    });
+
+    const usedColors = new Set<string>(Array.from(topFlavorColorMap.values()));
+    let fallbackIdx = 0;
+
+    const flavor_rotation_series = Array.from(allFlavorNamesSet)
+      .map((name) => {
+        let assignedColor = topFlavorColorMap.get(name);
+        if (!assignedColor) {
+          const unused = flavorColors.find((c) => !usedColors.has(c));
+          assignedColor = unused || flavorColors[fallbackIdx % flavorColors.length];
+          usedColors.add(assignedColor);
+          fallbackIdx++;
+        }
+        return {
+          key: name,
+          name,
+          color: assignedColor,
+          total_qty: flavorStatsMap.get(name)?.quantity || 0,
+        };
+      })
+      .sort((a, b) => b.total_qty - a.total_qty);
+
+    // Build the date list for rotation chart (if 'this_week' on a Monday has 1 day, expand to the 7 days of the week)
+    let rotationDates = daily_chart.map((d) => d.date);
+    if (preset === 'this_week' && rotationDates.length === 1 && startDateStr) {
+      const [y, m, d] = startDateStr.split('-').map(Number);
+      rotationDates = [];
+      for (let i = 0; i < 7; i++) {
+        const dt = new Date(Date.UTC(y, m - 1, d + i, 12, 0, 0));
+        rotationDates.push(`${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, '0')}-${String(dt.getUTCDate()).padStart(2, '0')}`);
+      }
+    }
+
+    const flavor_rotation_chart = rotationDates.map((dStr) => {
+      const dayFMap = dailyFlavorMap.get(dStr);
+      const point: Record<string, any> = { date: dStr };
+      flavor_rotation_series.forEach((s) => {
+        point[s.key] = dayFMap ? (dayFMap.get(s.name) || 0) : 0;
+      });
+      return point;
+    });
+
     // Top Combinations (5 most common + "Otras combinaciones")
     const combinationStatsMap = new Map<string, { combination: string; items: Array<{ name: string; quantity: number }>; count: number; revenue: number }>();
     let totalOrdersWithItems = 0;
@@ -6315,7 +9364,7 @@ app.get('/api/dashboard/report', requireRoles('admin'), async (req: Request, res
       if (!o.items || o.items.length === 0) return;
       const itemGroupMap = new Map<string, number>();
       o.items.forEach((it) => {
-        const fName = (it.flavor_name || 'Sin sabor').trim();
+        const fName = resolveInternalFlavorName(it.flavor_id, it.flavor_name, dbFlavors, salesWebConfig);
         itemGroupMap.set(fName, (itemGroupMap.get(fName) || 0) + (it.quantity || 1));
       });
 
@@ -6508,6 +9557,37 @@ app.get('/api/dashboard/report', requireRoles('admin'), async (req: Request, res
       vip_customers_count: customers_3_orders + customers_4_plus_orders,
     };
 
+    const page_visits = await getPageVisitsStats(startDateStr, endDateStr);
+
+    // Pedidos hechos en la web durante este período
+    const webWhere: any = {
+      is_quote: false,
+      OR: [
+        { created_by: 'public_online' },
+        { order_number: { startsWith: 'WEB-' } },
+        { quote_description: { contains: 'ONLINE_ORDER' } },
+        { notes: { contains: '[PEDIDO EN LÍNEA' } },
+      ],
+    };
+    if (periodStartUtc || periodEndUtc) {
+      webWhere.created_at = {};
+      if (periodStartUtc) webWhere.created_at.gte = periodStartUtc;
+      if (periodEndUtc) webWhere.created_at.lte = periodEndUtc;
+    }
+    const allWebOrdersInPeriod = await prisma.order.findMany({
+      where: webWhere,
+      select: { id: true, status: true, total_usd: true },
+    });
+    const web_orders_count = allWebOrdersInPeriod.length;
+    const web_orders_revenue = Math.round(
+      allWebOrdersInPeriod
+        .filter((o) => o.status !== 'cancelado')
+        .reduce((sum, o) => sum + (o.total_usd || 0), 0) * 100
+    ) / 100;
+
+    (page_visits as any).web_orders = web_orders_count;
+    (page_visits as any).web_orders_revenue = web_orders_revenue;
+
     res.json({
       summary: {
         total_revenue,
@@ -6542,9 +9622,19 @@ app.get('/api/dashboard/report', requireRoles('admin'), async (req: Request, res
         pickup_revenue,
         tienda_revenue,
         delivery_orders_revenue,
+        sales_visits: page_visits.sales_visits,
+        tracking_visits: page_visits.tracking_visits,
+        total_page_visits: page_visits.total_visits,
+        cart_started: page_visits.cart_started || 0,
+        payment_reached: page_visits.payment_reached || 0,
+        web_orders_count,
+        web_orders_revenue,
       },
+      page_visits,
       peak_hour,
       daily_chart,
+      flavor_rotation_series,
+      flavor_rotation_chart,
       peak_hours,
       status_breakdown,
       top_flavors,
@@ -7134,8 +10224,8 @@ export const handleTraccarPing = async (req: Request, res: Response) => {
             shouldWriteToDb = false;
           }
         } else if (!isCurrentlyInStore) {
-          // On the road: skip DB write if driver moved < 6m and stationary, unless 15s have passed
-          if (distMoved < 6 && speed < 1.5 && timeSinceDb < 15000) {
+          // On the road: write every movement >= 2m immediately; only skip if completely stationary (< 2m) within 5s
+          if (distMoved < 2 && speed < 1.0 && timeSinceDb < 5000) {
             shouldWriteToDb = false;
           }
         }
@@ -7174,14 +10264,13 @@ export const handleTraccarPing = async (req: Request, res: Response) => {
 
       activeDriverLocations.set(driver.id, locData);
 
-      // Broadcast real-time location update to all connected clients
+      // Broadcast real-time location update to all connected clients (lightweight payload without 17KB base64 photo)
       broadcastEvent('location_update', {
         driver_id: driver.id,
         delivery_id: driver.id,
         name: driver.name || driver.username || 'Repartidor',
         username: driver.username,
         color: driver.color || null,
-        photo_url: driver.photo_data_url || null,
         lat,
         lng,
         speed,
@@ -7192,8 +10281,6 @@ export const handleTraccarPing = async (req: Request, res: Response) => {
         accuracy: !isNaN(accuracy) ? accuracy : null,
         updated_at: recordTime.toISOString(),
       });
-
-      broadcastEvent('driver_location_changed', locData);
     } else {
       console.warn(`[TRACCAR GPS] Received location for unknown deviceId: "${rawDeviceId}". Please register this driver in users or specify their username in Traccar Client.`);
     }
@@ -7216,25 +10303,46 @@ app.all('/api/location/ping', handleTraccarPing);
 
 app.get('/api/delivery/locations', requireRoles('admin', 'vendedor', 'delivery'), async (req: Request, res: Response) => {
   try {
-    const fifteenMinutesAgo = new Date(Date.now() - 15 * 60 * 1000);
+    const isLite = req.query.lite === '1' || req.query.lite === 'true';
+    const fiveMinutesAgo = new Date(Date.now() - 5 * 60 * 1000);
     const active = await prisma.user.findMany({
       where: {
         location_lat: { not: null },
         location_lng: { not: null },
-        location_updated_at: { gte: fifteenMinutesAgo },
+        location_updated_at: { gte: fiveMinutesAgo },
+      },
+      select: {
+        id: true,
+        name: true,
+        username: true,
+        color: true,
+        photo_data_url: !isLite,
+        location_lat: true,
+        location_lng: true,
+        location_updated_at: true,
       },
     });
-    const result = active.map((u) => ({
-      delivery_id: u.id,
-      driver_id: u.id,
-      name: u.name || u.username,
-      username: u.username,
-      photo_url: u.photo_data_url || null,
-      color: u.color || null,
-      lat: u.location_lat!,
-      lng: u.location_lng!,
-      updated_at: u.location_updated_at ? u.location_updated_at.toISOString() : new Date().toISOString(),
-    }));
+    const result = active.map((u: any) => {
+      const memLoc = activeDriverLocations.get(u.id);
+      const dbTime = u.location_updated_at ? u.location_updated_at.getTime() : 0;
+      const memTime = memLoc?.updated_at ? new Date(memLoc.updated_at).getTime() : 0;
+      const useMem = memLoc && memTime > dbTime;
+      return {
+        delivery_id: u.id,
+        driver_id: u.id,
+        name: u.name || u.username,
+        username: u.username,
+        photo_url: isLite ? undefined : (u.photo_data_url || null),
+        color: u.color || null,
+        lat: useMem ? memLoc.lat : u.location_lat!,
+        lng: useMem ? memLoc.lng : u.location_lng!,
+        speed: useMem ? memLoc.speed : 0,
+        bearing: useMem ? memLoc.heading : 0,
+        updated_at: useMem
+          ? memLoc.updated_at
+          : (u.location_updated_at ? u.location_updated_at.toISOString() : new Date().toISOString()),
+      };
+    });
     res.json(result);
   } catch (err: any) {
     console.error('Error getting delivery locations:', err);
@@ -7279,60 +10387,144 @@ app.get('/api/delivery-room/data', async (req: Request, res: Response) => {
       return res.status(401).json({ detail: 'No autorizado para acceder a Sala de Entregas' });
     }
 
+    const onlyLocations = req.query.only_locations === '1' || req.query.only_locations === 'true';
+    const isLite = onlyLocations || req.query.lite === '1' || req.query.lite === 'true';
+
+    const fiveMinutesAgo = new Date(Date.now() - 5 * 60 * 1000);
+    const activeDrivers = await prisma.user.findMany({
+      where: {
+        location_lat: { not: null },
+        location_lng: { not: null },
+        location_updated_at: { gte: fiveMinutesAgo },
+      },
+      select: {
+        id: true,
+        name: true,
+        username: true,
+        color: true,
+        photo_data_url: !isLite,
+        location_lat: true,
+        location_lng: true,
+        location_updated_at: true,
+      },
+    });
+    const deliveryLocations = activeDrivers.map((u: any) => {
+      const memLoc = activeDriverLocations.get(u.id);
+      const dbTime = u.location_updated_at ? u.location_updated_at.getTime() : 0;
+      const memTime = memLoc?.updated_at ? new Date(memLoc.updated_at).getTime() : 0;
+      const useMem = memLoc && memTime > dbTime;
+      return {
+        delivery_id: u.id,
+        driver_id: u.id,
+        name: u.name || u.username,
+        username: u.username,
+        photo_url: isLite ? undefined : (u.photo_data_url || null),
+        color: u.color || null,
+        lat: useMem ? memLoc.lat : u.location_lat!,
+        lng: useMem ? memLoc.lng : u.location_lng!,
+        speed: useMem ? memLoc.speed : 0,
+        bearing: useMem ? memLoc.heading : 0,
+        updated_at: useMem
+          ? memLoc.updated_at
+          : (u.location_updated_at ? u.location_updated_at.toISOString() : new Date().toISOString()),
+      };
+    });
+
+    // Ultra-lightweight mode: return driver coordinates + cached tracking_enabled flag + lightweight orders signature
+    const twoDaysAgo = new Date(Date.now() - 48 * 60 * 60 * 1000);
+    if (onlyLocations) {
+      const [trackingEnabled, orderAggr] = await Promise.all([
+        getCachedTrackingEnabled(),
+        prisma.order.aggregate({
+          where: {
+            is_quote: false,
+            order_type: 'delivery',
+            OR: [
+              { status: { in: ['en_camino', 'pendiente', 'en_preparacion', 'listo'] } },
+              { status: 'entregado', created_at: { gte: twoDaysAgo } },
+            ],
+          },
+          _count: { id: true },
+          _max: { updated_at: true, created_at: true, delivered_at: true },
+        }),
+      ]);
+      const ordersSignature = `${orderAggr._count.id}:${orderAggr._max.updated_at?.getTime() || 0}:${orderAggr._max.created_at?.getTime() || 0}:${orderAggr._max.delivered_at?.getTime() || 0}`;
+      return res.json({
+        onlyLocations: true,
+        deliveryLocations,
+        tracking_enabled: trackingEnabled,
+        orders_signature: ordersSignature,
+        serverTime: new Date().toISOString(),
+      });
+    }
+
     const orders = await prisma.order.findMany({
       where: {
         is_quote: false,
         order_type: 'delivery',
-        status: { in: ['en_camino', 'pendiente', 'en_preparacion', 'listo', 'sin_pagar'] },
+        status: { in: ['en_camino', 'pendiente', 'en_preparacion', 'listo', 'entregado'] },
       },
       include: { items: true },
       orderBy: [{ created_at: 'desc' }],
       take: 200,
     });
 
+    const sigOrders = orders.filter((o: any) =>
+      ['en_camino', 'pendiente', 'en_preparacion', 'listo'].includes(o.status) || o.created_at >= twoDaysAgo
+    );
+    const recentTodayCount = sigOrders.length;
+    let maxUpdatedMs = 0;
+    let maxCreatedMs = 0;
+    let maxDeliveredMs = 0;
+    for (const o of sigOrders as any[]) {
+      const uMs = o.updated_at ? new Date(o.updated_at).getTime() : 0;
+      const cMs = o.created_at ? new Date(o.created_at).getTime() : 0;
+      const dMs = o.delivered_at ? new Date(o.delivered_at).getTime() : 0;
+      if (uMs > maxUpdatedMs) maxUpdatedMs = uMs;
+      if (cMs > maxCreatedMs) maxCreatedMs = cMs;
+      if (dMs > maxDeliveredMs) maxDeliveredMs = dMs;
+    }
+    const ordersSignature = `${recentTodayCount}:${maxUpdatedMs}:${maxCreatedMs}:${maxDeliveredMs}`;
+
     const formattedOrders = orders.map(formatOrder);
 
     const deliveries = await prisma.user.findMany({
       where: { role: 'delivery' },
-      select: { id: true, photo_data_url: true, color: true, name: true }
+      select: { id: true, photo_data_url: !isLite, color: true, name: true }
     });
     const photoMap = new Map<string, string | null>();
     const colorMap = new Map<string, string | null>();
-    deliveries.forEach((u) => {
-      photoMap.set(u.id, u.photo_data_url || null);
+    deliveries.forEach((u: any) => {
+      if (!isLite) {
+        photoMap.set(u.id, u.photo_data_url || null);
+      }
       colorMap.set(u.id, u.color || null);
     });
 
     const ordersWithDriverInfo = formattedOrders.map((o) => ({
       ...o,
-      delivery_photo_url: o.delivery_id ? photoMap.get(o.delivery_id) || null : null,
+      delivery_photo_url: !isLite && o.delivery_id ? photoMap.get(o.delivery_id) || null : undefined,
       delivery_color: o.delivery_id ? colorMap.get(o.delivery_id) || null : null,
     }));
 
-    const fifteenMinutesAgo = new Date(Date.now() - 15 * 60 * 1000);
-    const activeDrivers = await prisma.user.findMany({
-      where: {
-        location_lat: { not: null },
-        location_lng: { not: null },
-        location_updated_at: { gte: fifteenMinutesAgo },
+    const settings = await prisma.appSettings.findUnique({
+      where: { key: 'app_settings' },
+      select: {
+        key: true,
+        exchange_rate_ves: true,
+        delivery_driver_pct: true,
+        central_point_lat: true,
+        central_point_lng: true,
+        tracking_enabled: true,
+        tracking_auto_schedule: true,
+        tracking_auto_start: true,
+        tracking_auto_end: true,
       },
     });
-    const deliveryLocations = activeDrivers.map((u) => ({
-      delivery_id: u.id,
-      driver_id: u.id,
-      name: u.name || u.username,
-      username: u.username,
-      photo_url: u.photo_data_url || null,
-      color: u.color || null,
-      lat: u.location_lat!,
-      lng: u.location_lng!,
-      updated_at: u.location_updated_at ? u.location_updated_at.toISOString() : new Date().toISOString(),
-    }));
-
-    const settings = await prisma.appSettings.findUnique({ where: { key: 'app_settings' } });
 
     return res.json({
       orders: ordersWithDriverInfo,
+      orders_signature: ordersSignature,
       deliveryLocations,
       settings: settings || {},
       centralPoint: (settings?.central_point_lat && settings?.central_point_lng)
@@ -7351,53 +10543,160 @@ app.get('/api/delivery/stats', requireRoles('delivery'), async (req: AuthRequest
     const user = req.user!;
     const pct = await getDeliveryDriverPct();
     const factor = pct / 100;
-    const delivered = await prisma.order.findMany({
-      where: { delivery_id: user.user_id, status: 'entregado' },
-    });
+    const [delivered, pendingCount] = await Promise.all([
+      prisma.order.findMany({
+        where: { delivery_id: user.user_id, status: 'entregado' },
+        include: { items: true },
+        orderBy: { created_at: 'desc' },
+      }),
+      prisma.order.count({
+        where: { delivery_id: user.user_id, status: { in: ['pendiente', 'en_camino'] } },
+      }),
+    ]);
 
     const todayStr = getVeTodayStr();
     const thisMonthStr = todayStr.substring(0, 7);
 
-    // Last 7 days dates in YYYY-MM-DD
+    // Previous month prefix (YYYY-MM)
+    const [tYear, tMonth] = thisMonthStr.split('-').map(Number);
+    const prevMonthNum = tMonth === 1 ? 12 : tMonth - 1;
+    const prevYearNum = tMonth === 1 ? tYear - 1 : tYear;
+    const lastMonthStr = `${prevYearNum}-${String(prevMonthNum).padStart(2, '0')}`;
+    const lastMonthDaysCount = new Date(Date.UTC(prevYearNum, prevMonthNum, 0)).getUTCDate();
+    const lastMonthStartStr = `${lastMonthStr}-01`;
+    const lastMonthEndStr = `${lastMonthStr}-${String(lastMonthDaysCount).padStart(2, '0')}`;
+
+    // Helper to format Date UTC to YYYY-MM-DD
+    const fmtUtcYmd = (d: Date) => {
+      const y = d.getUTCFullYear();
+      const m = String(d.getUTCMonth() + 1).padStart(2, '0');
+      const day = String(d.getUTCDate()).padStart(2, '0');
+      return `${y}-${m}-${day}`;
+    };
+
+    // Last 7 rolling days
     const last7Days: string[] = [];
     const [cy, cm, cd] = todayStr.split('-').map(Number);
     const baseUtc = new Date(Date.UTC(cy, cm - 1, cd, 12, 0, 0));
     for (let i = 6; i >= 0; i--) {
       const d = new Date(baseUtc.getTime() - i * 24 * 60 * 60 * 1000);
-      const y = d.getUTCFullYear();
-      const m = String(d.getUTCMonth() + 1).padStart(2, '0');
-      const day = String(d.getUTCDate()).padStart(2, '0');
-      last7Days.push(`${y}-${m}-${day}`);
+      last7Days.push(fmtUtcYmd(d));
     }
+
+    // This week (Monday to Sunday in Venezuela time)
+    const thisMonStr = getVeMondayStr();
+    const [monY, monM, monD] = thisMonStr.split('-').map(Number);
+    const thisMonUtc = new Date(Date.UTC(monY, monM - 1, monD, 12, 0, 0));
+    const thisWeekDays: string[] = [];
+    for (let i = 0; i < 7; i++) {
+      const d = new Date(thisMonUtc.getTime() + i * 24 * 60 * 60 * 1000);
+      thisWeekDays.push(fmtUtcYmd(d));
+    }
+    const thisSunStr = thisWeekDays[6];
+
+    // Last week (previous Monday to previous Sunday)
+    const lastWeekDays: string[] = [];
+    for (let i = 7; i >= 1; i--) {
+      const d = new Date(thisMonUtc.getTime() - i * 24 * 60 * 60 * 1000);
+      lastWeekDays.push(fmtUtcYmd(d));
+    }
+    const lastMonStr = lastWeekDays[0];
+    const lastSunStr = lastWeekDays[6];
 
     const dailyMap = new Map<string, { date: string; count: number; revenue: number }>();
     last7Days.forEach(ds => dailyMap.set(ds, { date: ds, count: 0, revenue: 0 }));
+
+    const thisWeekMap = new Map<string, { date: string; count: number; revenue: number }>();
+    thisWeekDays.forEach(ds => thisWeekMap.set(ds, { date: ds, count: 0, revenue: 0 }));
+
+    const lastWeekMap = new Map<string, { date: string; count: number; revenue: number }>();
+    lastWeekDays.forEach(ds => lastWeekMap.set(ds, { date: ds, count: 0, revenue: 0 }));
+
+    const thisMonthDailyMap = new Map<string, { date: string; count: number; revenue: number }>();
+    const lastMonthDailyMap = new Map<string, { date: string; count: number; revenue: number }>();
 
     let todayDelivered = 0;
     let todayRevenue = 0;
     let monthDelivered = 0;
     let monthRevenue = 0;
+    let lastMonthDelivered = 0;
+    let lastMonthRevenue = 0;
     let allTimeRevenue = 0;
 
-    delivered.forEach((o) => {
+    const todayOrders: any[] = [];
+    const thisWeekOrders: any[] = [];
+    const lastWeekOrders: any[] = [];
+    const rolling7Orders: any[] = [];
+    const thisMonthOrders: any[] = [];
+    const lastMonthOrders: any[] = [];
+    const allTimeOrders: any[] = [];
+
+    delivered.forEach((o: any) => {
       const dtIso = o.delivered_at || o.updated_at || o.created_at;
       const dtStr = getVeDateStr(dtIso);
       const feeEarned = Math.round(((o.delivery_fee || 0) * factor) * 100) / 100;
 
+      const summaryOrder = {
+        id: o.id,
+        order_number: o.order_number,
+        customer_name: o.customer_name,
+        delivery_fee: feeEarned,
+        delivered_at: o.delivered_at ? o.delivered_at.toISOString() : null,
+        created_at: o.created_at ? o.created_at.toISOString() : new Date().toISOString(),
+        date_str: dtStr,
+        items: Array.isArray(o.items)
+          ? o.items.map((it: any) => ({
+              flavor_name: resolveInternalFlavorName(it.flavor_id, it.flavor_name),
+              quantity: it.quantity,
+            }))
+          : [],
+      };
+
       allTimeRevenue += feeEarned;
+      if (allTimeOrders.length < 200) {
+        allTimeOrders.push(summaryOrder);
+      }
 
       if (dtStr === todayStr) {
         todayDelivered += 1;
         todayRevenue += feeEarned;
+        todayOrders.push(summaryOrder);
       }
       if (dtStr.startsWith(thisMonthStr)) {
         monthDelivered += 1;
         monthRevenue += feeEarned;
+        thisMonthOrders.push(summaryOrder);
+        const cur = thisMonthDailyMap.get(dtStr) || { date: dtStr, count: 0, revenue: 0 };
+        cur.count += 1;
+        cur.revenue = Math.round((cur.revenue + feeEarned) * 100) / 100;
+        thisMonthDailyMap.set(dtStr, cur);
+      }
+      if (dtStr.startsWith(lastMonthStr)) {
+        lastMonthDelivered += 1;
+        lastMonthRevenue += feeEarned;
+        lastMonthOrders.push(summaryOrder);
+        const cur = lastMonthDailyMap.get(dtStr) || { date: dtStr, count: 0, revenue: 0 };
+        cur.count += 1;
+        cur.revenue = Math.round((cur.revenue + feeEarned) * 100) / 100;
+        lastMonthDailyMap.set(dtStr, cur);
       }
       if (dailyMap.has(dtStr)) {
         const item = dailyMap.get(dtStr)!;
         item.count += 1;
         item.revenue = Math.round((item.revenue + feeEarned) * 100) / 100;
+        rolling7Orders.push(summaryOrder);
+      }
+      if (thisWeekMap.has(dtStr)) {
+        const item = thisWeekMap.get(dtStr)!;
+        item.count += 1;
+        item.revenue = Math.round((item.revenue + feeEarned) * 100) / 100;
+        thisWeekOrders.push(summaryOrder);
+      }
+      if (lastWeekMap.has(dtStr)) {
+        const item = lastWeekMap.get(dtStr)!;
+        item.count += 1;
+        item.revenue = Math.round((item.revenue + feeEarned) * 100) / 100;
+        lastWeekOrders.push(summaryOrder);
       }
     });
 
@@ -7405,11 +10704,68 @@ app.get('/api/delivery/stats', requireRoles('delivery'), async (req: AuthRequest
     const weekTotalDelivered = weekDaily.reduce((s, d) => s + d.count, 0);
     const weekTotalRevenue = Math.round(weekDaily.reduce((s, d) => s + d.revenue, 0) * 100) / 100;
 
+    const thisWeekDaily = thisWeekDays.map((ds) => thisWeekMap.get(ds)!);
+    const thisWeekTotalDelivered = thisWeekDaily.reduce((s, d) => s + d.count, 0);
+    const thisWeekTotalRevenue = Math.round(thisWeekDaily.reduce((s, d) => s + d.revenue, 0) * 100) / 100;
+
+    const lastWeekDaily = lastWeekDays.map((ds) => lastWeekMap.get(ds)!);
+    const lastWeekTotalDelivered = lastWeekDaily.reduce((s, d) => s + d.count, 0);
+    const lastWeekTotalRevenue = Math.round(lastWeekDaily.reduce((s, d) => s + d.revenue, 0) * 100) / 100;
+
+    const thisMonthDaily = Array.from(thisMonthDailyMap.values()).sort((a, b) => a.date.localeCompare(b.date));
+    const lastMonthDaily = Array.from(lastMonthDailyMap.values()).sort((a, b) => a.date.localeCompare(b.date));
+
     res.json({
-      today: { delivered: todayDelivered, revenue: Math.round(todayRevenue * 100) / 100, pending: 0 },
-      week: { daily: weekDaily, total_delivered: weekTotalDelivered, total_revenue: weekTotalRevenue },
-      month: { delivered: monthDelivered, revenue: Math.round(monthRevenue * 100) / 100 },
-      all_time: { delivered: delivered.length, revenue: Math.round(allTimeRevenue * 100) / 100 },
+      today: {
+        date: todayStr,
+        delivered: todayDelivered,
+        revenue: Math.round(todayRevenue * 100) / 100,
+        pending: pendingCount,
+        orders: todayOrders,
+      },
+      this_week: {
+        start_date: thisMonStr,
+        end_date: thisSunStr,
+        daily: thisWeekDaily,
+        total_delivered: thisWeekTotalDelivered,
+        total_revenue: thisWeekTotalRevenue,
+        orders: thisWeekOrders,
+      },
+      last_week: {
+        start_date: lastMonStr,
+        end_date: lastSunStr,
+        daily: lastWeekDaily,
+        total_delivered: lastWeekTotalDelivered,
+        total_revenue: lastWeekTotalRevenue,
+        orders: lastWeekOrders,
+      },
+      week: {
+        daily: weekDaily,
+        total_delivered: weekTotalDelivered,
+        total_revenue: weekTotalRevenue,
+        orders: rolling7Orders,
+      },
+      month: {
+        month_prefix: thisMonthStr,
+        delivered: monthDelivered,
+        revenue: Math.round(monthRevenue * 100) / 100,
+        daily: thisMonthDaily,
+        orders: thisMonthOrders,
+      },
+      last_month: {
+        month_prefix: lastMonthStr,
+        start_date: lastMonthStartStr,
+        end_date: lastMonthEndStr,
+        delivered: lastMonthDelivered,
+        revenue: Math.round(lastMonthRevenue * 100) / 100,
+        daily: lastMonthDaily,
+        orders: lastMonthOrders,
+      },
+      all_time: {
+        delivered: delivered.length,
+        revenue: Math.round(allTimeRevenue * 100) / 100,
+        orders: allTimeOrders,
+      },
       driver_pct: pct,
     });
   } catch (err: any) {
@@ -7553,10 +10909,25 @@ app.delete('/api/zones/:zone_id', requireRoles('admin'), async (req: Request, re
 
 async function handleZonesCheckRequest(req: Request, res: Response) {
   try {
-    let { lat, lng, url, mode, target_time, target_date } = req.body || {};
+    let { lat, lng, url, mode, target_time, target_date, formatted_address: clientFormattedAddress, short_address: clientShortAddress } = req.body || {};
+    let resolvedUrl: string | undefined = undefined;
+    let resolvedWrittenAddress: string | undefined = clientFormattedAddress ? String(clientFormattedAddress).trim() : undefined;
+    let resolvedShortAddress: string | undefined = clientShortAddress ? String(clientShortAddress).trim() : undefined;
     if ((lat == null || lng == null) && url) {
-      const coords = parseCoordsFromUrl(url);
-      if (coords) [lat, lng] = coords;
+      const resolved = await resolveCoordsFromUrl(url);
+      if (resolved) {
+        [lat, lng] = resolved.coords;
+        resolvedUrl = resolved.expandedUrl;
+      } else if (typeof url === 'string' && url.trim().length >= 3) {
+        const textMatches = await searchPlacesByText(url.trim());
+        if (textMatches.length > 0) {
+          lat = textMatches[0].lat;
+          lng = textMatches[0].lng;
+          resolvedUrl = textMatches[0].maps_url;
+          resolvedWrittenAddress = textMatches[0].display_label;
+          resolvedShortAddress = textMatches[0].name;
+        }
+      }
     }
     if (lat == null || lng == null) {
       res.json({ matched: false, reason: 'no_coords' });
@@ -7568,41 +10939,43 @@ async function handleZonesCheckRequest(req: Request, res: Response) {
     });
     const zones = zonesRaw.map(formatDeliveryZone);
 
-    const settings = await prisma.appSettings.findUnique({ where: { key: 'app_settings' } });
+    const settings = await getLightAppSettings();
     const cpLat = settings?.central_point_lat;
     const cpLng = settings?.central_point_lng;
 
-    const response: any = { lat, lng };
+    const response: any = { lat, lng, ...(resolvedUrl && { resolved_url: resolvedUrl }) };
     let baseDeliveryCost = 1.5;
+    let routeDestAddress: string | undefined = undefined;
 
     if (cpLat != null && cpLng != null) {
-      if (mode === 'linear') {
-        const dist = Math.round(haversineKm(cpLat, cpLng, lat, lng) * 100) / 100;
-        response.distance_km = dist;
-        baseDeliveryCost = calcDeliveryCost(dist);
+      // NUNCA por ninguna razón calcular de forma lineal: obligatoriamente cálculo por ruta por carretera
+      const [dist, src, destAddr] = await roadDistanceKm(cpLat, cpLng, lat, lng, 3);
+      routeDestAddress = destAddr;
+      if ((src === 'google' || src === 'osrm') && dist >= 0) {
+        const roundedDist = Math.round(dist * 100) / 100;
+        response.distance_km = roundedDist;
+        baseDeliveryCost = calcDeliveryCost(roundedDist);
         response.base_cost_usd = baseDeliveryCost;
         response.delivery_cost_usd = baseDeliveryCost;
-        response.distance_source = 'linear';
+        response.distance_source = 'route';
       } else {
-        const [dist, src] = await roadDistanceKm(cpLat, cpLng, lat, lng);
-        if (src === 'google') {
-          const roundedDist = Math.round(dist * 100) / 100;
-          response.distance_km = roundedDist;
-          baseDeliveryCost = calcDeliveryCost(roundedDist);
-          response.base_cost_usd = baseDeliveryCost;
-          response.delivery_cost_usd = baseDeliveryCost;
-          response.distance_source = 'route';
-        } else {
-          response.route_failed = true;
-          const fallbackKm = Math.round(haversineKm(cpLat, cpLng, lat, lng) * 100) / 100;
-          response.linear_distance_km = fallbackKm;
-          baseDeliveryCost = calcDeliveryCost(fallbackKm);
-          response.linear_cost_usd = baseDeliveryCost;
-          response.base_cost_usd = baseDeliveryCost;
-          response.delivery_cost_usd = baseDeliveryCost;
-        }
+        response.route_failed = true;
+        response.distance_source = 'failed';
+        response.detail = 'No se pudo cargar la ruta por carretera. Reintentando seguidamente...';
       }
       response.central_point = { lat: cpLat, lng: cpLng };
+    }
+
+    // Resolve written address via Geocoding API (with LRU cache + fallback to Distance Matrix destination_address)
+    if (resolvedWrittenAddress) {
+      response.formatted_address = resolvedWrittenAddress;
+      response.short_address = resolvedShortAddress || buildShortAddressFromText(resolvedWrittenAddress);
+    } else {
+      const geocoded = await reverseGeocodeCoords(lat, lng, routeDestAddress);
+      if (geocoded) {
+        response.formatted_address = geocoded.formatted_address;
+        response.short_address = geocoded.short_address;
+      }
     }
 
     // Determine target datetime to evaluate time conditions (either provided target or current time)
@@ -7675,11 +11048,19 @@ async function handleZonesCheckRequest(req: Request, res: Response) {
       response.reason = 'out_of_zone';
     }
 
-    if (typeof response.delivery_cost_usd === 'number') {
+    // Todas las ubicaciones activas para delivery se cotizan sí o sí (mínimo 0.5$ de 0 a 1 km)
+    if (!response.blocked) {
+      if (typeof response.delivery_cost_usd === 'number') {
+        response.delivery_cost_usd = Math.max(0.5, Math.round(response.delivery_cost_usd * 10) / 10);
+      } else {
+        response.delivery_cost_usd = Math.max(0.5, baseDeliveryCost || 1.5);
+      }
+    } else if (typeof response.delivery_cost_usd === 'number') {
       response.delivery_cost_usd = Math.round(response.delivery_cost_usd * 10) / 10;
     }
+
     if (typeof response.base_cost_usd === 'number') {
-      response.base_cost_usd = Math.round(response.base_cost_usd * 10) / 10;
+      response.base_cost_usd = Math.max(0.5, Math.round(response.base_cost_usd * 10) / 10);
     }
     if (typeof response.linear_cost_usd === 'number') {
       response.linear_cost_usd = Math.round(response.linear_cost_usd * 10) / 10;
@@ -7695,6 +11076,48 @@ async function handleZonesCheckRequest(req: Request, res: Response) {
 app.post('/api/zones/check', requireRoles('admin', 'vendedor'), handleZonesCheckRequest);
 app.post('/api/public/zones/check', handleZonesCheckRequest);
 
+app.get('/api/public/route-polyline', async (req: Request, res: Response) => {
+  try {
+    const origLat = parseFloat(String(req.query.orig_lat || ''));
+    const origLng = parseFloat(String(req.query.orig_lng || ''));
+    const destLat = parseFloat(String(req.query.dest_lat || ''));
+    const destLng = parseFloat(String(req.query.dest_lng || ''));
+
+    if (isNaN(origLat) || isNaN(origLng) || isNaN(destLat) || isNaN(destLng)) {
+      res.status(400).json({ detail: 'Coordenadas inválidas' });
+      return;
+    }
+
+    const points = await fetchRoadRouteCoordinates(origLat, origLng, destLat, destLng);
+    res.json({ points });
+  } catch (err: any) {
+    console.error('Error fetching route polyline:', err);
+    res.status(500).json({ detail: 'Error al obtener polilínea de ruta' });
+  }
+});
+
+async function handleZonesSearchPlacesRequest(req: Request, res: Response) {
+  try {
+    const q = String(req.query.q || req.body?.q || '').trim();
+    if (q.length < 3) {
+      res.json({ results: [] });
+      return;
+    }
+    const settings = await getLightAppSettings();
+    const cpLat = settings?.central_point_lat ?? 10.2512;
+    const cpLng = settings?.central_point_lng ?? -67.6014;
+    const results = await searchPlacesByText(q, cpLat, cpLng);
+    res.json({ results });
+  } catch (err: any) {
+    console.error('Error searching places:', err);
+    res.status(500).json({ detail: 'Error al buscar ubicaciones', results: [] });
+  }
+}
+
+app.get('/api/zones/search-places', requireRoles('admin', 'vendedor', 'operador'), handleZonesSearchPlacesRequest);
+app.post('/api/zones/search-places', requireRoles('admin', 'vendedor', 'operador'), handleZonesSearchPlacesRequest);
+app.get('/api/public/zones/search-places', handleZonesSearchPlacesRequest);
+
 // ── 9. NOTIFICATIONS & PUSH ──
 
 app.get('/api/notifications', authMiddleware, async (req: AuthRequest, res: Response) => {
@@ -7703,6 +11126,7 @@ app.get('/api/notifications', authMiddleware, async (req: AuthRequest, res: Resp
     const notifs = await prisma.notification.findMany({
       where: { user_id: user.user_id },
       orderBy: { created_at: 'desc' },
+      take: 40,
     });
     res.json(notifs.map(formatNotification));
   } catch (err: any) {
@@ -7819,17 +11243,17 @@ const KNOWN_BANKS: { canonical: string; code: string; keywords: string[] }[] = [
   {
     canonical: 'Bancaribe',
     code: '0114',
-    keywords: ['bancaribe', '0114', 'banco del caribe', 'banco caribe'],
+    keywords: ['bancaribe', 'del caribe', 'caribe', '0114', 'banco del caribe', 'banco caribe'],
   },
   {
     canonical: 'Banco del Tesoro',
     code: '0163',
-    keywords: ['tesoro', '0163', 'banco del tesoro'],
+    keywords: ['tesoro', 'del tesoro', 'bdt', '0163', 'banco del tesoro'],
   },
   {
     canonical: 'Banco Bicentenario',
     code: '0175',
-    keywords: ['bicentenario', '0175', 'banco bicentenario'],
+    keywords: ['bicentenario', '0175', 'banco bicentenario', 'bco.digital d los trabajadores', 'bco digital', 'banco digital de los trabajadores', 'digital de los trabajadores'],
   },
   {
     canonical: 'Banco Activo',
@@ -7869,7 +11293,7 @@ const KNOWN_BANKS: { canonical: string; code: string; keywords: string[] }[] = [
   {
     canonical: 'Venezolano de Crédito',
     code: '0104',
-    keywords: ['venezolano de credito', 'venezolano de crédito', 'bvc', '0104'],
+    keywords: ['venezolano de credito', 'venezolano de crédito', 'banco venezolano de credito', 'banco venezolano de crédito', 'bvc', '0104'],
   },
   {
     canonical: 'Bancrecer',
@@ -7898,21 +11322,48 @@ const KNOWN_BANKS: { canonical: string; code: string; keywords: string[] }[] = [
   },
 ];
 
+function normalizeEmailText(input: string): string {
+  if (!input) return '';
+  return input
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    // Keep table rows (<tr>...</tr>) on a single line so label <td> and value <td> stay together
+    .replace(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi, (_m, rowContent) => {
+      const flatRow = String(rowContent)
+        .replace(/[\r\n]+/g, ' ')
+        .replace(/<(?:\/p|\/div|br)\b[^>]*>/gi, ' ')
+        .replace(/<(?:td|th)\b[^>]*>/gi, '\t');
+      return `${flatRow}\n`;
+    })
+    .replace(/<(?:br|\/p|\/div|\/tr|\/li|\/h[1-6])\b[^>]*>/gi, '\n')
+    .replace(/<(?:td|th)\b[^>]*>/gi, '\t')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;|&#160;/gi, ' ')
+    .replace(/&oacute;/gi, 'ó')
+    .replace(/&aacute;/gi, 'á')
+    .replace(/&eacute;/gi, 'é')
+    .replace(/&iacute;/gi, 'í')
+    .replace(/&uacute;/gi, 'ú')
+    .replace(/&ntilde;/gi, 'ñ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#(\d+);/g, (_m, dec) => String.fromCharCode(parseInt(dec, 10)))
+    .replace(/(\d)\*{2,}(\d)/g, '$1___MASK___$2')
+    .replace(/\*+/g, ' ')
+    .replace(/___MASK___/g, '***')
+    .replace(/\r\n/g, '\n')
+    .replace(/[ \t]+/g, ' ')
+    .replace(/\n\s*\n/g, '\n');
+}
+
 function detectBankFromText(text: string): string {
   if (!text) return 'Otro';
 
-  // Normalize text: replace html entities, clean whitespace & newlines
-  const clean = text
-    .replace(/&nbsp;/gi, ' ')
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/\r/g, ' ')
-    .replace(/\s+/g, ' ');
+  const normalized = normalizeEmailText(text);
 
-  const cleanLower = clean.toLowerCase();
-
-  // 1. Try to find the origin bank label specifically (handles multiline labels & table cells)
-  const originRegex = /(?:Banco\s*(?:de\s*)?Origen(?:\s+de\s+los\s+Fondos)?|Banco\s*Emisor|Entidad\s*Emisora|Banco\s*Ordenante|Banco\s*Remitente|Instituci[oó]n\s*(?:Emisora|Origen|Financiera)|Desde\s*(?:el\s*)?Banco|Banco\s*Pagador)\s*:?\s*([^.:\n\r]{2,80})/i;
-  const originMatch = clean.match(originRegex);
+  // 1. Try to find the origin bank label from text directly preserving linebreaks/tabs
+  const originRegex = /(?:Banco\s*(?:de\s*)?Origen(?:\s+de\s+los\s+Fondos)?|Banco\s*Emisor|Entidad\s*Emisora|Banco\s*Ordenante|Banco\s*Remitente|Instituci[oó]n\s*(?:Emisora|Origen|Financiera)|Desde\s*(?:el\s*)?Banco|Banco\s*Pagador)\s*:?\s*([^\n\r\t]+)/i;
+  const originMatch = normalized.match(originRegex);
 
   if (originMatch && originMatch[1]) {
     const originSegment = originMatch[1].toLowerCase().trim();
@@ -7921,10 +11372,18 @@ function detectBankFromText(text: string): string {
         return b.canonical;
       }
     }
+    if (originSegment.includes('exterior') || originSegment.includes('0115')) {
+      return 'Banco Exterior';
+    }
   }
+
+  // Normalize text: replace html entities, clean whitespace & newlines
+  const clean = normalized.replace(/\r/g, ' ').replace(/\s+/g, ' ');
+  const cleanLower = clean.toLowerCase();
 
   // 2. Search entire text against non-exterior banks
   for (const b of KNOWN_BANKS) {
+    if (b.canonical === 'Banco Exterior') continue;
     if (b.keywords.some((k) => cleanLower.includes(k))) {
       return b.canonical;
     }
@@ -8022,27 +11481,39 @@ function parsePagoMovilEmail(rawText: string, subject: string = ''): {
   transaction_date_str?: string;
   transaction_time_str?: string;
 } {
-  const combined = `${subject}\n${rawText}`.replace(/\r\n/g, '\n');
+  const combined = normalizeEmailText(`${subject}\n${rawText}`);
   const lower = combined.toLowerCase();
 
-  // 1. Detect if this is an OUTGOING payment (transferencia enviada/saliente)
-  // Email saliente de Banco Exterior dice:
+  // 1. Detect if this is an OUTGOING payment (pago móvil o transferencia enviada/saliente desde la cuenta propia)
+  // Correo saliente de Banco Exterior dice:
+  // "Te informamos que el 04/10/2026 a las 9:34:47 ha sido efectuada una transacción desde Exterior NEXO pago móvil"
   // "ha sido efectuada una Transferencia de Crédito Inmediato desde Exterior Pago Movil"
-  // "Banco Origen de los Fondos: BANCO EXTERIOR C.A."
-  // "Titular de la Cuenta Origen: LUBO GUAUDA, JHONNY"
-  // Email entrante de Banco Exterior dice:
-  // "ha recibido una Transferencia Crédito Inmediato"
-  // "Banco Origen de los Fondos: Banesco Banco Universal, C.A."
-  // "Banco Destino de los Fondos: BANCO EXTERIOR, C.A."
-  const isOutgoing = (
-    lower.includes('ha sido efectuada una transferencia') ||
-    lower.includes('desde exterior pago movil') ||
-    lower.includes('débito en su cuenta') ||
-    /banco\s*origen[^:\n\r]*:[ \t]*banco\s*exterior/i.test(combined) ||
-    /titular\s*de\s*la\s*cuenta\s*origen[^:\n\r]*:[ \t]*[^\n\r]*(?:lubo|jhonny)/i.test(combined)
-  );
+  // "Desde Número: 412***9909" / "Banco Origen de los Fondos: EXTERIOR C.A." / "Cédula o RIF del Beneficiario: ..."
+  // Correo entrante de Banco Exterior dice:
+  // "has recibido una transacción de Pago Móvil Interbancario" o "recibiste una transferencia de un tercero"
+  const lowerNoAccents = lower.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
 
-  if (isOutgoing) {
+  const isIncomingExplicit =
+    lowerNoAccents.includes('has recibido una transaccion') ||
+    lowerNoAccents.includes('recibiste una transferencia') ||
+    lowerNoAccents.includes('ha recibido una transferencia') ||
+    lowerNoAccents.includes('transferencia recibida');
+
+  const isOutgoingExplicit =
+    lowerNoAccents.includes('ha sido efectuada una transaccion') ||
+    lowerNoAccents.includes('ha sido efectuada una transferencia') ||
+    lowerNoAccents.includes('ha sido efectuado un pago') ||
+    lowerNoAccents.includes('desde exterior nexo pago movil') ||
+    lowerNoAccents.includes('desde exterior pago movil') ||
+    lowerNoAccents.includes('cedula o rif del beneficiario') ||
+    lowerNoAccents.includes('abonados en linea a la cuenta del beneficiario') ||
+    lowerNoAccents.includes('debito en su cuenta') ||
+    /desde\s*n[uú]mero\s*:?\s*0?412\*+9909/i.test(combined) ||
+    (/banco\s*origen(?:\s+de\s+los\s+fondos)?\s*:?\s*(?:banco\s*)?exterior/i.test(combined) &&
+      !/banco\s*destino(?:\s+de\s+los\s+fondos)?\s*:?\s*(?:banco\s*)?exterior/i.test(combined)) ||
+    /titular\s*de\s*la\s*cuenta\s*origen[^:\n\r]*:[ \t]*[^\n\r]*(?:lubo|jhonny)/i.test(combined);
+
+  if (isOutgoingExplicit || (!isIncomingExplicit && lowerNoAccents.includes('ha sido efectuada'))) {
     return { bank: 'Otro', amount_ves: 0, reference: '', is_outgoing: true };
   }
 
@@ -8052,9 +11523,9 @@ function parsePagoMovilEmail(rawText: string, subject: string = ''): {
   let phone = '';
   let sender_name = '';
 
-  // 2. Reference extraction (handles "Referencia: 36871976", "No. de Referencia: 73142309")
+  // 2. Reference extraction (handles "Referencia: 36871976", "No. de Referencia: 73142309", including across linebreaks)
   const refMatches = [
-    /(?:no\.?\s*de\s*referencia|nro\.?\s*de\s*referencia|referencia|ref\.?|operaci[oó]n|aprobaci[oó]n|comprobante|secuencia|c[oó]digo)[ \t]*:?[ \t]*(\d{5,16})/i,
+    /(?:no\.?\s*de\s*referencia|nro\.?\s*de\s*referencia|referencia|ref\.?|operaci[oó]n|aprobaci[oó]n|comprobante|secuencia|c[oó]digo)\s*:?\s*(\d{5,16})/i,
     /#\s*(\d{6,16})/,
     /\b(\d{7,14})\b/
   ];
@@ -8066,10 +11537,10 @@ function parsePagoMovilEmail(rawText: string, subject: string = ''): {
     }
   }
 
-  // 3. Amount extraction (handles "Monto: 100,00" and "Monto: Bs 100,00")
+  // 3. Amount extraction (handles "Monto: 100,00" and "Monto: Bs 100,00", including across linebreaks)
   const amountMatches = [
-    /Monto[ \t]*:?[ \t]*(?:Bs\.?|VES)?\s*([0-9.,]+)/i,
-    /(?:monto|importe|valor|total|por\s+la\s+cantidad\s+de|por\s+un\s+monto\s+de)[^\d]{0,15}(?:bs\.?|ves\.?)?\s*([0-9.,]+)/i,
+    /Monto\s*:?\s*(?:Bs\.?|VES)?\s*([0-9.,]+)/i,
+    /(?:monto|importe|valor|total|por\s+la\s+cantidad\s+de|por\s+un\s+monto\s+de)[^\d]{0,25}(?:bs\.?|ves\.?)?\s*([0-9.,]+)/i,
     /(?:bs\.?|ves\.?)\s*([0-9.,]+)/i,
   ];
   for (const regex of amountMatches) {
@@ -8091,7 +11562,7 @@ function parsePagoMovilEmail(rawText: string, subject: string = ''): {
 
   // 4. Phone extraction (handles masked phone e.g. "Desde Número: 414***2966" or "04141234567")
   const phoneMatches = [
-    /(?:Desde N[uú]mero|Desde Nro|Desde Celular|Desde Tel[eé]fono|Tlf Origen)[ \t]*:?[ \t]*([0-9*]{7,15})/i,
+    /(?:Desde N[uú]mero|Desde Nro|Desde Celular|Desde Tel[eé]fono|Tlf Origen)\s*:?\s*([0-9*]{7,15})/i,
     /(?:tel[eé]fono|celular|tlf|m[oó]vil|origen)?[^\d]{0,5}(04(?:14|24|12|16|26)[0-9*]{7})/i,
     /(04(?:14|24|12|16|26)\d{7})/i,
     /\b(4(?:14|24|12|16|26)[0-9*]{7})\b/i
@@ -8226,15 +11697,22 @@ app.post('/api/pagomovil/status', authMiddleware, async (req: AuthRequest, res: 
 
 app.get('/api/pagomovil/bank-logos', async (_req: Request, res: Response) => {
   try {
+    const now = Date.now();
+    if (bankLogosMemCache && bankLogosMemCache.expiresAt > now) {
+      return res.json({ success: true, logos: bankLogosMemCache.logos });
+    }
     const settings = await prisma.appSettings.findUnique({
       where: { key: 'app_settings' },
       select: { bank_logos: true },
     });
     if (settings?.bank_logos && typeof settings.bank_logos === 'object') {
-      return res.json({ success: true, logos: settings.bank_logos });
+      const logosObj = settings.bank_logos as Record<string, any>;
+      bankLogosMemCache = { logos: logosObj, expiresAt: now + 300000 };
+      return res.json({ success: true, logos: logosObj });
     }
     if (fs.existsSync(BANK_LOGOS_FILE)) {
       const data = JSON.parse(fs.readFileSync(BANK_LOGOS_FILE, 'utf-8'));
+      bankLogosMemCache = { logos: data, expiresAt: now + 300000 };
       return res.json({ success: true, logos: data });
     }
     res.json({ success: true, logos: {} });
@@ -8272,6 +11750,41 @@ app.put('/api/pagomovil/bank-logos', requireRoles('admin', 'operador', 'vendedor
   }
 });
 
+async function countTodayUnverifiedPagoMovil(): Promise<number> {
+  const parts = getVeDateTimeParts(new Date());
+  const targetDateStr = `${parts.year}-${String(parts.month).padStart(2, '0')}-${String(parts.day).padStart(2, '0')}`;
+  const startOfDay = new Date(`${targetDateStr}T00:00:00-04:00`);
+  const endOfDay = new Date(`${targetDateStr}T23:59:59.999-04:00`);
+  return prisma.pagoMovilNotification.count({
+    where: {
+      created_at: { gte: startOfDay, lte: endOfDay },
+      verified: false,
+    },
+  });
+}
+
+let pagoMovilVerifiedSourceEnsured = false;
+let pagoMovilVerifiedSourcePromise: Promise<void> | null = null;
+
+async function ensurePagoMovilVerifiedSourceColumn(): Promise<void> {
+  if (pagoMovilVerifiedSourceEnsured) return;
+  if (!pagoMovilVerifiedSourcePromise) {
+    pagoMovilVerifiedSourcePromise = (async () => {
+      try {
+        await prisma.$executeRawUnsafe(
+          'ALTER TABLE "PagoMovilNotification" ADD COLUMN IF NOT EXISTS verified_source TEXT'
+        );
+        pagoMovilVerifiedSourceEnsured = true;
+      } catch {
+        // Fallback store active or DB not ready yet
+      } finally {
+        pagoMovilVerifiedSourcePromise = null;
+      }
+    })();
+  }
+  await pagoMovilVerifiedSourcePromise;
+}
+
 // GET list of Pago Móvil notifications (supports ?date=YYYY-MM-DD or defaults to today Caracas time)
 app.get('/api/pagomovil/notifications', authMiddleware, async (req: AuthRequest, res: Response) => {
   try {
@@ -8279,6 +11792,7 @@ app.get('/api/pagomovil/notifications', authMiddleware, async (req: AuthRequest,
       res.status(403).json({ detail: 'Acceso no autorizado para repartidores' });
       return;
     }
+    await ensurePagoMovilVerifiedSourceColumn();
     const { date, all } = req.query;
     let whereClause: any = {};
 
@@ -8299,7 +11813,7 @@ app.get('/api/pagomovil/notifications', authMiddleware, async (req: AuthRequest,
       };
     }
 
-    const [notifications, unverifiedCount] = await Promise.all([
+    const [rawNotifications, unverifiedCount] = await Promise.all([
       prisma.pagoMovilNotification.findMany({
         where: whereClause,
         orderBy: [{ created_at: 'desc' }],
@@ -8311,6 +11825,11 @@ app.get('/api/pagomovil/notifications', authMiddleware, async (req: AuthRequest,
         },
       }),
     ]);
+
+    const notifications = rawNotifications.map((n: any) => ({
+      ...n,
+      verified_source: n.verified_source ?? null,
+    }));
 
     res.json({
       success: true,
@@ -8332,6 +11851,7 @@ app.delete('/api/pagomovil/notifications/all', authMiddleware, async (req: AuthR
     }
     const result = await prisma.pagoMovilNotification.deleteMany({});
     broadcastEvent('pagomovil_cleared', {
+      cleared_all: true,
       deleted_count: result.count,
       unverified_count: 0,
     });
@@ -8351,10 +11871,8 @@ app.delete('/api/pagomovil/notifications/:id', authMiddleware, async (req: AuthR
     }
     const { id } = req.params;
     await prisma.pagoMovilNotification.delete({ where: { id } });
-    const unverifiedCount = await prisma.pagoMovilNotification.count({
-      where: { verified: false },
-    });
-    broadcastEvent('pagomovil_cleared', { unverified_count: unverifiedCount });
+    const unverifiedCount = await countTodayUnverifiedPagoMovil();
+    broadcastEvent('pagomovil_cleared', { deleted_id: id, unverified_count: unverifiedCount });
     res.json({ success: true, unverified_count: unverifiedCount });
   } catch (err: any) {
     console.error('Error deleting single notification:', err);
@@ -8369,6 +11887,7 @@ app.patch('/api/pagomovil/notifications/:id/verify', authMiddleware, async (req:
       res.status(403).json({ detail: 'Acceso no autorizado' });
       return;
     }
+    await ensurePagoMovilVerifiedSourceColumn();
     const { id } = req.params;
     const user = req.user!;
     const existing = await prisma.pagoMovilNotification.findUnique({ where: { id } });
@@ -8378,18 +11897,21 @@ app.patch('/api/pagomovil/notifications/:id/verify', authMiddleware, async (req:
     }
 
     const newVerified = !existing.verified;
-    const updated = await prisma.pagoMovilNotification.update({
+    const rawUpdated = await prisma.pagoMovilNotification.update({
       where: { id },
       data: {
         verified: newVerified,
         verified_at: newVerified ? new Date() : null,
         verified_by: newVerified ? (user.name || user.username) : null,
+        verified_source: newVerified ? 'gestion' : null,
       },
     });
+    const updated = {
+      ...rawUpdated,
+      verified_source: rawUpdated.verified_source ?? (newVerified ? 'gestion' : null),
+    };
 
-    const unverifiedCount = await prisma.pagoMovilNotification.count({
-      where: { verified: false },
-    });
+    const unverifiedCount = await countTodayUnverifiedPagoMovil();
 
     broadcastEvent('pagomovil_updated', {
       notification: updated,
@@ -8403,7 +11925,7 @@ app.patch('/api/pagomovil/notifications/:id/verify', authMiddleware, async (req:
   }
 });
 
-// DELETE clear verified notifications
+// DELETE clear verified notifications (also scoped cleanly without losing today's unverified count)
 app.delete('/api/pagomovil/notifications/verified', authMiddleware, async (req: AuthRequest, res: Response) => {
   try {
     if (req.user?.role === 'delivery' || req.user?.role === 'repartidor') {
@@ -8414,9 +11936,7 @@ app.delete('/api/pagomovil/notifications/verified', authMiddleware, async (req: 
       where: { verified: true },
     });
 
-    const unverifiedCount = await prisma.pagoMovilNotification.count({
-      where: { verified: false },
-    });
+    const unverifiedCount = await countTodayUnverifiedPagoMovil();
 
     broadcastEvent('pagomovil_cleared', {
       deleted_count: result.count,
@@ -8434,36 +11954,372 @@ app.delete('/api/pagomovil/notifications/verified', authMiddleware, async (req: 
   }
 });
 
+// POST external SSE sync trigger (para Lubo's Chats cuando verifica/limpia directo en Supabase)
+app.post('/api/pagomovil/sync-event', async (req: Request, res: Response) => {
+  try {
+    await ensurePagoMovilVerifiedSourceColumn();
+    const authUser = getCurrentUser(req);
+    const expectedToken = process.env.PAGOMOVIL_WEBHOOK_SECRET || 'lubos_pagomovil_secret';
+    const secretHeader = String(req.headers['x-pagomovil-secret'] || req.body?.secret_token || '').trim();
+    if (!authUser && secretHeader !== expectedToken) {
+      res.status(401).json({ detail: 'No autorizado' });
+      return;
+    }
+
+    const action = req.body?.action === 'cleared' ? 'cleared' : 'updated';
+    const notificationId = req.body?.notification_id ? String(req.body.notification_id) : null;
+    const unverifiedCount = await countTodayUnverifiedPagoMovil();
+
+    if (action === 'cleared') {
+      broadcastEvent('pagomovil_cleared', {
+        deleted_id: req.body?.deleted_id || undefined,
+        cleared_all: Boolean(req.body?.cleared_all),
+        unverified_count: unverifiedCount,
+      });
+    } else {
+      const rawNotification = notificationId
+        ? await prisma.pagoMovilNotification.findUnique({ where: { id: notificationId } })
+        : null;
+      const notification = rawNotification
+        ? { ...rawNotification, verified_source: rawNotification.verified_source ?? null }
+        : null;
+      broadcastEvent('pagomovil_updated', {
+        ...(notification ? { notification } : {}),
+        unverified_count: unverifiedCount,
+      });
+    }
+
+    res.json({ success: true, unverified_count: unverifiedCount });
+  } catch (err: any) {
+    console.error('Error in /api/pagomovil/sync-event:', err);
+    res.status(500).json({ detail: 'Error al sincronizar evento Pago Móvil' });
+  }
+});
+
+// POST external SSE sync trigger for orders & quotes created/converted/deleted in Lubo's Chats (Supabase)
+app.post('/api/orders/sync-event', async (req: Request, res: Response) => {
+  try {
+    const authUser = getCurrentUser(req);
+    const expectedSecret = process.env.PAGOMOVIL_SECRET || 'lubos_pagomovil_secret';
+    const altWebhookSecret = process.env.PAGOMOVIL_WEBHOOK_SECRET || '';
+    const secretHeader = String(req.headers['x-pagomovil-secret'] || req.body?.secret_token || '').trim();
+    const isSecretValid =
+      secretHeader === expectedSecret ||
+      (Boolean(altWebhookSecret) && secretHeader === altWebhookSecret);
+
+    if (!authUser && !isSecretValid) {
+      res.status(401).json({ detail: 'No autorizado' });
+      return;
+    }
+
+    const body = req.body || {};
+    const resolvedAction: string = body.action || 'create';
+    const rawOrderId = body.order_id || body.order?.id || null;
+    const rawOrderNumber = body.order_number || body.order?.order_number || null;
+
+    // Reload order + items from PostgreSQL ("Order" + "OrderItem") if available without ever overwriting or deleting external rows
+    let formattedOrder: any = body.order ? formatOrder(body.order) : undefined;
+    if (resolvedAction !== 'delete_quote') {
+      let dbOrder: any = null;
+      if (rawOrderId) {
+        dbOrder = await prisma.order.findUnique({
+          where: { id: String(rawOrderId) },
+          include: { items: true },
+        });
+      }
+      if (!dbOrder && rawOrderNumber) {
+        dbOrder = await prisma.order.findFirst({
+          where: { order_number: String(rawOrderNumber) },
+          include: { items: true },
+        });
+      }
+      if (dbOrder) {
+        formattedOrder = formatOrder(dbOrder);
+      }
+    }
+
+    const resolvedOrderId = formattedOrder?.id || rawOrderId || undefined;
+    const resolvedOrderNumber = formattedOrder?.order_number || rawOrderNumber || undefined;
+    const resolvedIsQuote =
+      body.is_quote !== undefined
+        ? Boolean(body.is_quote)
+        : Boolean(formattedOrder?.is_quote || formattedOrder?.status === 'cotizacion');
+
+    // Invalidate server-side memory caches so subsequent bootstrap/store/records reads reflect new order & stock
+    publicStoreInfoCache = null;
+    recordsCache = null;
+
+    broadcastEvent('orders_changed', {
+      action: resolvedAction,
+      order: formattedOrder,
+      order_id: resolvedOrderId,
+      ...(resolvedOrderNumber ? { order_number: resolvedOrderNumber } : {}),
+      is_quote: resolvedIsQuote,
+      ...(body.previous_quote_code ? { previous_quote_code: body.previous_quote_code } : {}),
+      ...(Array.isArray(body.deleted_ids) ? { deleted_ids: body.deleted_ids } : {}),
+    });
+
+    if (!resolvedIsQuote && resolvedAction !== 'delete_quote') {
+      broadcastEvent('flavors_changed', {});
+      broadcastEvent('notifications_changed', { order_id: resolvedOrderId });
+    }
+
+    // Sync customer to Google Contacts when order/quote arrives from Lubo's Chats
+    if (resolvedAction !== 'delete_quote') {
+      const custName = formattedOrder?.customer_name || body.customer_name || body.customer?.name || '';
+      const custPhone = formattedOrder?.customer_phone || body.customer_phone || body.customer?.phone || '';
+      const custId = formattedOrder?.customer_id || body.customer_id || body.customer?.id || null;
+      if (custName && custPhone) {
+        broadcastEvent('customers_changed');
+        void syncCustomerToGoogleContacts(
+          {
+            id: custId,
+            name: String(custName),
+            phone: String(custPhone),
+          },
+          'chats'
+        );
+      } else {
+        void detectAndSyncExternalCustomers();
+      }
+    }
+
+    res.json({ ok: true });
+  } catch (err: any) {
+    console.error('Error in /api/orders/sync-event:', err);
+    res.status(500).json({ detail: 'Error al sincronizar evento de pedido' });
+  }
+});
+
+// POST external SSE & Google Contacts sync trigger when a contact is saved in Lubo's Chats (Supabase)
+app.post('/api/customers/sync-event', async (req: Request, res: Response) => {
+  try {
+    const authUser = getCurrentUser(req);
+    const expectedSecret = process.env.PAGOMOVIL_SECRET || 'lubos_pagomovil_secret';
+    const altWebhookSecret = process.env.PAGOMOVIL_WEBHOOK_SECRET || '';
+    const secretHeader = String(req.headers['x-pagomovil-secret'] || req.body?.secret_token || '').trim();
+    const isSecretValid =
+      secretHeader === expectedSecret ||
+      (Boolean(altWebhookSecret) && secretHeader === altWebhookSecret);
+
+    if (!authUser && !isSecretValid) {
+      res.status(401).json({ detail: 'No autorizado' });
+      return;
+    }
+
+    const body = req.body || {};
+    const customerPayload = body.customer || body;
+    const rawId = customerPayload.customer_id || customerPayload.id || null;
+    let name = customerPayload.name || customerPayload.customer_name || '';
+    let phone = customerPayload.phone || customerPayload.customer_phone || '';
+    const oldName = customerPayload.old_name || body.old_name || undefined;
+    const oldPhone = customerPayload.old_phone || body.old_phone || undefined;
+    let customerNumber = customerPayload.customer_number ?? null;
+    let gender = customerPayload.gender ?? null;
+
+    if (rawId && (!name || !phone)) {
+      const dbCust = await prisma.customer.findUnique({ where: { id: String(rawId) } });
+      if (dbCust) {
+        name = dbCust.name;
+        phone = dbCust.phone;
+        customerNumber = dbCust.customer_number;
+        gender = dbCust.gender;
+      }
+    }
+
+    broadcastEvent('customers_changed');
+
+    if (name && phone) {
+      void syncCustomerToGoogleContacts(
+        {
+          id: rawId ? String(rawId) : null,
+          name: String(name),
+          phone: String(phone),
+          old_name: oldName ? String(oldName) : undefined,
+          old_phone: oldPhone ? String(oldPhone) : undefined,
+          customer_number: customerNumber,
+          gender,
+        },
+        oldName || oldPhone ? 'chats_update' : 'chats'
+      );
+    } else {
+      void detectAndSyncExternalCustomers();
+    }
+
+    res.json({ ok: true });
+  } catch (err: any) {
+    console.error('Error in /api/customers/sync-event:', err);
+    res.status(500).json({ detail: 'Error al sincronizar contacto' });
+  }
+});
+
+// Recent webhook diagnostic ring buffer
+const recentWebhookLogs: any[] = [];
+function logWebhookEvent(entry: Record<string, any>) {
+  recentWebhookLogs.unshift({
+    timestamp: new Date().toISOString(),
+    ...entry,
+  });
+  if (recentWebhookLogs.length > 25) {
+    recentWebhookLogs.length = 25;
+  }
+}
+
+app.get('/api/webhooks/pagomovil/logs', async (_req: Request, res: Response) => {
+  res.json({ success: true, logs: recentWebhookLogs });
+});
+
 // POST Webhook from Gmail / Apps Script / Make / Zapier / CloudMailin
 app.post('/api/webhooks/pagomovil', async (req: Request, res: Response) => {
   try {
-    const body = req.body || {};
+    let body: any = req.body || {};
+    if (typeof body === 'string') {
+      try {
+        body = JSON.parse(body);
+      } catch {
+        body = { raw_text: body };
+      }
+    }
+
     let { bank, amount_ves, reference, phone, sender_name, sender_id, raw_text, subject, secret_token } = body;
 
-    // Detect if payload comes from CloudMailin (JSON format)
-    if (body.headers || body.plain || body.html) {
-      subject = subject || body.headers?.subject || body.subject || '';
-      raw_text = raw_text || body.plain || body.html || '';
+    // Detect if payload comes from CloudMailin (JSON Normalized, Legacy, or URL-encoded format)
+    const headersObj = body.headers || {};
+    const plainPart = body.plain || body['plain'] || '';
+    const htmlPart = body.html || body['html'] || '';
+    const rawMimePart = body.raw || body.message || '';
 
-      // Check if this is a Gmail Forwarding Confirmation email
-      const confirmationMatch = (subject + ' ' + raw_text).match(/(?:confirmation code|código de confirmación)[^\d]{1,10}(\d{6,12})/i) ||
-                                (raw_text).match(/\b(\d{8,10})\b/);
-      if (confirmationMatch) {
-        console.log('[CloudMailin] Gmail forwarding confirmation code detected:', confirmationMatch[1]);
-      }
+    if (body.headers || plainPart || htmlPart || rawMimePart || body['headers[subject]'] || body['headers[Subject]']) {
+      subject =
+        subject ||
+        headersObj.subject ||
+        headersObj.Subject ||
+        body['headers[subject]'] ||
+        body['headers[Subject]'] ||
+        body.subject ||
+        '';
+      raw_text = [raw_text, plainPart, htmlPart, rawMimePart].filter(Boolean).join('\n');
     }
 
     const expectedToken = process.env.PAGOMOVIL_WEBHOOK_SECRET || 'lubos_pagomovil_secret';
     const providedToken = req.headers['x-webhook-token'] || req.query.token || secret_token;
     if (process.env.PAGOMOVIL_WEBHOOK_SECRET && providedToken !== expectedToken) {
+      logWebhookEvent({ status: 'unauthorized', subject });
       res.status(401).json({ detail: 'Token de webhook inválido' });
       return;
     }
 
+    const fromHeader = [
+      headersObj.from,
+      headersObj.From,
+      body['headers[from]'],
+      body['headers[From]'],
+      body.from,
+      body.envelope?.from,
+      body['envelope[from]'],
+      body.sender,
+    ]
+      .flat()
+      .filter(Boolean)
+      .join(' ')
+      .toLowerCase();
+    const combinedForConfirm = `${subject || ''}\n${raw_text || ''}\n${htmlPart || ''}`;
+    const normalizedForCheck = normalizeEmailText(combinedForConfirm);
+
+    // Check if this is a Gmail Forwarding Confirmation email
+    const isGmailConfirmation =
+      fromHeader.includes('forwarding-noreply@google.com') ||
+      /confirmaci[oó]n de reenv[ií]o|forwarding confirmation|mail-settings\.google\.com|isolated\.mail\.google\.com/i.test(combinedForConfirm);
+
+    if (isGmailConfirmation) {
+      const urlMatch = combinedForConfirm.match(/https?:\/\/(?:mail-settings|isolated\.mail|mail)\.google\.com\/[^\s"'<>]+/i) ||
+                       combinedForConfirm.match(/https?:\/\/[^\s"'<>]*google\.com\/mail\/[^\s"'<>]+/i);
+      const codeMatch = combinedForConfirm.match(/(?:confirmation code|c[oó]digo de confirmaci[oó]n)[^\d]{1,25}(\d{6,12})/i) ||
+                        combinedForConfirm.match(/\b(\d{8,10})\b/);
+
+      const confirmUrl = urlMatch ? urlMatch[0] : '';
+      const confirmCode = codeMatch ? codeMatch[1] : 'GMAIL-CONF';
+
+      console.log('[CloudMailin] Gmail forwarding confirmation detected:', { confirmCode, confirmUrl });
+      logWebhookEvent({ status: 'gmail_confirmation', confirmCode, confirmUrl });
+
+      const savedConfirmation = await prisma.pagoMovilNotification.create({
+        data: {
+          id: uuidv4(),
+          bank: 'Confirmación Gmail',
+          amount_ves: 1,
+          reference: confirmCode,
+          phone: null,
+          sender_name: confirmUrl ? confirmUrl.slice(0, 500) : 'Verificación Gmail',
+          raw_text: combinedForConfirm.slice(0, 4000),
+          verified: false,
+        },
+      });
+
+      const unverifiedCount = await countTodayUnverifiedPagoMovil();
+
+      broadcastEvent('pagomovil_received', {
+        notification: savedConfirmation,
+        unverified_count: unverifiedCount,
+      });
+
+      res.status(200).json({
+        success: true,
+        gmail_confirmation: true,
+        confirmation_code: confirmCode,
+        confirmation_url: confirmUrl,
+        notification: savedConfirmation,
+      });
+      return;
+    }
+
+    // Sender & content check: allow Banco Exterior notifications (including auto-forwarded or manually forwarded from Gmail)
+    const isBancoExteriorEmail =
+      fromHeader.includes('exteriornexo@bancoexterior.com') ||
+      fromHeader.includes('bancoexterior.com') ||
+      /exterior\s*nexo|banco\s*exterior|exterior\s*c\.?a|bancoexterior\.com|nexocliente|pago\s*m[oó]vil\s*interbancario/i.test(normalizedForCheck);
+
+    if (fromHeader && !isBancoExteriorEmail) {
+      logWebhookEvent({ status: 'ignored_non_exterior', from: fromHeader, subject });
+      res.json({
+        success: false,
+        ignored: true,
+        detail: 'Correo ignorado: Sólo se procesan notificaciones de Banco Exterior (exteriornexo@bancoexterior.com)',
+      });
+      return;
+    }
+
     let parsed: any = null;
-    if (raw_text || subject) {
-      parsed = parsePagoMovilEmail(raw_text || '', subject || '');
-      if (parsed.is_outgoing) {
+    if (plainPart || htmlPart || raw_text || subject) {
+      // If CloudMailin sent both plain and html, try plain first, then html, then combined
+      const candidates = [plainPart, htmlPart, raw_text].filter(Boolean);
+      for (const candidate of candidates) {
+        const p = parsePagoMovilEmail(String(candidate), subject || '');
+        if (p.is_outgoing) {
+          parsed = p;
+          break;
+        }
+        if (!parsed) {
+          parsed = p;
+        } else {
+          if (!parsed.amount_ves && p.amount_ves) parsed.amount_ves = p.amount_ves;
+          if (!parsed.reference && p.reference) parsed.reference = p.reference;
+          if ((!parsed.bank || parsed.bank === 'Otro') && p.bank && p.bank !== 'Otro') parsed.bank = p.bank;
+          if (!parsed.phone && p.phone) parsed.phone = p.phone;
+          if (!parsed.sender_name && p.sender_name) parsed.sender_name = p.sender_name;
+          if (!parsed.transaction_date && p.transaction_date) {
+            parsed.transaction_date = p.transaction_date;
+            parsed.transaction_date_str = p.transaction_date_str;
+            parsed.transaction_time_str = p.transaction_time_str;
+          }
+        }
+        if (parsed.amount_ves && parsed.reference && parsed.bank && parsed.bank !== 'Otro') {
+          break;
+        }
+      }
+
+      if (parsed?.is_outgoing) {
+        logWebhookEvent({ status: 'ignored_outgoing', from: fromHeader, subject });
         res.json({
           success: false,
           ignored: true,
@@ -8472,19 +12328,28 @@ app.post('/api/webhooks/pagomovil', async (req: Request, res: Response) => {
         return;
       }
       if (!bank || bank === 'Otro' || bank === 'Banco Exterior' || bank === 'Pago Móvil') {
-        if (parsed.bank && parsed.bank !== 'Otro') {
+        if (parsed?.bank && parsed.bank !== 'Otro') {
           bank = parsed.bank;
         }
       }
-      if (!amount_ves) amount_ves = parsed.amount_ves;
-      if (!reference) reference = parsed.reference;
-      if (!phone && parsed.phone) phone = parsed.phone;
-      if (!sender_name && parsed.sender_name) sender_name = parsed.sender_name;
+      if (!amount_ves && parsed?.amount_ves) amount_ves = parsed.amount_ves;
+      if (!reference && parsed?.reference) reference = parsed.reference;
+      if (!phone && parsed?.phone) phone = parsed.phone;
+      if (!sender_name && parsed?.sender_name) sender_name = parsed.sender_name;
     }
 
     if (!amount_ves || !reference) {
+      logWebhookEvent({
+        status: 'missing_amount_or_ref',
+        from: fromHeader,
+        subject,
+        parsed_bank: bank,
+        parsed_amount: amount_ves,
+        parsed_ref: reference,
+        sample: normalizedForCheck.slice(0, 300),
+      });
       // If it's a CloudMailin verification or non-pago-movil email, respond 200 so CloudMailin doesn't retry
-      if (body.headers || body.plain || body.html) {
+      if (body.headers || plainPart || htmlPart || rawMimePart) {
         res.status(200).json({
           success: false,
           detail: 'Correo procesado pero no contiene datos de pago móvil',
@@ -8499,15 +12364,18 @@ app.post('/api/webhooks/pagomovil', async (req: Request, res: Response) => {
       return;
     }
 
-    // Rule: Las transacciones que no sean del día actual (hora Venezuela) no se registran en la app
+    // Rule: Solo transacciones recientes (últimos 3 días hora Venezuela)
     const todayVeStr = getVeTodayStr();
     const txDateStr = parsed?.transaction_date_str || (body.date ? getVeDateStr(body.date) : '');
-    if (txDateStr && txDateStr !== todayVeStr) {
-      console.log(`[PagoMóvil Webhook] Transacción ${parsed?.reference || reference} ignorada: fecha ${txDateStr} no corresponde al día de hoy (${todayVeStr})`);
+    const isManualTestForward = fromHeader.includes('jhonnylubo') && !fromHeader.includes('caf_=');
+
+    if (txDateStr && !isRecentVeDate(txDateStr, 3) && !isManualTestForward) {
+      console.log(`[PagoMóvil Webhook] Transacción ${parsed?.reference || reference} ignorada: fecha ${txDateStr} es anterior al rango permitido (${todayVeStr})`);
+      logWebhookEvent({ status: 'ignored_old_date', reference, txDateStr, todayVeStr });
       res.json({
         success: false,
         ignored: true,
-        detail: `Transacción ignorada: la fecha (${txDateStr}) no corresponde al día de hoy (${todayVeStr})`,
+        detail: `Transacción ignorada: la fecha (${txDateStr}) es anterior al rango permitido de 3 días`,
         transaction_date: txDateStr,
       });
       return;
@@ -8524,6 +12392,33 @@ app.post('/api/webhooks/pagomovil', async (req: Request, res: Response) => {
     });
 
     if (existing) {
+      // If it's a manual test forward or if existing was on an older day and verified, refresh it for today so the user sees it
+      if (isManualTestForward) {
+        const refreshed = await prisma.pagoMovilNotification.update({
+          where: { id: existing.id },
+          data: {
+            verified: false,
+            verified_at: null,
+            verified_by: null,
+            verified_source: null,
+            created_at: new Date(),
+          },
+        });
+        const unverifiedCount = await countTodayUnverifiedPagoMovil();
+        broadcastEvent('pagomovil_received', {
+          notification: refreshed,
+          unverified_count: unverifiedCount,
+        });
+        logWebhookEvent({ status: 'refreshed_manual_test', reference: refClean, amount_ves, bank });
+        res.json({
+          success: true,
+          notification: refreshed,
+          unverified_count: unverifiedCount,
+        });
+        return;
+      }
+
+      logWebhookEvent({ status: 'duplicate', reference: refClean, amount_ves, bank });
       res.json({
         success: true,
         message: 'Notificación ya registrada previamente',
@@ -8533,7 +12428,13 @@ app.post('/api/webhooks/pagomovil', async (req: Request, res: Response) => {
       return;
     }
 
-    const txDateObj = parsed?.transaction_date || (body.date ? new Date(body.date) : new Date());
+    // Ensure webhook notifications arriving in real-time appear under today's list
+    const txDateObj =
+      txDateStr === todayVeStr && parsed?.transaction_date
+        ? parsed.transaction_date
+        : new Date();
+
+    const cleanRaw = normalizedForCheck ? normalizedForCheck.slice(0, 1000) : null;
 
     const newNotification = await prisma.pagoMovilNotification.create({
       data: {
@@ -8544,15 +12445,29 @@ app.post('/api/webhooks/pagomovil', async (req: Request, res: Response) => {
         phone: phone ? String(phone).trim() : null,
         sender_name: sender_name ? String(sender_name).trim() : null,
         sender_id: sender_id ? String(sender_id).trim() : null,
-        raw_text: raw_text ? String(raw_text).slice(0, 1000) : null,
+        raw_text: cleanRaw,
         verified: false,
         created_at: txDateObj,
       },
     });
 
-    const unverifiedCount = await prisma.pagoMovilNotification.count({
-      where: { verified: false },
+    logWebhookEvent({
+      status: 'created',
+      id: newNotification.id,
+      bank: newNotification.bank,
+      amount_ves: newNotification.amount_ves,
+      reference: newNotification.reference,
     });
+
+    const updatedStatus = saveStoredPagoMovilStatus({
+      connected: true,
+      status: 'connected',
+      email: 'CloudMailin 24/7',
+      last_sync_at: new Date().toISOString(),
+    });
+    broadcastEvent('pagomovil_status_changed', updatedStatus);
+
+    const unverifiedCount = await countTodayUnverifiedPagoMovil();
 
     broadcastEvent('pagomovil_received', {
       notification: newNotification,
@@ -8591,9 +12506,7 @@ app.post('/api/pagomovil/test', authMiddleware, async (req: AuthRequest, res: Re
       },
     });
 
-    const unverifiedCount = await prisma.pagoMovilNotification.count({
-      where: { verified: false },
-    });
+    const unverifiedCount = await countTodayUnverifiedPagoMovil();
 
     broadcastEvent('pagomovil_received', {
       notification: newNotification,
@@ -8626,7 +12539,7 @@ app.post('/api/pagomovil/ingest-batch', authMiddleware, async (req: AuthRequest,
       // Strict filter: Only process emails from Banco Exterior (exteriornexo@bancoexterior.com)
       if (email.from) {
         const fromLower = String(email.from).toLowerCase();
-        if (!fromLower.includes('bancoexterior.com') && !fromLower.includes('exteriornexo')) {
+        if (!fromLower.includes('exteriornexo@bancoexterior.com') && !fromLower.includes('bancoexterior.com')) {
           continue;
         }
       }
@@ -8642,15 +12555,15 @@ app.post('/api/pagomovil/ingest-batch', authMiddleware, async (req: AuthRequest,
 
       const parsed = parsePagoMovilEmail(rawText, subject);
 
-      if (!parsed.amount_ves || !parsed.reference) {
+      if (parsed.is_outgoing || !parsed.amount_ves || !parsed.reference) {
         continue;
       }
 
-      // Rule: Las transacciones que no sean del día actual (hora Venezuela) no se registran en la app
+      // Rule: Solo transacciones recientes (últimos 3 días hora Venezuela)
       const todayVeStr = getVeTodayStr();
       const txDateStr = parsed.transaction_date_str || (email.date ? getVeDateStr(email.date) : '');
-      if (txDateStr && txDateStr !== todayVeStr) {
-        console.log(`[PagoMóvil Batch] Saltando transacción ${parsed.reference}: fecha ${txDateStr} no corresponde al día de hoy (${todayVeStr})`);
+      if (txDateStr && !isRecentVeDate(txDateStr, 3)) {
+        console.log(`[PagoMóvil Batch] Saltando transacción ${parsed.reference}: fecha ${txDateStr} es anterior al rango permitido (${todayVeStr})`);
         continue;
       }
 
@@ -8686,9 +12599,7 @@ app.post('/api/pagomovil/ingest-batch', authMiddleware, async (req: AuthRequest,
 
       insertedList.push(created);
 
-      const unverifiedCount = await prisma.pagoMovilNotification.count({
-        where: { verified: false },
-      });
+      const unverifiedCount = await countTodayUnverifiedPagoMovil();
 
       broadcastEvent('pagomovil_received', {
         notification: created,
@@ -8696,9 +12607,7 @@ app.post('/api/pagomovil/ingest-batch', authMiddleware, async (req: AuthRequest,
       });
     }
 
-    const finalUnverifiedCount = await prisma.pagoMovilNotification.count({
-      where: { verified: false },
-    });
+    const finalUnverifiedCount = await countTodayUnverifiedPagoMovil();
 
     res.json({
       success: true,
@@ -8723,52 +12632,199 @@ app.use((err: any, req: Request, res: Response, next: NextFunction) => {
 
 // ── 10. VITE / STATIC SERVING ──
 
-async function startServer() {
-  // Ensure the designated passwords for users are synchronized
+function escapeHtmlAttr(str: string): string {
+  return String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+async function injectSocialMetaIntoHtml(html: string, req: Request): Promise<string> {
   try {
-    const defaultCredentials: Record<string, string> = {
-      jhonnylubo: '9422',
-      jhonylubo: '9422',
-      ivan: '9422',
-      oscar: '9422',
-      vito: '8080',
-      joseangel: '2906',
-      joherly: '1024',
-    };
-
-    for (const [uname, pass] of Object.entries(defaultCredentials)) {
-      const u = await prisma.user.findUnique({ where: { username: uname } });
-      if (u) {
-        await prisma.user.update({
-          where: { username: uname },
-          data: { password_hash: hashPassword(pass) },
-        });
-      }
+    // Never block HTML page navigation on a cold 7.3MB DB read; use in-memory cache if available and warm up in background
+    let social = DEFAULT_SOCIAL_SHARE;
+    if (cachedSalesWebConfigMemory?.data?.social_share) {
+      social = cachedSalesWebConfigMemory.data.social_share;
+    } else {
+      void getPersistedSalesWebConfig();
     }
-    console.log('✅ Synchronized user credentials successfully');
-  } catch (err) {
-    console.error('Error synchronizing user passwords:', err);
+    const title = escapeHtmlAttr(social.title || DEFAULT_SOCIAL_SHARE.title);
+    const description = escapeHtmlAttr(social.description || DEFAULT_SOCIAL_SHARE.description);
+
+    const proto = (req.headers['x-forwarded-proto'] as string)?.split(',')[0]?.trim() || req.protocol || 'https';
+    const host = (req.headers['x-forwarded-host'] as string)?.split(',')[0]?.trim() || req.get('host') || '';
+    const origin = host ? `${proto}://${host}` : (process.env.APP_URL || '');
+    const versionParam = social.updated_at ? `?v=${social.updated_at}` : '';
+
+    let ogImageUrl = `${origin}/api/public/og-image.jpg${versionParam}`;
+    const rawImg = String(social.image || '').trim();
+    if (rawImg.startsWith('http://') || rawImg.startsWith('https://')) {
+      ogImageUrl = escapeHtmlAttr(rawImg);
+    } else if (rawImg.startsWith('/')) {
+      ogImageUrl = escapeHtmlAttr(`${origin}${rawImg}`);
+    } else {
+      ogImageUrl = escapeHtmlAttr(ogImageUrl);
+    }
+
+    let updated = html
+      .replace(/<title>[\s\S]*?<\/title>/i, `<title>${title}</title>`)
+      .replace(/<meta\s+name="description"\s+content="[^"]*"\s*\/?>/i, `<meta name="description" content="${description}" />`)
+      .replace(/<meta\s+property="og:title"\s+content="[^"]*"\s*\/?>/i, `<meta property="og:title" content="${title}" />`)
+      .replace(/<meta\s+property="og:description"\s+content="[^"]*"\s*\/?>/i, `<meta property="og:description" content="${description}" />`)
+      .replace(/<meta\s+property="og:image"\s+content="[^"]*"\s*\/?>/i, `<meta property="og:image" content="${ogImageUrl}" />`)
+      .replace(/<meta\s+name="twitter:title"\s+content="[^"]*"\s*\/?>/i, `<meta name="twitter:title" content="${title}" />`)
+      .replace(/<meta\s+name="twitter:description"\s+content="[^"]*"\s*\/?>/i, `<meta name="twitter:description" content="${description}" />`)
+      .replace(/<meta\s+name="twitter:image"\s+content="[^"]*"\s*\/?>/i, `<meta name="twitter:image" content="${ogImageUrl}" />`);
+
+    return updated;
+  } catch {
+    return html;
   }
+}
 
-  // Ensure all customers have assigned identification numbers
-  await ensureAllCustomersHaveNumbers();
+async function startServer() {
+  app.use('/sw.js', (_req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
+    next();
+  });
 
+  let viteInstance: any = null;
+  let viteMiddleware: any = null;
+  let viteReadyPromise: Promise<any> | null = null;
   if (process.env.NODE_ENV !== 'production') {
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
+    viteReadyPromise = createViteServer({
+      server: { middlewareMode: true, hmr: false },
       appType: 'spa',
+    }).then((vite) => {
+      viteInstance = vite;
+      viteMiddleware = vite.middlewares;
+      return vite;
     });
-    app.use(vite.middlewares);
+
+    app.use(async (req, res, next) => {
+      if (!viteMiddleware && viteReadyPromise) {
+        try {
+          await viteReadyPromise;
+        } catch {
+          // ignore
+        }
+      }
+
+      // Intercept HTML page navigation requests to inject custom social sharing meta tags
+      const accept = String(req.headers.accept || '');
+      const isHtmlNav =
+        req.method === 'GET' &&
+        !req.path.startsWith('/api/') &&
+        !req.path.startsWith('/src/') &&
+        !req.path.startsWith('/@') &&
+        !req.path.includes('.') &&
+        (accept.includes('text/html') || accept.includes('*/*') || !accept);
+
+      if (isHtmlNav && viteInstance) {
+        try {
+          const indexPath = path.join(process.cwd(), 'index.html');
+          if (fs.existsSync(indexPath)) {
+            const rawHtml = fs.readFileSync(indexPath, 'utf-8');
+            const transformed = await viteInstance.transformIndexHtml(req.originalUrl, rawHtml);
+            const finalHtml = await injectSocialMetaIntoHtml(transformed, req);
+            res.status(200).set({ 'Content-Type': 'text/html' }).end(finalHtml);
+            return;
+          }
+        } catch {
+          // fallback to standard viteMiddleware
+        }
+      }
+
+      if (viteMiddleware) {
+        return viteMiddleware(req, res, next);
+      }
+      next();
+    });
   } else {
     const distPath = path.join(process.cwd(), 'dist');
-    app.use(express.static(distPath));
-    app.get('*', (req, res) => {
-      res.sendFile(path.join(distPath, 'index.html'));
+    const publicPath = path.join(process.cwd(), 'public');
+    app.use(express.static(distPath, { index: false }));
+    app.use(express.static(publicPath, { index: false }));
+    app.get('*', async (req, res) => {
+      if (/\.(mp3|wav|ogg|m4a)$/i.test(req.path)) {
+        res.status(404).end();
+        return;
+      }
+      const indexPath = path.join(distPath, 'index.html');
+      if (fs.existsSync(indexPath)) {
+        const rawHtml = fs.readFileSync(indexPath, 'utf-8');
+        const finalHtml = await injectSocialMetaIntoHtml(rawHtml, req);
+        res.status(200).set({ 'Content-Type': 'text/html' }).send(finalHtml);
+      } else {
+        res.sendFile(indexPath);
+      }
     });
   }
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Server running on http://0.0.0.0:${PORT}`);
+
+    // Run database initialization and schedule checks asynchronously in background after port 3000 is open
+    (async () => {
+      try {
+        await Promise.all([
+          ensureUserWhatsappAccessColumn(),
+          ensurePagoMovilVerifiedSourceColumn(),
+        ]);
+      } catch (err) {
+        console.error('Error ensuring startup DB columns:', err);
+      }
+
+      try {
+        const defaultCredentials: Record<string, string> = {
+          jhonnylubo: '9422',
+          jhonylubo: '9422',
+          ivan: '9422',
+          oscar: '9422',
+          vito: '8080',
+          joseangel: '2906',
+          joherly: '1024',
+        };
+
+        for (const [uname, pass] of Object.entries(defaultCredentials)) {
+          const u = await prisma.user.findUnique({ where: { username: uname } });
+          if (u && !verifyPassword(pass, u.password_hash)) {
+            await prisma.user.update({
+              where: { username: uname },
+              data: { password_hash: hashPassword(pass) },
+            });
+          }
+        }
+        console.log('✅ Synchronized user credentials successfully');
+      } catch (err) {
+        console.error('Error synchronizing user passwords:', err);
+      }
+
+      try {
+        await ensureAllCustomersHaveNumbers();
+      } catch (err) {
+        console.error('Error ensuring customer numbers:', err);
+      }
+
+      try {
+        await initCustomerLocationsStore();
+      } catch (err) {
+        console.error('Error initializing customer locations store:', err);
+      }
+
+      try {
+        await scheduleNextTrackingBoundary();
+      } catch (err) {
+        console.error('Error initializing tracking schedule:', err);
+      }
+
+      try {
+        await syncHistoricalOrderItemFlavorNames();
+      } catch (err) {
+        console.error('Error syncing historical flavor names:', err);
+      }
+    })();
   });
 }
 

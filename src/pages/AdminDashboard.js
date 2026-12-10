@@ -1,10 +1,11 @@
-import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import { useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef } from 'react';
 import { useBackButtonClose } from '@/hooks/useBackButtonClose';
 import { toast } from 'sonner';
 import api, { formatUSD, formatDeliveryUSD, formatVES } from '@/lib/api';
 import { getLocalCache, setLocalCache } from '@/lib/cache';
 import { getStoredCentralPoint, syncCentralPointWithBackend } from '@/lib/centralPoint';
 import { notifyLocalChange } from '@/lib/dataSync';
+import { setBankLogosFromRemote } from '@/lib/bankLogos';
 import { useNotifications, playNotificationSound } from '@/hooks/useNotifications';
 import usePushSubscription from '@/hooks/usePushSubscription';
 import { fuzzyMatch, fuzzyCommandFilter } from '@/lib/searchUtils';
@@ -20,8 +21,8 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Switch } from '@/components/ui/switch';
 import { Calendar } from '@/components/ui/calendar';
 import { Popover, PopoverContent, PopoverTrigger, PopoverClose } from '@/components/ui/popover';
-import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, PieChart, Pie, Cell, LabelList } from 'recharts';
-import { LayoutDashboard, ShoppingBag, Store, IceCream2, Users, Settings, Plus, Pencil, Trash2, CalendarDays, DollarSign, Package, TrendingUp, RefreshCw, Loader2, UserCheck, Phone, MessageCircle, Code2, Check, Download, Clock, Target, Percent, UserPlus, Repeat, Award, MapPin, Flame, Truck, ImagePlus, X, PlusCircle, FileText, History, Plus as PlusIcon, Minus, Wallet, Hourglass, Undo2, ChevronDown, PackageCheck, ChevronUp, ChevronDown as ChevronDownIcon, Camera, Cake, Frame, Layers, CalendarClock, UserRound, MoreVertical, Upload, Sparkles, Factory, Send, Calculator, Landmark, Globe } from 'lucide-react';
+import { BarChart, Bar, LineChart, Line, CartesianGrid, XAxis, YAxis, Tooltip, ResponsiveContainer, PieChart, Pie, Cell, LabelList } from 'recharts';
+import { LayoutDashboard, ShoppingBag, Store, IceCream2, Users, Settings, Plus, Pencil, Trash2, CalendarDays, DollarSign, Package, TrendingUp, RefreshCw, Loader2, UserCheck, Phone, MessageCircle, Code2, Check, Download, Clock, Target, Percent, UserPlus, Repeat, Award, MapPin, ExternalLink, Flame, Truck, ImagePlus, X, PlusCircle, FileText, History, Plus as PlusIcon, Minus, Wallet, Hourglass, Undo2, ChevronDown, PackageCheck, ChevronUp, ChevronDown as ChevronDownIcon, ChevronLeft, ChevronRight, Bell, Camera, Cake, Frame, Layers, CalendarClock, UserRound, User, MoreVertical, Upload, Sparkles, Factory, Send, Calculator, Landmark, Globe } from 'lucide-react';
 import SalesHeatmap from '@/components/SalesHeatmap';
 import DeliveryMapRules from '@/components/DeliveryMapRules';
 import ErrorBoundary from '@/components/ErrorBoundary';
@@ -39,7 +40,7 @@ import FinanceManager from '@/components/FinanceManager';
 import ProductionManager from '@/components/ProductionManager';
 import FormulasCalculator from '@/components/FormulasCalculator';
 import Sidebar, { useSidebarCollapsed } from '@/components/Sidebar';
-import { formatScheduledDate, getCalendarDayDiff, getCaracasTodayStr, getCaracasDateParts, formatCaracasDateTime } from '@/lib/scheduleUtils';
+import { formatScheduledDate, getCalendarDayDiff, getCaracasTodayStr, getCaracasDateParts, formatCaracasDateTime, formatTimeCaracas } from '@/lib/scheduleUtils';
 
 function isOrderToday(order) {
   if (!order) return false;
@@ -54,14 +55,325 @@ function isOrderFuture(order) {
   return getCalendarDayDiff(order.scheduled_for) > 0;
 }
 
+function getScheduledTimestampMs(scheduledFor) {
+  if (!scheduledFor) return null;
+  const parts = getCaracasDateParts(scheduledFor);
+  if (parts?.dateObj && !isNaN(parts.dateObj.getTime())) {
+    return parts.dateObj.getTime();
+  }
+  const d = new Date(scheduledFor);
+  return isNaN(d.getTime()) ? null : d.getTime();
+}
+
+function getOrderPriorityMeta(order, nowMs) {
+  const status = order?.status || 'pendiente';
+  // 1. Estatus: en_camino (0) -> pendiente (1) -> entregado (2) -> cancelado (3)
+  const statusRank =
+    status === 'en_camino' ? 0
+    : status === 'pendiente' || status === 'listo' || status === 'en_preparacion' ? 1
+    : status === 'entregado' ? 2
+    : 3;
+
+  const createdMs = order?.created_at ? (new Date(order.created_at).getTime() || 0) : 0;
+
+  // Cuando se entregan (o cancelan), vuelven a su orden inicial (created_at descendente)
+  if (statusRank >= 2) {
+    return {
+      statusRank,
+      urgencyBucket: 9,
+      waitRank: 0,
+      dayDiff: 0,
+      typeRank: 0,
+      preparedRank: 0,
+      targetTimeMs: createdMs,
+      createdMs,
+    };
+  }
+
+  // 2. Tipo: primero delivery (0), luego pickup (1), luego tienda (2)
+  const typeRank =
+    order?.order_type === 'delivery' ? 0
+    : order?.order_type === 'pickup' ? 1
+    : 2;
+
+  const schedMs = getScheduledTimestampMs(order?.scheduled_for);
+  const dayDiff = order?.scheduled_for ? getCalendarDayDiff(order.scheduled_for, new Date(nowMs)) : 0;
+  const isWaitNotice = Boolean(order?.wait_for_notice && order?.order_type === 'delivery');
+
+  // 3. Urgencia temporal:
+  //    0 = listos para salir ahora (de hoy o vencidos, sin hora futura ni esperar aviso)
+  //    1 = horas de entrega después hoy o esperar aviso
+  //    2 = días después (futuros)
+  let urgencyBucket = 0;
+  if (dayDiff > 0) {
+    urgencyBucket = 2;
+  } else if (isWaitNotice || (schedMs !== null && schedMs > nowMs + 15 * 60 * 1000)) {
+    urgencyBucket = 1;
+  }
+
+  const waitRank = isWaitNotice ? 1 : 0;
+  const preparedRank = order?.prepared ? 0 : 1;
+  const targetTimeMs = schedMs !== null ? schedMs : createdMs;
+
+  return {
+    statusRank,
+    urgencyBucket,
+    waitRank,
+    dayDiff,
+    typeRank,
+    preparedRank,
+    targetTimeMs,
+    createdMs,
+  };
+}
+
+function compareOrdersByPriority(a, b, nowMs) {
+  const pa = getOrderPriorityMeta(a, nowMs);
+  const pb = getOrderPriorityMeta(b, nowMs);
+
+  // 1. Estatus: primero en camino, luego pendiente, luego entregados
+  if (pa.statusRank !== pb.statusRank) return pa.statusRank - pb.statusRank;
+
+  // 2. Entregados / cancelados: vuelven a su orden inicial (created_at descendente)
+  if (pa.statusRank >= 2) {
+    return pb.createdMs - pa.createdMs;
+  }
+
+  // 3. Listos para salir (0) -> horas después hoy (1) -> días después (2)
+  if (pa.urgencyBucket !== pb.urgencyBucket) return pa.urgencyBucket - pb.urgencyBucket;
+
+  // Listos para salir ahora: primero delivery, luego pickup, luego preparados, luego más antiguo
+  if (pa.urgencyBucket === 0) {
+    if (pa.typeRank !== pb.typeRank) return pa.typeRank - pb.typeRank;
+    if (pa.preparedRank !== pb.preparedRank) return pa.preparedRank - pb.preparedRank;
+    return pa.targetTimeMs - pb.targetTimeMs;
+  }
+
+  // Horas después hoy / esperar aviso: programados más tempranos primero, esperar aviso después; a igual hora, delivery antes que pickup
+  if (pa.urgencyBucket === 1) {
+    if (pa.waitRank !== pb.waitRank) return pa.waitRank - pb.waitRank;
+    if (pa.waitRank === 0 && pa.targetTimeMs !== pb.targetTimeMs) {
+      return pa.targetTimeMs - pb.targetTimeMs;
+    }
+    if (pa.typeRank !== pb.typeRank) return pa.typeRank - pb.typeRank;
+    return pa.createdMs - pb.createdMs;
+  }
+
+  // Días después: día y hora más cercana primero; a igual fecha/hora, delivery antes que pickup
+  if (pa.dayDiff !== pb.dayDiff) return pa.dayDiff - pb.dayDiff;
+  if (pa.targetTimeMs !== pb.targetTimeMs) return pa.targetTimeMs - pb.targetTimeMs;
+  if (pa.typeRank !== pb.typeRank) return pa.typeRank - pb.typeRank;
+  return pa.createdMs - pb.createdMs;
+}
+
+function isWebOrder(order) {
+  if (!order) return false;
+  return Boolean(
+    order.created_by === 'public_online' ||
+    String(order.order_number || '').startsWith('WEB-') ||
+    String(order.quote_description || '').startsWith('ONLINE_ORDER') ||
+    String(order.notes || '').includes('[PEDIDO EN LÍNEA')
+  );
+}
+
+function isCoordinateOrUrlGarbage(str) {
+  if (!str) return true;
+  const s = str.trim();
+  if (s.length === 0) return true;
+  if (/@-?\d+\.\d+/.test(s)) return true;
+  if (/data=!|!\d+m|!\d+d|!3d|!4d|entry=ttu|g_ep=/.test(s)) return true;
+  if (/https?:|\/maps|\.goo\.gl|goo\.gl|g\.co/.test(s)) return true;
+  if (/%22[NSEW]|%C2%B0|[°'\"”][NSEW]|[\d.]+[°'\"”][\d.]+[NSEW]/i.test(s)) return true;
+  if (/^[-+0-9.,\s@\/%()]+$/.test(s)) return true;
+  const words = s.split(/[\s,./\\;:=+_\-()]+/).filter(w => w.length >= 3 && !/^[0-9]+$/.test(w) && !/^(data|ttu|data|hl|entry|maps|view|utm|http|https|www)$/i.test(w));
+  if (words.length === 0) return true;
+  return false;
+}
+
+function extractDeliveryReference(address, quoteDesc) {
+  if (quoteDesc && String(quoteDesc).includes('DIR_REF:')) {
+    const m = String(quoteDesc).match(/DIR_REF:([^|]*)/);
+    if (m && m[1] && m[1].trim()) return m[1].trim();
+  }
+  if (!address) return '';
+  const raw = String(address).trim();
+  if (!raw || raw === 'Ubicación GPS fijada en mapa' || raw === 'Delivery' || raw === 'Pickup en Tienda') {
+    return '';
+  }
+  const urlRegex = /https?:\/\/[^\s)"'<>]+|(?:maps\.app\.goo\.gl|goo\.gl\/maps|g\.co\/kgs)\/[^\s)"'<>]+/gi;
+  const cleaned = raw.replace(urlRegex, '').replace(/\(\s*\)/g, '').replace(/\s{2,}/g, ' ').trim();
+  if (!cleaned || cleaned === 'Ubicación GPS fijada en mapa' || cleaned === 'Delivery' || cleaned === 'Pickup en Tienda') {
+    return '';
+  }
+  if (isCoordinateOrUrlGarbage(cleaned)) {
+    return '';
+  }
+  return cleaned;
+}
+
+function parseWebOrderDetails(order) {
+  if (!order) {
+    return {
+      bankName: '',
+      ref4: '',
+      cleanNotes: '',
+      deliveryReference: '',
+      isExistingCustomer: false,
+      prevOrdersCount: 0,
+      inputCustomerName: '',
+      existingCustomerId: '',
+      existingCustomerName: '',
+    };
+  }
+  let bankName = '';
+  let ref4 = '';
+  let isExistingCustomer = false;
+  let prevOrdersCount = 0;
+  let inputCustomerName = '';
+  let existingCustomerId = '';
+  let existingCustomerName = '';
+  const qd = String(order.quote_description || '');
+  const rawNotes = String(order.notes || '');
+  const deliveryReference = order.delivery_reference || extractDeliveryReference(order.delivery_address, order.quote_description);
+
+  if (qd.includes('BANK:')) {
+    const mBank = qd.match(/BANK:([^|]*)/);
+    if (mBank && mBank[1]) bankName = mBank[1].trim();
+    const mRef = qd.match(/REF:([^|]*)/);
+    if (mRef && mRef[1]) ref4 = mRef[1].trim();
+  }
+  if (qd.includes('STATUS:EXISTING_CUSTOMER')) {
+    isExistingCustomer = true;
+  }
+  const mPrev = qd.match(/PREV_ORDERS:(\d+)/);
+  if (mPrev && mPrev[1]) {
+    prevOrdersCount = parseInt(mPrev[1], 10) || 0;
+  }
+  const mInputName = qd.match(/INPUT_NAME:([^|]*)/);
+  if (mInputName && mInputName[1]) {
+    inputCustomerName = mInputName[1].trim();
+  }
+  const mExistingId = qd.match(/EXISTING_ID:([^|]*)/);
+  if (mExistingId && mExistingId[1]) {
+    existingCustomerId = mExistingId[1].trim();
+  }
+  const mExistingName = qd.match(/EXISTING_NAME:([^|]*)/);
+  if (mExistingName && mExistingName[1]) {
+    existingCustomerName = mExistingName[1].trim();
+  }
+
+  if ((!bankName || !ref4) && rawNotes) {
+    if (!bankName) {
+      const mBank = rawNotes.match(/Banco(?: emisor)?:?\s*([^\n\r|]+)/i);
+      if (mBank && mBank[1]) bankName = mBank[1].trim();
+    }
+    if (!ref4) {
+      const mRef = rawNotes.match(/Ref(?:erencia)?(?:\s*\(últimos 4\))?:?\s*([^\n\r)|]+)/i);
+      if (mRef && mRef[1]) ref4 = mRef[1].trim();
+    }
+  }
+  if (!isExistingCustomer && rawNotes.includes('Registrado previamente')) {
+    isExistingCustomer = true;
+    const mReg = rawNotes.match(/Registrado previamente\s*\(([^,)]+)(?:,\s*(\d+)\s*pedidos?)?\)/i);
+    if (mReg) {
+      if (!existingCustomerName && mReg[1]) existingCustomerName = mReg[1].trim();
+      if (!prevOrdersCount && mReg[2]) prevOrdersCount = parseInt(mReg[2], 10) || 1;
+    }
+  }
+
+  let cleanNotes = rawNotes;
+  if (isWebOrder(order) && rawNotes) {
+    const lines = rawNotes.split(/\r?\n/);
+    const keptLines = [];
+    for (const line of lines) {
+      const t = line.trim();
+      if (!t) continue;
+      if (t.startsWith('[PEDIDO EN LÍNEA')) continue;
+      if (t.startsWith('📅 PEDIDO PROGRAMADO:')) continue;
+      if (/^Banco(?: emisor)?:/i.test(t)) continue;
+      if (/^Ref(?:erencia)?(?:\s*\(últimos 4\))?:/i.test(t)) continue;
+      if (/^Cliente:/i.test(t)) continue;
+      if (/^Capture de pago:/i.test(t)) continue;
+      if (/^Retiro en tienda$/i.test(t)) continue;
+      if (/^Método de pago:/i.test(t)) continue;
+      if (/^Productos:$/i.test(t)) continue;
+      if (/^Total USD:/i.test(t)) continue;
+      const mNotaCliente = t.match(/^Nota(?: del)? cliente:\s*(.+)$/i);
+      if (mNotaCliente) {
+        keptLines.push(mNotaCliente[1].trim());
+        continue;
+      }
+      keptLines.push(t);
+    }
+    cleanNotes = keptLines.join(' · ');
+  }
+
+  return {
+    bankName,
+    ref4,
+    cleanNotes,
+    deliveryReference,
+    isExistingCustomer,
+    prevOrdersCount,
+    inputCustomerName,
+    existingCustomerId,
+    existingCustomerName,
+  };
+}
+
+function getGoogleMapsUrl(order) {
+  if (!order) return null;
+  if (order.lat != null && order.lng != null && !isNaN(Number(order.lat)) && !isNaN(Number(order.lng))) {
+    return `https://www.google.com/maps?q=${Number(order.lat)},${Number(order.lng)}`;
+  }
+  if (order.delivery_address) {
+    const raw = String(order.delivery_address);
+    const all3d4d = [...raw.matchAll(/!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)/g)];
+    if (all3d4d.length > 0) {
+      const last = all3d4d[all3d4d.length - 1];
+      return `https://www.google.com/maps?q=${last[1]},${last[2]}`;
+    }
+    const mq = raw.match(/[?&](?:q|query|ll|center|destination)=(-?\d+\.\d+)\s*(?:,|%2C)\s*(-?\d+\.\d+)/i);
+    if (mq) return `https://www.google.com/maps?q=${mq[1]},${mq[2]}`;
+    const mPath = raw.match(/\/maps\/(?:search|place|dir\/[^/]*)\/\s*(-?\d+\.\d+)\s*(?:,|%2C|\+|\s)\s*\+?(-?\d+\.\d+)/i);
+    if (mPath) return `https://www.google.com/maps?q=${mPath[1]},${mPath[2]}`;
+    const mAt = raw.match(/@(-?\d+\.\d+),(-?\d+\.\d+)/);
+    if (mAt) return `https://www.google.com/maps?q=${mAt[1]},${mAt[2]}`;
+    const coordsMatch = raw.match(/(-?\d{1,2}\.\d{4,})\s*,\s*(-?\d{1,3}\.\d{4,})/);
+    if (coordsMatch) return `https://www.google.com/maps?q=${coordsMatch[1]},${coordsMatch[2]}`;
+    const urlMatch = raw.match(/https?:\/\/[^\s)]+/);
+    if (urlMatch) return urlMatch[0];
+    if (raw.trim() && raw.trim() !== 'Ubicación GPS fijada en mapa') {
+      return `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(raw.trim())}`;
+    }
+  }
+  return null;
+}
+
 function formatDateToYYYYMMDD(date) {
   if (!date) return '';
+  if (typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date.trim())) {
+    return date.trim();
+  }
   const d = new Date(date);
   if (isNaN(d.getTime())) return '';
   const y = d.getFullYear();
   const m = String(d.getMonth() + 1).padStart(2, '0');
   const day = String(d.getDate()).padStart(2, '0');
   return `${y}-${m}-${day}`;
+}
+
+function formatReportDayLabel(dateStr) {
+  if (!dateStr || typeof dateStr !== 'string') return '';
+  const parts = dateStr.split('-').map(Number);
+  if (parts.length !== 3 || parts.some(isNaN)) return dateStr.slice(5);
+  const [y, m, d] = parts;
+  const dt = new Date(Date.UTC(y, m - 1, d, 12, 0, 0));
+  const dayNames = ['Dom', 'Lun', 'Mar', 'Mié', 'Jue', 'Vie', 'Sáb'];
+  const monthNames = ['Ene', 'Feb', 'Mar', 'Abr', 'May', 'Jun', 'Jul', 'Ago', 'Sep', 'Oct', 'Nov', 'Dic'];
+  const wd = dayNames[dt.getUTCDay()] || '';
+  const mn = monthNames[(m || 1) - 1] || '';
+  return `${wd} ${String(d).padStart(2, '0')} ${mn}`;
 }
 
 const statusColors = {
@@ -238,7 +550,7 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
   const [flavorForm, setFlavorForm] = useState({ name: '', price_usd: '', available: true, stock: '', stock_unlimited: false, image: '', description: '' });
   const [showUserDialog, setShowUserDialog] = useState(false);
   const [editingUser, setEditingUser] = useState(null);
-  const [userForm, setUserForm] = useState({ name: '', username: '', password: '', role: 'operador', color: '#501122', allowed_panels: ['nuevo-pedido', 'pedidos', 'clientes', 'formulas'] });
+  const [userForm, setUserForm] = useState({ name: '', username: '', password: '', phone: '', role: 'operador', color: '#501122', allowed_panels: ['nuevo-pedido', 'pedidos', 'clientes', 'formulas'], whatsapp_access: false });
   const [exchangeRate, setExchangeRate] = useState('');
   const { notifications } = useNotifications();
 
@@ -257,6 +569,7 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
   const [editingCustomer, setEditingCustomer] = useState(null);
   const [customerForm, setCustomerForm] = useState({ name: '', prefix: '+58', phone: '', gender: null });
   const [onlineOrderGenders, setOnlineOrderGenders] = useState({}); // { [orderId]: 'M' | 'F' }
+  const [onlineOrderCustomerModes, setOnlineOrderCustomerModes] = useState({}); // { [orderId]: 'recurring' | 'new' }
 
   // Mobile back button closes dialogs instead of exiting the app
   useBackButtonClose(showFlavorDialog, () => setShowFlavorDialog(false));
@@ -270,9 +583,10 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
   // Report state
   const [report, setReport] = useState(null);
   const [reportPreset, setReportPreset] = useState('today');
-  const [reportDateFrom, setReportDateFrom] = useState(null);
-  const [reportDateTo, setReportDateTo] = useState(null);
+  const [reportDateFrom, setReportDateFrom] = useState(() => `${getCaracasTodayStr().slice(0, 7)}-01`);
+  const [reportDateTo, setReportDateTo] = useState(() => getCaracasTodayStr());
   const [loadingReport, setLoadingReport] = useState(false);
+  const [hiddenRotationFlavors, setHiddenRotationFlavors] = useState({});
   const reportStaleRef = useRef(false);
   const lastReportParamsRef = useRef('');
 
@@ -292,6 +606,10 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
   const [viewingReceiptOrder, setViewingReceiptOrder] = useState(null);
   useBackButtonClose(!!viewingReceiptOrder, () => setViewingReceiptOrder(null));
 
+  // Reject online order confirmation modal
+  const [rejectingOnlineOrder, setRejectingOnlineOrder] = useState(null);
+  useBackButtonClose(Boolean(rejectingOnlineOrder), () => setRejectingOnlineOrder(null));
+
   // Quotes (cotizaciones ficticias)
   const [quotes, setQuotes] = useState([]);
   const [resumingQuote, setResumingQuote] = useState(null);
@@ -305,76 +623,90 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
   const [stockDesc, setStockDesc] = useState('');
   useBackButtonClose(showStockDialog, () => setShowStockDialog(false));
 
-  // Finanzas
-  const [financeDate, setFinanceDate] = useState(() => getCaracasTodayStr());
-  const [financeData, setFinanceData] = useState(null);
-  const [loadingFinance, setLoadingFinance] = useState(false);
-  const [expandedFinanceDelivery, setExpandedFinanceDelivery] = useState(null);
-  const financeStaleRef = useRef(false);
-  const lastFinanceDateRef = useRef('');
   const clientStatsStaleRef = useRef(false);
   const lastClientParamsRef = useRef('');
   const widgetSettingsLoadedRef = useRef(false);
+  const quotesLoadedRef = useRef(false);
+
+  const applyRawOrders = useCallback((rawOrdersList) => {
+    const now = Date.now();
+    const rawOrders = Array.isArray(rawOrdersList) ? rawOrdersList : [];
+
+    // Preserve newly created optimistic orders that haven't landed in rawOrders yet
+    const pendingNewOrders = [];
+    for (const [id, value] of pendingOptimisticOrdersRef.current.entries()) {
+      if (value.isNew && value.order && now - value.timestamp < 15000) {
+        const alreadyInRaw = rawOrders.some(ro => ro.id === id || (ro.id && value.order.id && ro.id === value.order.id));
+        if (!alreadyInRaw) {
+          pendingNewOrders.push(value.order);
+        }
+      }
+    }
+
+    const mergedOrders = [
+      ...pendingNewOrders,
+      ...rawOrders
+        .filter(o => {
+          const pending = pendingOptimisticOrdersRef.current.get(o.id);
+          if (pending && pending.deleted && now - pending.timestamp < 15000) return false;
+          return true;
+        })
+        .map(o => {
+          const pending = pendingOptimisticOrdersRef.current.get(o.id);
+          if (pending && !pending.deleted && !pending.isNew) {
+            if (pending.patch?.status && o.status === pending.patch.status) {
+              pendingOptimisticOrdersRef.current.delete(o.id);
+              return o;
+            }
+            if (now - pending.timestamp < 15000) {
+              return { ...o, ...pending.patch };
+            }
+          }
+          return o;
+        })
+    ];
+
+    for (const [id, value] of pendingOptimisticOrdersRef.current.entries()) {
+      if (now - value.timestamp >= 15000) {
+        pendingOptimisticOrdersRef.current.delete(id);
+      }
+    }
+
+    setOrders(mergedOrders);
+    setLocalCache('admin_orders', mergedOrders);
+  }, []);
 
   const loadFast = useCallback(async () => {
     try {
-      const [st, ord, locs] = await Promise.all([
-        api.get('/dashboard/stats'),
+      const [ord, locs] = await Promise.all([
         api.get('/orders'),
         api.get('/delivery/locations').catch(() => ({ data: [] })),
       ]);
-      setStats(st.data);
-      setLocalCache('admin_stats', st.data);
-
-      const now = Date.now();
-      const rawOrders = ord.data || [];
-
-      // Preserve newly created optimistic orders that haven't landed in rawOrders yet
-      const pendingNewOrders = [];
-      for (const [id, value] of pendingOptimisticOrdersRef.current.entries()) {
-        if (value.isNew && value.order && now - value.timestamp < 15000) {
-          const alreadyInRaw = rawOrders.some(ro => ro.id === id || (ro.id && value.order.id && ro.id === value.order.id));
-          if (!alreadyInRaw) {
-            pendingNewOrders.push(value.order);
-          }
-        }
-      }
-
-      const mergedOrders = [
-        ...pendingNewOrders,
-        ...rawOrders
-          .filter(o => {
-            const pending = pendingOptimisticOrdersRef.current.get(o.id);
-            if (pending && pending.deleted && now - pending.timestamp < 15000) return false;
-            return true;
-          })
-          .map(o => {
-            const pending = pendingOptimisticOrdersRef.current.get(o.id);
-            if (pending && !pending.deleted && !pending.isNew) {
-              // If server raw order has caught up to the patched status, we can release the lock
-              if (pending.patch?.status && o.status === pending.patch.status) {
-                pendingOptimisticOrdersRef.current.delete(o.id);
-                return o;
-              }
-              // If lock is still fresh, preserve the optimistic patch to prevent race-condition reverting
-              if (now - pending.timestamp < 15000) {
-                return { ...o, ...pending.patch };
-              }
-            }
-            return o;
-          })
-      ];
-
-      for (const [id, value] of pendingOptimisticOrdersRef.current.entries()) {
-        if (now - value.timestamp >= 15000) {
-          pendingOptimisticOrdersRef.current.delete(id);
-        }
-      }
-
-      setOrders(mergedOrders);
-      setLocalCache('admin_orders', mergedOrders);
+      applyRawOrders(ord.data || []);
       setDeliveryLocations(locs.data || []);
     } catch { /* silencio en polling */ }
+  }, [applyRawOrders]);
+
+  const loadFlavorsOnly = useCallback(async () => {
+    try {
+      const fl = await api.get('/flavors');
+      if (Array.isArray(fl.data)) {
+        setFlavors(fl.data);
+        setLocalCache('flavors', fl.data);
+      }
+    } catch { /* ignore */ }
+  }, []);
+
+  const loadSettingsOnly = useCallback(async () => {
+    try {
+      const se = await api.get('/settings');
+      if (se.data) {
+        setSettings(se.data);
+        setLocalCache('settings', se.data);
+        syncCentralPointWithBackend(se.data);
+        setExchangeRate(String(se.data.exchange_rate_ves || 36.5));
+      }
+    } catch { /* ignore */ }
   }, []);
 
   const loadSlow = useCallback(async () => {
@@ -391,21 +723,56 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
     } catch { toast.error('Error cargando datos'); }
   }, [isAdmin]);
 
+  const loadBootstrap = useCallback(async () => {
+    try {
+      const { data } = await api.get('/dashboard/bootstrap');
+      if (!data) return;
+      if (Array.isArray(data.orders)) {
+        applyRawOrders(data.orders);
+      }
+      if (Array.isArray(data.delivery_locations)) {
+        setDeliveryLocations(data.delivery_locations);
+      }
+      if (Array.isArray(data.flavors)) {
+        setFlavors(data.flavors);
+        setLocalCache('flavors', data.flavors);
+      }
+      if (Array.isArray(data.users)) {
+        setUsers(data.users);
+        setLocalCache('users', data.users);
+      }
+      if (data.settings) {
+        setSettings(data.settings);
+        setLocalCache('settings', data.settings);
+        syncCentralPointWithBackend(data.settings);
+        setExchangeRate(String(data.settings.exchange_rate_ves || 36.5));
+      }
+      if (data.records) {
+        setLocalCache('dashboard_records', data.records);
+        setTopDays(data.records.top_days || []);
+      }
+      if (data.bank_logos && typeof data.bank_logos === 'object') {
+        setBankLogosFromRemote(data.bank_logos);
+      }
+      window.dispatchEvent(new CustomEvent('lubos:bootstrap-ready', { detail: data }));
+    } catch {
+      // Fallback if bootstrap fails
+      loadFast();
+      loadSlow();
+    }
+  }, [applyRawOrders, loadFast, loadSlow]);
+
   const loadAll = useCallback(async () => {
-    await Promise.all([loadFast(), loadSlow()]);
-  }, [loadFast, loadSlow]);
+    await loadBootstrap();
+  }, [loadBootstrap]);
 
   useEffect(() => {
-    loadFast();
-    loadSlow();
+    loadBootstrap();
 
     const onVisible = () => {
-      if (document.visibilityState === 'visible') {
-        loadFast();
-      }
+      loadFast();
     };
-    document.addEventListener('visibilitychange', onVisible);
-    window.addEventListener('focus', onVisible);
+    window.addEventListener('lubos:tab_visible', onVisible);
     // Refresco instantaneo cuando se crea/modifica un pedido o recurso
     const onLocationUpdate = (e) => {
       const payload = e.detail;
@@ -442,8 +809,24 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
         pendingOptimisticOrdersRef.current.set(detail.order_id, { deleted: true, timestamp: Date.now() });
         setOrders(prev => (Array.isArray(prev) ? prev : []).filter(o => o.id !== detail.order_id));
         setLocalCache('admin_orders', (getLocalCache('admin_orders') || []).filter(o => o.id !== detail.order_id));
-      } else if (detail?.action === 'delete_quote' && detail?.quote_id) {
-        setQuotes(prev => (Array.isArray(prev) ? prev : []).filter(q => q.id !== detail.quote_id));
+      } else if (detail?.action === 'delete_quote') {
+        const idsToDelete = new Set(
+          [
+            detail.quote_id,
+            detail.order_id,
+            ...(Array.isArray(detail.deleted_ids) ? detail.deleted_ids : []),
+          ].filter(Boolean)
+        );
+        const codeToDelete = detail.order_number || detail.previous_quote_code || null;
+        if (idsToDelete.size > 0 || codeToDelete) {
+          setQuotes(prev =>
+            (Array.isArray(prev) ? prev : []).filter(
+              q => !idsToDelete.has(q.id) && !(codeToDelete && q.order_number === codeToDelete)
+            )
+          );
+        } else if (quotesLoadedRef.current) {
+          loadQuotes();
+        }
       } else if (detail?.action === 'update_quote' && detail?.order) {
         setQuotes(prev => {
           const list = Array.isArray(prev) ? prev : [];
@@ -455,6 +838,7 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
         });
       } else if (detail?.action === 'status_change' && detail?.order_id && detail?.status) {
         const patch = {
+          ...(detail.order || {}),
           status: detail.status,
           delivered_at: detail.status === 'entregado' ? (detail.delivered_at || new Date().toISOString()) : (detail.status !== 'entregado' ? null : undefined),
           route_polyline: detail.route_polyline !== undefined ? detail.route_polyline : undefined,
@@ -482,26 +866,53 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
           setLocalCache('admin_orders', updated);
           return updated;
         });
-      } else if (detail?.action === 'create' && detail?.order) {
-        if (detail.order.is_quote || detail.order.status === 'cotizacion') {
-          setQuotes(prev => {
-            const list = Array.isArray(prev) ? prev : [];
-            const withoutTemps = list.filter(q => !q.id.startsWith('temp_') && q.id !== detail.order.id);
-            return [detail.order, ...withoutTemps];
-          });
+      } else if (detail?.action === 'convert_quote') {
+        const idsToRemove = new Set(
+          [
+            detail.quote_id,
+            ...(Array.isArray(detail.deleted_ids) ? detail.deleted_ids : []),
+          ].filter(Boolean)
+        );
+        const prevQuoteCode = detail.previous_quote_code || null;
+        if (idsToRemove.size > 0 || prevQuoteCode) {
+          setQuotes(prev =>
+            (Array.isArray(prev) ? prev : []).filter(
+              q => !idsToRemove.has(q.id) && !(prevQuoteCode && q.order_number === prevQuoteCode)
+            )
+          );
+        } else if (quotesLoadedRef.current) {
           loadQuotes();
-        } else {
+        }
+
+        if (detail?.order && !detail.order.is_quote && detail.order.status !== 'cotizacion') {
           setOrders(prev => {
             const list = Array.isArray(prev) ? prev : [];
-            const withoutTemps = list.filter(o => !o.id.startsWith('temp_') && o.id !== detail.order.id);
+            const withoutTemps = list.filter(o => !String(o.id).startsWith('temp_') && o.id !== detail.order.id);
             const updated = [detail.order, ...withoutTemps];
             setLocalCache('admin_orders', updated);
             return updated;
           });
+        } else {
           loadFast();
         }
-      } else if (detail?.action === 'delete_quote' || detail?.action === 'convert_quote') {
-        loadQuotes();
+      } else if (detail?.action === 'create' && detail?.order) {
+        if (detail.is_quote || detail.order.is_quote || detail.order.status === 'cotizacion') {
+          setQuotes(prev => {
+            const list = Array.isArray(prev) ? prev : [];
+            const withoutTemps = list.filter(q => !String(q.id).startsWith('temp_') && q.id !== detail.order.id);
+            return [detail.order, ...withoutTemps];
+          });
+        } else {
+          setOrders(prev => {
+            const list = Array.isArray(prev) ? prev : [];
+            const withoutTemps = list.filter(o => !String(o.id).startsWith('temp_') && o.id !== detail.order.id);
+            const updated = [detail.order, ...withoutTemps];
+            setLocalCache('admin_orders', updated);
+            return updated;
+          });
+        }
+      } else if (detail?.is_quote) {
+        if (quotesLoadedRef.current) loadQuotes();
       } else {
         loadFast();
       }
@@ -509,26 +920,21 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
       // Mark other background sections as stale so they refresh when user switches to them
       reportStaleRef.current = true;
       clientStatsStaleRef.current = true;
-      financeStaleRef.current = true;
     };
-    const onNotifsSync = () => loadFast();
-    const onFlavorsSync = () => loadSlow();
-    const onSettingsSync = () => loadSlow();
+    const onFlavorsSync = () => loadFlavorsOnly();
+    const onSettingsSync = () => loadSettingsOnly();
 
     window.addEventListener('lubos:orders-changed', onOrdersSync);
-    window.addEventListener('lubos:notifications-changed', onNotifsSync);
     window.addEventListener('lubos:flavors-changed', onFlavorsSync);
     window.addEventListener('lubos:settings-changed', onSettingsSync);
     return () => {
-      document.removeEventListener('visibilitychange', onVisible);
-      window.removeEventListener('focus', onVisible);
+      window.removeEventListener('lubos:tab_visible', onVisible);
       window.removeEventListener('lubos:location_update', onLocationUpdate);
       window.removeEventListener('lubos:orders-changed', onOrdersSync);
-      window.removeEventListener('lubos:notifications-changed', onNotifsSync);
       window.removeEventListener('lubos:flavors-changed', onFlavorsSync);
       window.removeEventListener('lubos:settings-changed', onSettingsSync);
     };
-  }, [loadFast, loadSlow]);
+  }, [loadBootstrap, loadFast, loadFlavorsOnly, loadSettingsOnly]);
 
   const loadClientStats = useCallback(async (searchQuery = clientSearch) => {
     const cached = getLocalCache('admin_client_stats');
@@ -582,8 +988,11 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
     try {
       const params = {};
       if (reportPreset === 'custom') {
-        if (reportDateFrom) params.date_from = formatDateToYYYYMMDD(reportDateFrom);
-        if (reportDateTo) params.date_to = formatDateToYYYYMMDD(reportDateTo);
+        params.preset = 'custom';
+        const fromStr = formatDateToYYYYMMDD(reportDateFrom) || getCaracasTodayStr();
+        const toStr = formatDateToYYYYMMDD(reportDateTo) || getCaracasTodayStr();
+        params.date_from = fromStr;
+        params.date_to = toStr;
       } else {
         params.preset = reportPreset;
       }
@@ -604,10 +1013,76 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
     }
   }, [activeSection, reportPreset, reportDateFrom, reportDateTo, loadReport, report]);
 
+  // Actualización en memoria vía SSE de visitas a páginas de clientes (0 consultas extra al servidor)
+  useEffect(() => {
+    const onPageVisitsUpdated = (e) => {
+      const payload = e?.detail;
+      if (!payload || !payload.date) return;
+      setReport((prev) => {
+        if (!prev) return prev;
+        const dailyList = Array.isArray(prev.page_visits?.daily) ? [...prev.page_visits.daily] : [];
+        const dayIdx = dailyList.findIndex((d) => d.date === payload.date);
+        if (dayIdx === -1) {
+          // Si el filtro activo no incluye la fecha del evento (ej. "ayer"), no altera el período mostrado
+          if (reportPreset !== 'today') return prev;
+          dailyList.push({
+            date: payload.date,
+            sales_visits: Number(payload.sales) || 0,
+            tracking_visits: Number(payload.tracking) || 0,
+            cart_started: Number(payload.cart_started) || 0,
+            details_reached: Number(payload.details_reached) || 0,
+            payment_reached: Number(payload.payment_reached) || 0,
+            total_visits: (Number(payload.sales) || 0) + (Number(payload.tracking) || 0),
+          });
+        } else {
+          dailyList[dayIdx] = {
+            ...dailyList[dayIdx],
+            sales_visits: Number(payload.sales) || 0,
+            tracking_visits: Number(payload.tracking) || 0,
+            cart_started: Number(payload.cart_started ?? dailyList[dayIdx].cart_started) || 0,
+            details_reached: Number(payload.details_reached ?? dailyList[dayIdx].details_reached) || 0,
+            payment_reached: Number(payload.payment_reached ?? dailyList[dayIdx].payment_reached) || 0,
+            total_visits: (Number(payload.sales) || 0) + (Number(payload.tracking) || 0),
+          };
+        }
+        const sales_visits = dailyList.reduce((acc, d) => acc + (Number(d.sales_visits) || 0), 0);
+        const tracking_visits = dailyList.reduce((acc, d) => acc + (Number(d.tracking_visits) || 0), 0);
+        const cart_started = dailyList.reduce((acc, d) => acc + (Number(d.cart_started) || 0), 0);
+        const details_reached = dailyList.reduce((acc, d) => acc + (Number(d.details_reached) || 0), 0);
+        const payment_reached = dailyList.reduce((acc, d) => acc + (Number(d.payment_reached) || 0), 0);
+        const total_visits = sales_visits + tracking_visits;
+        return {
+          ...prev,
+          summary: {
+            ...(prev.summary || {}),
+            sales_visits,
+            tracking_visits,
+            total_page_visits: total_visits,
+            cart_started,
+            details_reached,
+            payment_reached,
+          },
+          page_visits: {
+            sales_visits,
+            tracking_visits,
+            cart_started,
+            details_reached,
+            payment_reached,
+            total_visits,
+            daily: dailyList,
+          },
+        };
+      });
+    };
+    window.addEventListener('lubos:page-visits-updated', onPageVisitsUpdated);
+    return () => window.removeEventListener('lubos:page-visits-updated', onPageVisitsUpdated);
+  }, [reportPreset]);
+
   const exportReport = async () => {
     try {
       const params = {};
       if (reportPreset === 'custom') {
+        params.preset = 'custom';
         if (reportDateFrom) params.date_from = formatDateToYYYYMMDD(reportDateFrom);
         if (reportDateTo) params.date_to = formatDateToYYYYMMDD(reportDateTo);
       } else {
@@ -705,46 +1180,33 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
   }, [activeSection, configSubSection, loadWidgetSettings, widgetSettings]);
 
   const loadQuotes = useCallback(async () => {
-    try { setQuotes((await api.get('/quotes')).data); }
-    catch (e) { console.warn('[Admin] quotes load failed:', e?.message || e); }
-  }, []);
-  useEffect(() => { loadQuotes(); }, [loadQuotes]);
-
-  const loadFinance = useCallback(async () => {
-    setLoadingFinance(true);
     try {
-      const { data } = await api.get('/finance/daily', { params: { date: financeDate } });
-      setFinanceData(data);
-      financeStaleRef.current = false;
-      lastFinanceDateRef.current = financeDate;
-    } catch (e) { toast.error('Error cargando finanzas'); console.warn('[Admin] finance load failed:', e?.message || e); }
-    setLoadingFinance(false);
-  }, [financeDate]);
+      setQuotes((await api.get('/quotes')).data);
+      quotesLoadedRef.current = true;
+    } catch (e) { console.warn('[Admin] quotes load failed:', e?.message || e); }
+  }, []);
 
   useEffect(() => {
-    if (activeSection === 'finanzas') {
-      if (!financeData || financeStaleRef.current || financeDate !== lastFinanceDateRef.current) {
-        loadFinance();
-      }
+    if (activeSection === 'nuevo-pedido' && !quotesLoadedRef.current) {
+      loadQuotes();
     }
-  }, [activeSection, financeDate, loadFinance, financeData]);
+  }, [activeSection, loadQuotes]);
 
   // Top 5 historical days for Resumen
-  const [topDays, setTopDays] = useState([]);
+  const [topDays, setTopDays] = useState(() => getLocalCache('dashboard_records')?.top_days || []);
   const loadTopDays = useCallback(async () => {
     try {
       const { data } = await api.get('/dashboard/records');
-      setTopDays(data.top_days || []);
+      if (data) setLocalCache('dashboard_records', data);
+      setTopDays(data?.top_days || []);
     } catch (e) { console.warn('[Admin] top_days load failed:', e?.message || e); }
   }, []);
 
   useEffect(() => {
-    if (activeSection === 'resumen') {
-      if (topDays.length === 0 || reportStaleRef.current) {
-        loadTopDays();
-      }
+    if (activeSection === 'resumen' && reportStaleRef.current) {
+      loadTopDays();
     }
-  }, [activeSection, loadTopDays, topDays.length]);
+  }, [activeSection, loadTopDays]);
 
   const deleteQuote = async (qid) => {
     const previousQuotes = quotes;
@@ -867,9 +1329,9 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
     };
     applyOptimisticOrderUpdate(orderId, patch);
     if (prevStatus === 'sin_pagar' && status === 'pendiente') {
-      playNotificationSound('new_sale'); // caja registradora instantanea
+      playNotificationSound('new_sale', orderId); // caja registradora instantanea
     }
-    notifyLocalChange('orders_changed', { order_id: orderId, action: 'status_change', status, delivered_at: patch.delivered_at, self: true });
+    notifyLocalChange('orders_changed', { order_id: orderId, action: 'status_change', previous_status: prevStatus, status, delivered_at: patch.delivered_at, self: true });
     toast.success('Estado actualizado');
 
     try {
@@ -909,47 +1371,143 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
   };
 
   const handleApproveOnlineOrder = async (uo) => {
-    const selectedGender = onlineOrderGenders[uo.id];
+    const parsedWeb = parseWebOrderDetails(uo);
+    const cleanPhone = String(uo.customer_phone || '').replace(/[^0-9]/g, '');
+    const last10 = cleanPhone.length >= 10 ? cleanPhone.slice(-10) : cleanPhone;
+    const customersList = clientStats?.customers || getLocalCache('customers') || [];
+    const rawList = Array.isArray(customersList) ? customersList : (customersList.customers || []);
+    const localMatchedCustomer = rawList.find((c) => {
+      if (uo.customer_id && c?.id === uo.customer_id) return true;
+      const cPhone = String(c?.phone || '').replace(/[^0-9]/g, '');
+      if (!cPhone || !cleanPhone) return false;
+      const cLast10 = cPhone.length >= 10 ? cPhone.slice(-10) : cPhone;
+      return cLast10 === last10 || cPhone === cleanPhone;
+    });
 
-    // If customer exists or gender selected, update/save customer contact info in database
+    const existingCustomer = uo.matched_customer || localMatchedCustomer || (
+      (parsedWeb.isExistingCustomer || uo.customer_id)
+        ? {
+            id: uo.customer_id || parsedWeb.existingCustomerId || null,
+            name: parsedWeb.existingCustomerName || uo.customer_name,
+            phone: uo.customer_phone,
+            gender: uo.customer_gender || null,
+            order_count: Math.max(parsedWeb.prevOrdersCount || 1, 1),
+          }
+        : null
+    );
+
+    const hasExistingCustomer = Boolean(existingCustomer);
+    const customerMode = hasExistingCustomer ? (onlineOrderCustomerModes[uo.id] || 'recurring') : 'new';
+    const isAssigningToRecurring = hasExistingCustomer && customerMode === 'recurring';
+    const inputCustomerName = uo.input_customer_name || parsedWeb.inputCustomerName || uo.customer_name;
+    const selectedGender = onlineOrderGenders[uo.id] || (isAssigningToRecurring ? (existingCustomer?.gender || uo.customer_gender) : null) || null;
+
+    const preservedName = isAssigningToRecurring
+      ? (existingCustomer?.name || uo.customer_name)
+      : (inputCustomerName || uo.customer_name);
+    const preservedPhone = isAssigningToRecurring
+      ? (existingCustomer?.phone || uo.customer_phone)
+      : uo.customer_phone;
+    const preservedCustomerId = isAssigningToRecurring
+      ? (existingCustomer?.id || uo.customer_id || null)
+      : null;
+    const preservedGender = selectedGender || (isAssigningToRecurring ? (existingCustomer?.gender || uo.customer_gender || null) : null);
+    const nowIso = new Date().toISOString();
+
+    const optimisticPatch = {
+      status: 'pendiente',
+      paid_at: nowIso,
+      updated_at: nowIso,
+      customer_id: preservedCustomerId,
+      customer_name: preservedName,
+      customer_phone: preservedPhone,
+      customer_gender: preservedGender,
+    };
+
+    applyOptimisticOrderUpdate(uo.id, optimisticPatch);
+    playNotificationSound('new_sale', uo.id);
+    notifyLocalChange('orders_changed', {
+      order_id: uo.id,
+      action: 'status_change',
+      previous_status: 'sin_pagar',
+      status: 'pendiente',
+      order: { ...uo, ...optimisticPatch },
+      self: true,
+    });
+    toast.success(
+      isAssigningToRecurring
+        ? `Pedido aprobado y asignado a ${preservedName}`
+        : `Pedido aprobado (nuevo cliente: ${preservedName})`
+    );
+
     try {
-      if (uo.customer_id) {
-        await api.put(`/customers/${uo.customer_id}`, {
-          name: uo.customer_name,
-          phone: uo.customer_phone,
-          ...(selectedGender ? { gender: selectedGender } : {}),
+      const res = await api.patch(`/orders/${uo.id}/status`, {
+        status: 'pendiente',
+        customer_mode: customerMode,
+        ...(isAssigningToRecurring && preservedCustomerId ? { customer_id: preservedCustomerId } : {}),
+        customer_name: preservedName,
+        ...(selectedGender ? { gender: selectedGender } : {}),
+      });
+      if (res.data?.order) {
+        const serverOrder = res.data.order;
+        applyOptimisticOrderUpdate(uo.id, serverOrder);
+        notifyLocalChange('orders_changed', {
+          order_id: uo.id,
+          action: 'status_change',
+          previous_status: 'sin_pagar',
+          status: 'pendiente',
+          order: serverOrder,
+          self: true,
         });
-        if (clientStats && Array.isArray(clientStats.customers)) {
-          setClientStats(prev => ({
-            ...prev,
-            customers: (prev.customers || []).map(c =>
-              c.id === uo.customer_id ? { ...c, ...(selectedGender ? { gender: selectedGender } : {}), name: uo.customer_name, phone: uo.customer_phone } : c
-            ),
-          }));
-        }
-        notifyLocalChange('customers_changed', { self: true });
-      } else if (uo.customer_name && uo.customer_phone) {
-        const createRes = await api.post('/customers', {
-          name: uo.customer_name,
-          phone: uo.customer_phone,
-          gender: selectedGender || null,
-        }).catch(err => {
-          if (err.response?.status === 409) return null;
-          throw err;
-        });
-        if (createRes?.data?.id) {
-          await api.post(`/orders/${uo.id}/assign-customer`, {
-            customer_id: createRes.data.id,
-          }).catch(() => {});
-        }
-        notifyLocalChange('customers_changed', { self: true });
       }
-    } catch (e) {
-      console.warn('Could not update customer contact on approve:', e);
+      notifyLocalChange('customers_changed', { self: true });
+      if (activeSection === 'clientes') {
+        loadClientStats();
+      } else {
+        clientStatsStaleRef.current = true;
+      }
+    } catch (err) {
+      clearOptimisticOrderUpdate(uo.id);
+      setOrders(p => p.map(o => o.id === uo.id ? { ...o, status: 'sin_pagar' } : o));
+      toast.error(err.response?.data?.detail || 'Error al aprobar pedido');
     }
+  };
 
-    // Update order status to 'pendiente' (active order in preparation)
-    await updateStatus(uo.id, 'pendiente');
+  const handleRejectOnlineOrder = async (uo) => {
+    if (!uo) return;
+    const prevOrder = orders.find((o) => o.id === uo.id);
+
+    pendingOptimisticOrdersRef.current.set(uo.id, { deleted: true, timestamp: Date.now() });
+    setOrders((p) => p.filter((o) => o.id !== uo.id));
+    notifyLocalChange('orders_changed', {
+      order_id: uo.id,
+      action: 'delete',
+      previous_status: 'sin_pagar',
+      status: 'cancelado',
+      deleted: true,
+      self: true,
+    });
+
+    setRejectingOnlineOrder(null);
+    toast.success('Pedido rechazado y eliminado');
+    try {
+      const res = await api.patch(`/orders/${uo.id}/status`, {
+        status: 'cancelado',
+      });
+      if (res.data?.deleted) {
+        pendingOptimisticOrdersRef.current.set(uo.id, { deleted: true, timestamp: Date.now() });
+        setOrders((p) => p.filter((o) => o.id !== uo.id));
+        setLocalCache('admin_orders', (getLocalCache('admin_orders') || []).filter((o) => o.id !== uo.id));
+      } else if (res.data?.order) {
+        applyOptimisticOrderUpdate(uo.id, res.data.order);
+      }
+    } catch (err) {
+      clearOptimisticOrderUpdate(uo.id);
+      if (prevOrder) {
+        setOrders((p) => (p.some((o) => o.id === uo.id) ? p.map((o) => (o.id === uo.id ? prevOrder : o)) : [prevOrder, ...p]));
+      }
+      toast.error(err.response?.data?.detail || 'Error al rechazar pedido');
+    }
   };
 
   // Resize and compress image to a square 256x256 base64 JPEG
@@ -983,9 +1541,11 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
       name: '',
       username: '',
       password: '',
+      phone: '',
       role: 'operador',
       color: '#501122',
       allowed_panels: ['nuevo-pedido', 'pedidos', 'clientes', 'formulas'],
+      whatsapp_access: false,
     });
     setShowUserDialog(true);
   };
@@ -1002,9 +1562,11 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
       name: u.name,
       username: u.username,
       password: '',
+      phone: u.phone || '',
       role: u.role === 'vendedor' ? 'operador' : u.role,
       color: u.color || '#501122',
       allowed_panels: parsedAllowed,
+      whatsapp_access: Boolean(u.whatsapp_access),
     });
     setShowUserDialog(true);
   };
@@ -1027,12 +1589,16 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
       ? (Array.isArray(userForm.allowed_panels) && userForm.allowed_panels.length > 0 ? userForm.allowed_panels.filter(p => p !== 'config') : ['nuevo-pedido', 'pedidos', 'clientes', 'formulas'])
       : (userForm.role === 'admin' ? ['resumen', 'pedidos', 'nuevo-pedido', 'finanzas', 'clientes', 'produccion', 'formulas'] : []);
 
+    const cleanPhone = (userForm.phone || '').trim() || null;
+
     const payload = {
       name: userForm.name,
       username: userForm.username,
+      phone: cleanPhone,
       role: userForm.role,
       color: userForm.color || '#501122',
       allowed_panels: allowedPanelsToSave,
+      whatsapp_access: Boolean(userForm.whatsapp_access),
     };
     if (userForm.password) payload.password = userForm.password;
 
@@ -1042,9 +1608,11 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
       id: tempId,
       name: userForm.name,
       username: userForm.username,
+      phone: cleanPhone,
       role: userForm.role,
       color: userForm.color || '#501122',
       allowed_panels: allowedPanelsToSave,
+      whatsapp_access: Boolean(userForm.whatsapp_access),
     };
 
     // 0ms Optimistic UI update
@@ -1060,7 +1628,10 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
 
     try {
       if (editingUser) {
-        await api.put(`/users/${editingUser.id}`, payload);
+        const res = await api.put(`/users/${editingUser.id}`, payload);
+        if (res.data?.id) {
+          setUsers(p => p.map(u => u.id === editingUser.id ? res.data : u));
+        }
       } else {
         const res = await api.post('/users', { ...payload, password: userForm.password });
         if (res.data?.id) {
@@ -1070,6 +1641,22 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
     } catch (err) {
       setUsers(prevUsers);
       toast.error(err.response?.data?.detail || 'Error al guardar usuario');
+    }
+  };
+  const toggleUserWhatsappAccess = async (user) => {
+    const nextVal = !Boolean(user.whatsapp_access);
+    const prevUsers = [...users];
+    setUsers(p => p.map(u => u.id === user.id ? { ...u, whatsapp_access: nextVal } : u));
+    notifyLocalChange('users_changed', { self: true });
+    try {
+      const res = await api.patch(`/users/${user.id}/whatsapp-access`, { whatsapp_access: nextVal });
+      if (res.data?.id) {
+        setUsers(p => p.map(u => u.id === user.id ? res.data : u));
+      }
+      toast.success(nextVal ? `Acceso al WhatsApp activado para ${user.name}` : `Acceso al WhatsApp desactivado para ${user.name}`);
+    } catch (err) {
+      setUsers(prevUsers);
+      toast.error(err.response?.data?.detail || 'Error al actualizar acceso al WhatsApp');
     }
   };
   const deleteUser = async (id) => {
@@ -1213,7 +1800,13 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
     notifyLocalChange('orders_changed', { self: true });
     toast.success('Pedido cancelado');
     try {
-      await api.patch(`/orders/${orderId}/status`, { status: 'cancelado' });
+      const res = await api.patch(`/orders/${orderId}/status`, { status: 'cancelado' });
+      if (res.data?.deleted) {
+        pendingOptimisticOrdersRef.current.set(orderId, { deleted: true, timestamp: Date.now() });
+        setOrders(p => p.filter(o => o.id !== orderId));
+        setLocalCache('admin_orders', (getLocalCache('admin_orders') || []).filter(o => o.id !== orderId));
+        notifyLocalChange('customers_changed', { self: true });
+      }
     } catch (err) {
       clearOptimisticOrderUpdate(orderId);
       if (prevOrder) setOrders(p => p.map(o => o.id === orderId ? prevOrder : o));
@@ -1392,6 +1985,239 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
   const pendingPickups = useMemo(() => safeOrdersList.filter(o => o.order_type === 'pickup' && o.status === 'pendiente'), [safeOrdersList]);
   const availableFlavors = useMemo(() => flavors.filter(f => f.available), [flavors]);
 
+  // Orden por prioridades en Pedidos + animación FLIP estilo /mapaentregas
+  const ordersForList = useMemo(() => {
+    const filtered = safeOrdersList.filter(o => {
+      if (o.status === 'sin_pagar') return false;
+
+      const isAllStatus = !statusFilter || statusFilter.includes('all') || statusFilter.length === 0;
+      if (!isAllStatus && !statusFilter.includes(o.status)) return false;
+
+      if (typeFilter && typeFilter !== 'all' && o.order_type !== typeFilter) return false;
+
+      const isAllTime = !timeFilter || timeFilter.includes('all') || timeFilter.length === 0;
+      if (!isAllTime) {
+        const isToday = isOrderToday(o);
+        const isFuture = isOrderFuture(o);
+        const matchToday = timeFilter.includes('hoy') && isToday;
+        const matchFuture = timeFilter.includes('futuros') && isFuture;
+        if (!matchToday && !matchFuture) return false;
+      }
+
+      return true;
+    });
+
+    const nowMs = Date.now();
+    return [...filtered].sort((a, b) => compareOrdersByPriority(a, b, nowMs));
+  }, [safeOrdersList, statusFilter, timeFilter, typeFilter]);
+
+  const visibleOrdersForList = useMemo(() => {
+    return ordersForList.slice(0, pedidosLimit);
+  }, [ordersForList, pedidosLimit]);
+
+  const orderCardElementsRef = useRef(new Map());
+  const orderPrevRectsRef = useRef(new Map());
+  const orderPrevStatusMapRef = useRef(new Map());
+  const orderAnimInitializedRef = useRef(false);
+  const orderLastFilterSigRef = useRef('');
+  const orderHighlightTimersRef = useRef(new Map());
+  const [orderCardHighlights, setOrderCardHighlights] = useState({});
+
+  useEffect(() => {
+    const timersMap = orderHighlightTimersRef.current;
+    return () => {
+      timersMap.forEach(t => clearTimeout(t));
+      timersMap.clear();
+    };
+  }, []);
+
+  const registerOrderCardRef = useCallback((orderId, el) => {
+    const key = String(orderId);
+    if (el) {
+      orderCardElementsRef.current.set(key, el);
+    } else {
+      orderCardElementsRef.current.delete(key);
+    }
+  }, []);
+
+  useLayoutEffect(() => {
+    const filterSig = `${activeSection}|${(statusFilter || []).join(',')}|${(timeFilter || []).join(',')}|${typeFilter}|${pedidosLimit}`;
+
+    if (activeSection !== 'pedidos') {
+      orderAnimInitializedRef.current = false;
+      orderPrevRectsRef.current = new Map();
+      orderPrevStatusMapRef.current = new Map();
+      orderLastFilterSigRef.current = filterSig;
+      return;
+    }
+
+    const currentRects = new Map();
+    const currentStatuses = new Map();
+
+    visibleOrdersForList.forEach(o => {
+      const idStr = String(o.id);
+      currentStatuses.set(idStr, o.status);
+      const el = orderCardElementsRef.current.get(idStr);
+      if (el) {
+        currentRects.set(idStr, el.getBoundingClientRect());
+      }
+    });
+
+    ordersForList.forEach(o => {
+      currentStatuses.set(String(o.id), o.status);
+    });
+
+    if (!orderAnimInitializedRef.current || orderLastFilterSigRef.current !== filterSig) {
+      orderLastFilterSigRef.current = filterSig;
+      if (visibleOrdersForList.length > 0 || safeOrdersList.length > 0) {
+        orderAnimInitializedRef.current = true;
+        orderPrevRectsRef.current = currentRects;
+        orderPrevStatusMapRef.current = currentStatuses;
+      }
+      return;
+    }
+
+    const newHighlights = {};
+    const springEasing = 'cubic-bezier(0.22, 1, 0.36, 1)';
+
+    visibleOrdersForList.forEach(o => {
+      const idStr = String(o.id);
+      const el = orderCardElementsRef.current.get(idStr);
+      const nextRect = currentRects.get(idStr);
+      if (!el || !nextRect || typeof el.animate !== 'function') return;
+
+      if (typeof el.getAnimations === 'function') {
+        el.getAnimations().forEach(a => a.cancel());
+      }
+
+      const prevRect = orderPrevRectsRef.current.get(idStr);
+      const prevStatus = orderPrevStatusMapRef.current.get(idStr);
+
+      // 1. Nuevo pedido entrando a la lista
+      if (!prevStatus) {
+        newHighlights[idStr] = 'new';
+        el.animate(
+          [
+            { opacity: 0, transform: 'translateY(-28px) scale(0.96)' },
+            { opacity: 1, transform: 'translateY(2px) scale(1.01)', offset: 0.72 },
+            { opacity: 1, transform: 'translateY(0px) scale(1)' },
+          ],
+          { duration: 560, easing: springEasing }
+        );
+        return;
+      }
+
+      // 2. Pedido pasa a "en_camino" (sube al inicio con resalte azul)
+      if (prevStatus !== 'en_camino' && o.status === 'en_camino') {
+        newHighlights[idStr] = 'to_en_camino';
+        const deltaY = prevRect ? prevRect.top - nextRect.top : 24;
+        el.animate(
+          [
+            { transform: `translateY(${deltaY}px) scale(0.97)` },
+            { transform: 'translateY(-3px) scale(1.015)', offset: 0.7 },
+            { transform: 'translateY(0px) scale(1)' },
+          ],
+          { duration: 600, easing: springEasing }
+        );
+        return;
+      }
+
+      // 3. Pedido pasa a "entregado" (baja al grupo de entregados en su orden inicial)
+      if (prevStatus !== 'entregado' && o.status === 'entregado') {
+        newHighlights[idStr] = 'to_entregado';
+        const deltaY = prevRect ? prevRect.top - nextRect.top : -36;
+        el.animate(
+          [
+            { transform: `translateY(${deltaY}px) scale(1.02)` },
+            { transform: 'translateY(2px) scale(0.99)', offset: 0.75 },
+            { transform: 'translateY(0px) scale(1)' },
+          ],
+          { duration: 600, easing: springEasing }
+        );
+        return;
+      }
+
+      // 4. Tarjeta existente que cambia de posición por reordenamiento de prioridades
+      if (prevRect) {
+        const deltaY = prevRect.top - nextRect.top;
+        if (Math.abs(deltaY) > 1.5) {
+          el.animate(
+            [
+              { transform: `translateY(${deltaY}px)` },
+              { transform: 'translateY(0px)' },
+            ],
+            { duration: 520, easing: springEasing }
+          );
+        }
+      }
+    });
+
+    orderPrevRectsRef.current = currentRects;
+    orderPrevStatusMapRef.current = currentStatuses;
+
+    if (Object.keys(newHighlights).length > 0) {
+      setOrderCardHighlights(prev => ({ ...prev, ...newHighlights }));
+      Object.keys(newHighlights).forEach((k) => {
+        const prevTimer = orderHighlightTimersRef.current.get(k);
+        if (prevTimer) clearTimeout(prevTimer);
+        const timer = setTimeout(() => {
+          orderHighlightTimersRef.current.delete(k);
+          setOrderCardHighlights(prev => {
+            if (!prev[k]) return prev;
+            const copy = { ...prev };
+            delete copy[k];
+            return copy;
+          });
+        }, 1800);
+        orderHighlightTimersRef.current.set(k, timer);
+      });
+    }
+  }, [visibleOrdersForList, ordersForList, safeOrdersList.length, activeSection, statusFilter, timeFilter, typeFilter, pedidosLimit]);
+
+  // Accordion & carousel state for pending online orders
+  const [unpaidAccordionOpen, setUnpaidAccordionOpen] = useState(false);
+  const unpaidCarouselRef = useRef(null);
+  const [canScrollUnpaidLeft, setCanScrollUnpaidLeft] = useState(false);
+  const [canScrollUnpaidRight, setCanScrollUnpaidRight] = useState(false);
+
+  const updateUnpaidCarouselScroll = useCallback(() => {
+    const el = unpaidCarouselRef.current;
+    if (!el) {
+      setCanScrollUnpaidLeft(false);
+      setCanScrollUnpaidRight(false);
+      return;
+    }
+    setCanScrollUnpaidLeft(el.scrollLeft > 4);
+    setCanScrollUnpaidRight(el.scrollLeft + el.clientWidth < el.scrollWidth - 4);
+  }, []);
+
+  useEffect(() => {
+    if (unpaidAccordionOpen) {
+      const t = setTimeout(updateUnpaidCarouselScroll, 60);
+      window.addEventListener('resize', updateUnpaidCarouselScroll);
+      return () => {
+        clearTimeout(t);
+        window.removeEventListener('resize', updateUnpaidCarouselScroll);
+      };
+    }
+  }, [unpaidAccordionOpen, unpaidOrders.length, updateUnpaidCarouselScroll]);
+
+  // Auto-abrir la sección de pedidos por aprobar cuando llega un nuevo pedido online
+  useEffect(() => {
+    const onNewOnline = () => {
+      setUnpaidAccordionOpen(true);
+    };
+    window.addEventListener('lubos:new_online_order', onNewOnline);
+    return () => window.removeEventListener('lubos:new_online_order', onNewOnline);
+  }, []);
+
+  const scrollUnpaidCarousel = (dir) => {
+    const el = unpaidCarouselRef.current;
+    if (!el) return;
+    el.scrollBy({ left: dir * 350, behavior: 'smooth' });
+    setTimeout(updateUnpaidCarouselScroll, 320);
+  };
+
   return (
     <div className={`pb-24 md:pb-6 transition-[padding] duration-200 ${sidebarCollapsed ? 'md:pl-[4.5rem]' : 'md:pl-[15rem]'}`}>
       <Sidebar items={navItems} activeId={activeSection} onSelect={setActiveSection} testIdPrefix="admin-tab" />
@@ -1455,10 +2281,37 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
               </div>
 
               {reportPreset === 'custom' && (
-                <div className="flex items-center gap-2">
-                  <Popover><PopoverTrigger asChild><Button variant="outline" className="border-[#501122]/15 text-[#501122] rounded-full h-8 px-3 text-xs" data-testid="report-from-btn"><CalendarDays className="h-3.5 w-3.5 mr-1" />{reportDateFrom ? reportDateFrom.toLocaleDateString('es-VE') : 'Desde'}</Button></PopoverTrigger><PopoverContent className="w-auto p-0 rounded-2xl"><Calendar mode="single" selected={reportDateFrom} onSelect={setReportDateFrom} /></PopoverContent></Popover>
-                  <Popover><PopoverTrigger asChild><Button variant="outline" className="border-[#501122]/15 text-[#501122] rounded-full h-8 px-3 text-xs" data-testid="report-to-btn"><CalendarDays className="h-3.5 w-3.5 mr-1" />{reportDateTo ? reportDateTo.toLocaleDateString('es-VE') : 'Hasta'}</Button></PopoverTrigger><PopoverContent className="w-auto p-0 rounded-2xl"><Calendar mode="single" selected={reportDateTo} onSelect={setReportDateTo} /></PopoverContent></Popover>
-                  <Button onClick={loadReport} className="bg-[#501122] hover:bg-[#3D0C19] text-white rounded-full h-8 px-3 text-xs font-semibold" data-testid="report-apply-btn">Aplicar</Button>
+                <div className="flex flex-wrap items-center gap-2 bg-[#FAF6F0] border border-[#501122]/10 rounded-2xl px-3 py-1.5">
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-[11px] font-semibold text-[#78686C] flex items-center gap-1">
+                      <CalendarDays className="h-3.5 w-3.5 text-[#501122]" /> Desde:
+                    </span>
+                    <input
+                      type="date"
+                      value={formatDateToYYYYMMDD(reportDateFrom)}
+                      onChange={(e) => setReportDateFrom(e.target.value)}
+                      data-testid="report-from-btn"
+                      className="bg-white border border-[#501122]/15 rounded-xl px-2.5 py-1 text-xs font-semibold text-[#501122] focus:outline-none focus:ring-2 focus:ring-[#501122]/20"
+                    />
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-[11px] font-semibold text-[#78686C]">Hasta:</span>
+                    <input
+                      type="date"
+                      value={formatDateToYYYYMMDD(reportDateTo)}
+                      onChange={(e) => setReportDateTo(e.target.value)}
+                      data-testid="report-to-btn"
+                      className="bg-white border border-[#501122]/15 rounded-xl px-2.5 py-1 text-xs font-semibold text-[#501122] focus:outline-none focus:ring-2 focus:ring-[#501122]/20"
+                    />
+                  </div>
+                  <Button
+                    onClick={loadReport}
+                    disabled={loadingReport}
+                    className="bg-[#501122] hover:bg-[#3D0C19] text-white rounded-full h-7 px-3.5 text-xs font-semibold"
+                    data-testid="report-apply-btn"
+                  >
+                    {loadingReport ? <Loader2 className="h-3 w-3 animate-spin" /> : 'Aplicar'}
+                  </Button>
                 </div>
               )}
             </div>
@@ -1587,6 +2440,306 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
                     </>
                   )}
                 </div>
+              </div>
+
+              {/* Cuadro Unificado: Métricas y Embudo de la Web de Clientes */}
+              <div
+                className={`bg-white rounded-[1.5rem] border border-[#501122]/10 p-5 shadow-[0_8px_30px_rgba(80,17,34,0.03)] space-y-5 transition-all duration-300 ${loadingReport ? 'shimmer-loading glow-card-loading' : ''}`}
+                data-testid="customer-pages-visits-card"
+              >
+                {loadingReport ? (
+                  <div className="space-y-4">
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="space-y-2 flex-1">
+                        <div className="h-5 bg-[#501122]/10 rounded w-1/3"></div>
+                        <div className="h-3 bg-[#501122]/10 rounded w-1/2"></div>
+                      </div>
+                      <div className="h-9 w-64 bg-[#501122]/5 rounded-2xl"></div>
+                    </div>
+                    <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
+                      <div className="h-28 bg-[#501122]/5 rounded-xl"></div>
+                      <div className="h-28 bg-[#501122]/5 rounded-xl"></div>
+                      <div className="h-28 bg-[#501122]/5 rounded-xl"></div>
+                      <div className="h-28 bg-[#501122]/5 rounded-xl"></div>
+                    </div>
+                  </div>
+                ) : (
+                  (() => {
+                    const salesVisits = Number(report.page_visits?.sales_visits ?? report.summary?.sales_visits ?? 0);
+                    const trackingVisits = Number(report.page_visits?.tracking_visits ?? report.summary?.tracking_visits ?? 0);
+                    const totalVisits = salesVisits + trackingVisits;
+                    const salesPct = totalVisits > 0 ? Math.round((salesVisits / totalVisits) * 100) : 0;
+                    const trackingPct = totalVisits > 0 ? Math.max(0, 100 - salesPct) : 0;
+
+                    const webOrdersCount = Number(
+                      report.page_visits?.web_orders ??
+                      report.summary?.web_orders_count ??
+                      (reportPreset === 'today' ? orders.filter(o => isWebOrder(o)).length : 0)
+                    );
+                    const webOrdersRevenue = Number(
+                      report.page_visits?.web_orders_revenue ??
+                      report.summary?.web_orders_revenue ??
+                      0
+                    );
+
+                    // Embudo de conversión en la web (5 etapas)
+                    const rawCartStarted = Number(report.page_visits?.cart_started ?? report.summary?.cart_started ?? 0);
+                    const rawDetailsReached = Number(report.page_visits?.details_reached ?? report.summary?.details_reached ?? 0);
+                    const rawPaymentReached = Number(report.page_visits?.payment_reached ?? report.summary?.payment_reached ?? 0);
+
+                    // Garantiza consistencia lógica entre etapas sucesivas
+                    const cartStarted = Math.max(rawCartStarted, rawDetailsReached, rawPaymentReached, webOrdersCount);
+                    const detailsReached = Math.max(rawDetailsReached, rawPaymentReached, webOrdersCount);
+                    const paymentReached = Math.max(rawPaymentReached, webOrdersCount);
+
+                    const conversionRate = salesVisits > 0 ? Math.round((webOrdersCount / salesVisits) * 100) : 0;
+                    const cartRate = salesVisits > 0 ? Math.min(100, Math.round((cartStarted / salesVisits) * 100)) : 0;
+                    const detailsRate = salesVisits > 0 ? Math.min(100, Math.round((detailsReached / salesVisits) * 100)) : 0;
+                    const paymentRate = salesVisits > 0 ? Math.min(100, Math.round((paymentReached / salesVisits) * 100)) : 0;
+
+                    // Fugas entre etapas
+                    const dropBeforeCart = salesVisits > 0 ? Math.max(0, salesVisits - cartStarted) : 0;
+                    const dropBeforeDetails = cartStarted > 0 ? Math.max(0, cartStarted - detailsReached) : 0;
+                    const dropBeforePayment = detailsReached > 0 ? Math.max(0, detailsReached - paymentReached) : 0;
+                    const dropBeforeOrder = paymentReached > 0 ? Math.max(0, paymentReached - webOrdersCount) : 0;
+
+                    const dropBeforeCartPct = salesVisits > 0 ? Math.round((dropBeforeCart / salesVisits) * 100) : 0;
+                    const dropBeforeDetailsPct = cartStarted > 0 ? Math.round((dropBeforeDetails / cartStarted) * 100) : 0;
+                    const dropBeforePaymentPct = detailsReached > 0 ? Math.round((dropBeforePayment / detailsReached) * 100) : 0;
+                    const dropBeforeOrderPct = paymentReached > 0 ? Math.round((dropBeforeOrder / paymentReached) * 100) : 0;
+
+                    return (
+                      <>
+                        {/* Cabecera del Cuadro: Título y Totales a la Derecha */}
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-[#501122]/10">
+                          <div className="flex items-center gap-3">
+                            <div className="w-11 h-11 rounded-2xl bg-[#501122] flex items-center justify-center text-white shrink-0 shadow-sm">
+                              <Globe className="h-5 w-5" />
+                            </div>
+                            <div>
+                              <h3 className="font-heading text-lg font-bold text-[#501122]">
+                                Métricas y Embudo de la Web
+                              </h3>
+                              <p className="text-xs text-[#78686C]">
+                                Comportamiento de clientes en la tienda online y rastreo · 1 visita por día por dispositivo
+                              </p>
+                            </div>
+                          </div>
+
+                          {/* Totales en la parte derecha: Visitas a Ventas y Visitas a Rastreo */}
+                          <div className="flex flex-wrap items-center gap-2">
+                            <div
+                              className="flex items-center gap-2 bg-[#C27A29]/10 border border-[#C27A29]/20 px-3.5 py-1.5 rounded-2xl shadow-2xs"
+                              title="Total de visitas a la página de ventas"
+                            >
+                              <ShoppingBag className="h-4 w-4 text-[#C27A29]" />
+                              <div className="flex items-baseline gap-1.5">
+                                <span className="text-xs text-[#C27A29] font-bold">Visitas a Ventas:</span>
+                                <span
+                                  className="font-heading text-base font-bold text-[#501122] tabular-nums"
+                                  data-testid="sales-page-visits-count"
+                                >
+                                  {salesVisits}
+                                </span>
+                              </div>
+                            </div>
+
+                            <div
+                              className="flex items-center gap-2 bg-[#3F634A]/10 border border-[#3F634A]/20 px-3.5 py-1.5 rounded-2xl shadow-2xs"
+                              title="Total de visitas a las páginas de rastreo de pedidos"
+                            >
+                              <MapPin className="h-4 w-4 text-[#3F634A]" />
+                              <div className="flex items-baseline gap-1.5">
+                                <span className="text-xs text-[#3F634A] font-bold">Visitas a Rastreo:</span>
+                                <span
+                                  className="font-heading text-base font-bold text-[#501122] tabular-nums"
+                                  data-testid="tracking-page-visits-count"
+                                >
+                                  {trackingVisits}
+                                </span>
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+
+                        {/* Los 5 Cuadros del Embudo de Compra */}
+                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 relative" data-testid="web-conversion-funnel">
+                          {/* Paso 1: Visitaron Tienda */}
+                          <div
+                            className="bg-white rounded-2xl p-4 border border-[#C27A29]/25 shadow-sm flex flex-col justify-between relative hover:border-[#C27A29]/40 transition-all"
+                            data-testid="funnel-step-1"
+                          >
+                            <div>
+                              <div className="flex items-center justify-between mb-1.5">
+                                <span className="text-xs font-bold uppercase tracking-wider text-[#C27A29] flex items-center gap-1.5">
+                                  <ShoppingBag className="h-4 w-4" />
+                                  1. Visitaron Tienda
+                                </span>
+                                <span className="text-[10px] font-extrabold text-[#C27A29] bg-[#C27A29]/15 px-2.5 py-0.5 rounded-full">
+                                  100%
+                                </span>
+                              </div>
+                              <p className="font-heading text-3xl text-[#501122] font-bold tabular-nums">
+                                {salesVisits}
+                              </p>
+                              <p className="text-xs text-[#78686C] mt-0.5">
+                                {salesVisits === 1 ? 'visita en la tienda' : 'visitas en la tienda'}
+                              </p>
+                            </div>
+                            <div className="mt-3.5 pt-2.5 border-t border-gray-100 flex items-center justify-between text-xs">
+                              <span className="text-[#78686C]">Salieron sin armar:</span>
+                              <span className="font-bold text-rose-600 tabular-nums">
+                                {dropBeforeCartPct}% ({dropBeforeCart})
+                              </span>
+                            </div>
+                          </div>
+
+                          {/* Paso 2: Armaron Pedido */}
+                          <div
+                            className="bg-white rounded-2xl p-4 border border-[#C27A29]/25 shadow-sm flex flex-col justify-between relative hover:border-[#C27A29]/40 transition-all"
+                            data-testid="funnel-step-2"
+                          >
+                            <div>
+                              <div className="flex items-center justify-between mb-1.5">
+                                <span className="text-xs font-bold uppercase tracking-wider text-[#C27A29] flex items-center gap-1.5">
+                                  <IceCream2 className="h-4 w-4" />
+                                  2. Armaron Pedido
+                                </span>
+                                <span className="text-[10px] font-extrabold text-[#C27A29] bg-[#C27A29]/15 px-2.5 py-0.5 rounded-full tabular-nums">
+                                  {cartRate}%
+                                </span>
+                              </div>
+                              <p className="font-heading text-3xl text-[#501122] font-bold tabular-nums">
+                                {cartStarted}
+                              </p>
+                              <p className="text-xs text-[#78686C] mt-0.5">
+                                {cartStarted === 1 ? 'eligió porciones' : 'eligieron porciones'}
+                              </p>
+                            </div>
+                            <div className="mt-3.5 pt-2.5 border-t border-gray-100 flex items-center justify-between text-xs">
+                              <span className="text-[#78686C]">Sin poner datos:</span>
+                              <span className="font-bold text-rose-600 tabular-nums">
+                                {dropBeforeDetailsPct}% ({dropBeforeDetails})
+                              </span>
+                            </div>
+                          </div>
+
+                          {/* Paso 3: Llegaron a los datos */}
+                          <div
+                            className="bg-white rounded-2xl p-4 border border-[#501122]/20 shadow-sm flex flex-col justify-between relative hover:border-[#501122]/35 transition-all"
+                            data-testid="funnel-step-3"
+                          >
+                            <div>
+                              <div className="flex items-center justify-between mb-1.5">
+                                <span className="text-xs font-bold uppercase tracking-wider text-[#501122] flex items-center gap-1.5">
+                                  <User className="h-4 w-4" />
+                                  3. Llegaron a los datos
+                                </span>
+                                <span className="text-[10px] font-extrabold text-[#501122] bg-[#501122]/15 px-2.5 py-0.5 rounded-full tabular-nums">
+                                  {detailsRate}%
+                                </span>
+                              </div>
+                              <p className="font-heading text-3xl text-[#501122] font-bold tabular-nums">
+                                {detailsReached}
+                              </p>
+                              <p className="text-xs text-[#78686C] mt-0.5">
+                                pantalla de datos
+                              </p>
+                            </div>
+                            <div className="mt-3.5 pt-2.5 border-t border-gray-100 flex items-center justify-between text-xs">
+                              <span className="text-[#78686C]">Antes de pagar:</span>
+                              <span className="font-bold text-rose-600 tabular-nums">
+                                {dropBeforePaymentPct}% ({dropBeforePayment})
+                              </span>
+                            </div>
+                          </div>
+
+                          {/* Paso 4: Llegaron a Pago */}
+                          <div
+                            className="bg-white rounded-2xl p-4 border border-[#501122]/20 shadow-sm flex flex-col justify-between relative hover:border-[#501122]/35 transition-all"
+                            data-testid="funnel-step-4"
+                          >
+                            <div>
+                              <div className="flex items-center justify-between mb-1.5">
+                                <span className="text-xs font-bold uppercase tracking-wider text-[#501122] flex items-center gap-1.5">
+                                  <Wallet className="h-4 w-4" />
+                                  4. Llegaron a Pago
+                                </span>
+                                <span className="text-[10px] font-extrabold text-[#501122] bg-[#501122]/15 px-2.5 py-0.5 rounded-full tabular-nums">
+                                  {paymentRate}%
+                                </span>
+                              </div>
+                              <p className="font-heading text-3xl text-[#501122] font-bold tabular-nums">
+                                {paymentReached}
+                              </p>
+                              <p className="text-xs text-[#78686C] mt-0.5">
+                                pantalla de pago
+                              </p>
+                            </div>
+                            <div className="mt-3.5 pt-2.5 border-t border-gray-100 flex items-center justify-between text-xs">
+                              <span className="text-[#78686C]">Sin pagar:</span>
+                              <span className="font-bold text-rose-600 tabular-nums">
+                                {dropBeforeOrderPct}% ({dropBeforeOrder})
+                              </span>
+                            </div>
+                          </div>
+
+                          {/* Paso 5: Pedidos Hechos */}
+                          <div
+                            className="bg-[#3F634A]/10 rounded-2xl p-4 border border-[#3F634A]/25 shadow-sm flex flex-col justify-between relative hover:border-[#3F634A]/40 transition-all"
+                            data-testid="funnel-step-5"
+                          >
+                            <div>
+                              <div className="flex items-center justify-between mb-1.5">
+                                <span className="text-xs font-bold uppercase tracking-wider text-[#3F634A] flex items-center gap-1.5">
+                                  <PackageCheck className="h-4 w-4" />
+                                  5. Pedidos Hechos
+                                </span>
+                                <span className="text-[10px] font-extrabold text-[#3F634A] bg-[#3F634A]/20 px-2.5 py-0.5 rounded-full tabular-nums">
+                                  {conversionRate}%
+                                </span>
+                              </div>
+                              <p className="font-heading text-3xl text-[#3F634A] font-bold tabular-nums">
+                                {webOrdersCount}
+                              </p>
+                              <p className="text-xs text-[#3F634A] font-bold mt-0.5">
+                                {webOrdersRevenue > 0 ? formatUSD(webOrdersRevenue) : `${webOrdersCount} completados`}
+                              </p>
+                            </div>
+                            <div className="mt-3.5 pt-2.5 border-t border-[#3F634A]/15 flex items-center justify-between text-xs">
+                              <span className="text-[#3F634A] font-medium">Conversión total:</span>
+                              <span className="font-extrabold text-[#3F634A] tabular-nums">
+                                {conversionRate}% de visitas
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+
+                        {/* Barra de Distribución de Tráfico Web */}
+                        {totalVisits > 0 && (
+                          <div className="pt-2 border-t border-[#501122]/5">
+                            <div className="flex justify-between text-xs font-semibold mb-1">
+                              <span className="text-[#C27A29]">Página de Ventas ({salesPct}%)</span>
+                              <span className="text-[#3F634A]">Páginas de Rastreo ({trackingPct}%)</span>
+                            </div>
+                            <div className="flex h-2 rounded-full overflow-hidden bg-[#F0E4D8]">
+                              <div
+                                className="bg-[#C27A29] transition-all duration-500"
+                                style={{ width: `${salesPct}%` }}
+                                title={`Página de Ventas: ${salesPct}%`}
+                              />
+                              <div
+                                className="bg-[#3F634A] transition-all duration-500"
+                                style={{ width: `${trackingPct}%` }}
+                                title={`Páginas de Rastreo: ${trackingPct}%`}
+                              />
+                            </div>
+                          </div>
+                        )}
+                      </>
+                    );
+                  })()
+                )}
               </div>
 
               {/* Full-Width Section: Clientes que Compraron en el Período */}
@@ -1965,16 +3118,29 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
                     </div>
                   ) : (
                     <>
-                      <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center justify-between gap-3">
                         <div>
                           <p className="font-heading text-xl text-[#501122] flex items-center gap-2">
                             <TrendingUp className="h-5 w-5 text-[#3F634A]" />Evolución de Ingresos por Día ($)
                           </p>
-                          <p className="text-xs text-[#78686C]">Monto recaudado cada día. Los montos se muestran permanentemente en las barras.</p>
+                          <p className="text-xs text-[#78686C]">Desglose diario de ingresos totales, venta de producto y cobro de delivery</p>
                         </div>
-                        <span className="bg-[#3F634A]/10 text-[#3F634A] text-xs font-bold px-3 py-1 rounded-full">
-                          Valores Continuos Imprimidos
-                        </span>
+                        <div className="flex flex-wrap items-center gap-3 text-xs font-semibold bg-[#FAF6F0] border border-[#501122]/10 px-3.5 py-1.5 rounded-full">
+                          <span className="flex items-center gap-1.5 text-[#501122]">
+                            <span className="w-2.5 h-2.5 rounded-full bg-[#3F634A]" />
+                            Total Día
+                          </span>
+                          <span className="text-[#501122]/20">·</span>
+                          <span className="flex items-center gap-1.5 text-[#C27A29]">
+                            <span className="w-2.5 h-2.5 rounded-full bg-[#C27A29]" />
+                            Producto
+                          </span>
+                          <span className="text-[#501122]/20">·</span>
+                          <span className="flex items-center gap-1.5 text-[#3F634A]">
+                            <span className="w-2.5 h-2.5 rounded-full bg-[#3F634A]/60" />
+                            Delivery
+                          </span>
+                        </div>
                       </div>
 
                       <ResponsiveContainer width="100%" height={240}>
@@ -1984,28 +3150,386 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
                             return parts.length === 3 ? `${parts[2]}/${parts[1]}` : (v || '');
                           }} axisLine={{ stroke: '#501122', strokeOpacity: 0.1 }} tickLine={false} />
                           <YAxis tick={{ fill: '#78686C', fontSize: 10 }} axisLine={false} tickLine={false} tickFormatter={v => `$${v}`} />
+                          <Tooltip
+                            cursor={{ fill: 'rgba(80, 17, 34, 0.04)', radius: 10 }}
+                            content={({ active, payload }) => {
+                              if (!active || !payload || !payload.length) return null;
+                              const d = payload[0]?.payload;
+                              if (!d) return null;
+                              const totalRev = Number(d.revenue) || 0;
+                              const delRev = Number(d.delivery_revenue) || 0;
+                              const prodRev = d.product_revenue !== undefined ? Number(d.product_revenue) : Math.max(0, totalRev - delRev);
+                              return (
+                                <div className="bg-white/95 backdrop-blur-md border border-[#501122]/15 rounded-2xl p-3 shadow-lg text-xs space-y-1.5 min-w-[175px]">
+                                  <div className="flex items-center justify-between gap-3 border-b border-[#501122]/10 pb-1">
+                                    <span className="font-bold text-[#501122]">{formatReportDayLabel(d.date)}</span>
+                                    <span className="text-[10px] font-semibold text-[#78686C]">{d.orders || 0} {d.orders === 1 ? 'pedido' : 'pedidos'}</span>
+                                  </div>
+                                  <div className="flex items-center justify-between font-bold text-[#501122] text-sm">
+                                    <span>Total:</span>
+                                    <span className="text-[#3F634A] tabular-nums">{formatUSD(totalRev)}</span>
+                                  </div>
+                                  <div className="flex items-center justify-between text-[11px] text-[#C27A29] font-semibold">
+                                    <span>Producto:</span>
+                                    <span className="tabular-nums">{formatUSD(prodRev)}</span>
+                                  </div>
+                                  <div className="flex items-center justify-between text-[11px] text-[#3F634A] font-semibold">
+                                    <span>Delivery:</span>
+                                    <span className="tabular-nums">{formatUSD(delRev)}</span>
+                                  </div>
+                                </div>
+                              );
+                            }}
+                          />
                           <Bar dataKey="revenue" fill="#3F634A" radius={[10, 10, 0, 0]} name="Ingresos USD">
                             <LabelList dataKey="revenue" position="top" formatter={(v) => typeof v === 'number' && v > 0 ? `$${v.toFixed(0)}` : ''} style={{ fill: '#3F634A', fontSize: 12, fontWeight: 700, fontFamily: 'Outfit' }} />
                           </Bar>
                         </BarChart>
                       </ResponsiveContainer>
 
-                      {/* Explicit Permanent Legend List */}
-                      <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-7 gap-2 pt-3 border-t border-[#501122]/5 text-center">
-                        {(report?.daily_chart || []).map(item => (
-                          <div key={item.date} className="bg-[#F3EBE0]/60 rounded-xl p-2">
-                            <p className="text-[10px] font-bold text-[#78686C] uppercase">{(item.date || '').slice(5)}</p>
-                            <p className="font-heading text-sm text-[#3F634A] font-bold">{formatUSD(item.revenue)}</p>
-                            <p className="text-[9px] text-[#501122]">{item.orders} ped.</p>
-                            <p className="font-heading text-sm text-[#3F634A] font-bold">{formatUSD(item.revenue)}</p>
-                            <p className="text-[9px] text-[#501122]">{item.orders} ped.</p>
+                      {/* Desglose Diario Intuitivo: Total, Producto y Delivery por Día */}
+                      {(() => {
+                        const days = report?.daily_chart || [];
+                        const todayCaracas = getCaracasTodayStr();
+                        const gridColsClass =
+                          days.length === 1
+                            ? 'grid-cols-1 max-w-md'
+                            : days.length === 2
+                            ? 'grid-cols-1 sm:grid-cols-2 max-w-2xl'
+                            : days.length <= 4
+                            ? 'grid-cols-1 sm:grid-cols-2 lg:grid-cols-4'
+                            : 'grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-7';
+
+                        return (
+                          <div className={`grid ${gridColsClass} gap-2.5 pt-4 border-t border-[#501122]/10`}>
+                            {days.map(item => {
+                              const totalRev = Number(item.revenue) || 0;
+                              const delRev = Number(item.delivery_revenue) || 0;
+                              const prodRev = item.product_revenue !== undefined
+                                ? Number(item.product_revenue)
+                                : Math.max(0, Math.round((totalRev - delRev) * 100) / 100);
+                              const prodPct = totalRev > 0 ? Math.min(100, Math.max(0, Math.round((prodRev / totalRev) * 100))) : 0;
+                              const delPct = totalRev > 0 ? Math.max(0, 100 - prodPct) : 0;
+                              const isToday = item.date === todayCaracas;
+                              const hasSales = totalRev > 0 || (item.orders || 0) > 0;
+
+                              return (
+                                <div
+                                  key={item.date}
+                                  className={`rounded-2xl p-3 border transition-all flex flex-col justify-between gap-2 ${
+                                    hasSales
+                                      ? 'bg-[#FAF6F0] border-[#501122]/12 shadow-2xs'
+                                      : 'bg-[#F3EBE0]/30 border-[#501122]/5 opacity-65'
+                                  }`}
+                                >
+                                  {/* Cabecera del día: Fecha + Pedidos */}
+                                  <div className="flex items-center justify-between gap-1.5 border-b border-[#501122]/8 pb-1.5">
+                                    <span className="text-[11px] font-bold text-[#501122] truncate">
+                                      {isToday ? `Hoy · ${formatReportDayLabel(item.date).split(' ').slice(1).join(' ')}` : formatReportDayLabel(item.date)}
+                                    </span>
+                                    <span className="text-[10px] font-semibold text-[#78686C] shrink-0">
+                                      {item.orders || 0} {item.orders === 1 ? 'ped.' : 'ped.'}
+                                    </span>
+                                  </div>
+
+                                  {/* Monto Total del Día */}
+                                  <div>
+                                    <div className="flex items-baseline justify-between gap-1">
+                                      <span className="text-[10px] font-semibold uppercase tracking-wider text-[#78686C]">Total</span>
+                                      <span className="font-heading text-base font-bold text-[#501122] tabular-nums">
+                                        {formatUSD(totalRev)}
+                                      </span>
+                                    </div>
+
+                                    {/* Barra visual de proporción Producto vs Delivery */}
+                                    <div className="h-1.5 w-full bg-[#501122]/10 rounded-full overflow-hidden flex mt-1.5">
+                                      {totalRev > 0 && (
+                                        <>
+                                          <div
+                                            className="bg-[#C27A29] h-full transition-all duration-300"
+                                            style={{ width: `${prodPct}%` }}
+                                          />
+                                          <div
+                                            className="bg-[#3F634A] h-full transition-all duration-300"
+                                            style={{ width: `${delPct}%` }}
+                                          />
+                                        </>
+                                      )}
+                                    </div>
+                                  </div>
+
+                                  {/* Desglose Producto y Delivery */}
+                                  <div className="space-y-1 pt-1 border-t border-[#501122]/8 text-[11px]">
+                                    <div className="flex items-center justify-between gap-1">
+                                      <span className="text-[#78686C] font-medium flex items-center gap-1">
+                                        <span className="w-1.5 h-1.5 rounded-full bg-[#C27A29] shrink-0" />
+                                        Producto
+                                      </span>
+                                      <span className="font-bold text-[#C27A29] tabular-nums">
+                                        {formatUSD(prodRev)}
+                                      </span>
+                                    </div>
+                                    <div className="flex items-center justify-between gap-1">
+                                      <span className="text-[#78686C] font-medium flex items-center gap-1">
+                                        <span className="w-1.5 h-1.5 rounded-full bg-[#3F634A] shrink-0" />
+                                        Delivery
+                                      </span>
+                                      <span className="font-bold text-[#3F634A] tabular-nums">
+                                        {formatUSD(delRev)}
+                                      </span>
+                                    </div>
+                                  </div>
+                                </div>
+                              );
+                            })}
                           </div>
-                        ))}
-                      </div>
+                        );
+                      })()}
                     </>
                   )}
                 </div>
               )}
+
+              {/* Rotación de Sabores (Multi-Day Line Chart) */}
+              {(() => {
+                const isMultiDaySelected =
+                  reportPreset !== 'today' &&
+                  reportPreset !== 'yesterday' &&
+                  (reportPreset !== 'custom' ||
+                    formatDateToYYYYMMDD(reportDateFrom) !== formatDateToYYYYMMDD(reportDateTo) ||
+                    (report?.flavor_rotation_chart && report.flavor_rotation_chart.length > 1) ||
+                    (report?.daily_chart && report.daily_chart.length > 1));
+
+                if (!isMultiDaySelected) return null;
+
+                const topFlavorsColorLookup = new Map(
+                  (report?.top_flavors || []).map((tf) => [tf.name, tf.color])
+                );
+                const fallbackFlavorColors = ['#501122', '#3F634A', '#C27A29', '#8B4513', '#E11D48', '#4285F4', '#9333EA'];
+
+                const rotationSeries = (report?.flavor_rotation_series || []).map((s, idx) => ({
+                  ...s,
+                  color: topFlavorsColorLookup.get(s.name) || s.color || fallbackFlavorColors[idx % fallbackFlavorColors.length],
+                }));
+                const rotationChartData = report?.flavor_rotation_chart || [];
+
+                if (!loadingReport && rotationSeries.length === 0) return null;
+
+                const totalPeriodPortions = rotationSeries.reduce((sum, s) => sum + (Number(s.total_qty) || 0), 0);
+                const hasHiddenAny = rotationSeries.some((s) => !!hiddenRotationFlavors[s.key]);
+
+                return (
+                  <div
+                    className={`bg-white rounded-[1.8rem] border border-[#501122]/10 p-6 shadow-[0_8px_30px_rgba(80,17,34,0.03)] space-y-5 transition-all duration-300 ${
+                      loadingReport ? 'shimmer-loading glow-card-loading' : ''
+                    }`}
+                    data-testid="flavor-rotation-card"
+                  >
+                    {loadingReport ? (
+                      <div className="space-y-4">
+                        <div className="space-y-2">
+                          <div className="h-5 bg-[#501122]/10 rounded w-1/3"></div>
+                          <div className="h-3 bg-[#501122]/10 rounded w-1/2"></div>
+                        </div>
+                        <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 pt-1">
+                          {[1, 2, 3, 4].map((i) => (
+                            <div key={i} className="h-11 bg-[#F3EBE0]/40 rounded-xl border border-[#501122]/5"></div>
+                          ))}
+                        </div>
+                        <div className="h-[270px] bg-[#FAF6F0] rounded-2xl border border-[#501122]/5"></div>
+                      </div>
+                    ) : (
+                      <>
+                        {/* Header */}
+                        <div className="flex flex-wrap items-center justify-between gap-3">
+                          <div>
+                            <p className="font-heading text-xl text-[#501122] flex items-center gap-2">
+                              <IceCream2 className="h-5 w-5 text-[#501122]" />Rotación de Sabores
+                            </p>
+                            <p className="text-xs text-[#78686C]">
+                              Evolución diaria de porciones vendidas por sabor durante el período seleccionado
+                            </p>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            {hasHiddenAny && (
+                              <button
+                                type="button"
+                                onClick={() => setHiddenRotationFlavors({})}
+                                className="text-[11px] font-bold text-[#501122] bg-[#501122]/8 hover:bg-[#501122]/15 px-3 py-1 rounded-full transition-colors"
+                              >
+                                Mostrar todos
+                              </button>
+                            )}
+                            <div className="bg-[#FAF6F0] border border-[#501122]/10 px-3.5 py-1.5 rounded-full flex items-center gap-1.5">
+                              <span className="text-[11px] text-[#78686C] font-medium">Total período:</span>
+                              <span className="text-xs font-bold text-[#501122] tabular-nums">
+                                {totalPeriodPortions} {totalPeriodPortions === 1 ? 'porción' : 'porciones'}
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+
+                        {/* Organized Flavor Legend Grid (harmonized with Sabores Más Vendidos colors) */}
+                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+                          {rotationSeries.map((series) => {
+                            const isVisible = !hiddenRotationFlavors[series.key];
+                            return (
+                              <button
+                                key={series.key}
+                                type="button"
+                                onClick={() =>
+                                  setHiddenRotationFlavors((prev) => ({
+                                    ...prev,
+                                    [series.key]: !prev[series.key],
+                                  }))
+                                }
+                                className={`flex items-center justify-between gap-2.5 px-3.5 py-2.5 rounded-2xl border text-left transition-all cursor-pointer select-none ${
+                                  isVisible
+                                    ? 'bg-[#FAF6F0] border-[#501122]/12 shadow-2xs hover:bg-[#F3EBE0]/70'
+                                    : 'bg-[#F3EBE0]/25 border-[#501122]/5 opacity-45 hover:opacity-75'
+                                }`}
+                                data-testid={`rotation-legend-${series.key}`}
+                              >
+                                <div className="flex items-center gap-2.5 min-w-0">
+                                  <span
+                                    className="w-5 h-5 rounded-md flex items-center justify-center shrink-0 transition-all"
+                                    style={{
+                                      backgroundColor: isVisible ? series.color : 'transparent',
+                                      border: `2px solid ${series.color}`,
+                                    }}
+                                  >
+                                    {isVisible && <Check className="h-3.5 w-3.5 text-white stroke-[3]" />}
+                                  </span>
+                                  <span className="text-xs font-bold text-[#501122] truncate">
+                                    {series.name}
+                                  </span>
+                                </div>
+                                <span
+                                  className="text-[11px] font-bold px-2 py-0.5 rounded-lg shrink-0 tabular-nums bg-white border border-[#501122]/10"
+                                  style={{ color: series.color }}
+                                >
+                                  {series.total_qty} porc.
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+
+                        {/* Framed Chart Area */}
+                        <div className="bg-[#FAF6F0]/55 border border-[#501122]/8 rounded-2xl p-4 pt-5">
+                          <ResponsiveContainer width="100%" height={270}>
+                            <LineChart data={rotationChartData} margin={{ top: 12, right: 16, left: 0, bottom: 5 }}>
+                              <CartesianGrid stroke="#501122" strokeOpacity={0.08} strokeDasharray="3 3" vertical={false} />
+                              <XAxis
+                                dataKey="date"
+                                tick={{ fill: '#501122', fontSize: 11, fontWeight: 600 }}
+                                tickFormatter={(v) => {
+                                  const parts = (v || '').split('-');
+                                  return parts.length === 3 ? `${parts[2]}/${parts[1]}` : (v || '');
+                                }}
+                                axisLine={{ stroke: '#501122', strokeOpacity: 0.12 }}
+                                tickLine={false}
+                                dy={6}
+                              />
+                              <YAxis
+                                width={34}
+                                allowDecimals={false}
+                                tick={{ fill: '#78686C', fontSize: 11, fontWeight: 600 }}
+                                axisLine={false}
+                                tickLine={false}
+                              />
+                              <Tooltip
+                                cursor={{ stroke: '#501122', strokeOpacity: 0.18, strokeWidth: 1, strokeDasharray: '4 4' }}
+                                content={({ active, payload, label }) => {
+                                  if (!active || !payload || !payload.length) return null;
+                                  const sortedItems = [...payload].sort((a, b) => (Number(b.value) || 0) - (Number(a.value) || 0));
+                                  const dayTotal = sortedItems.reduce((sum, p) => sum + (Number(p.value) || 0), 0);
+                                  return (
+                                    <div className="bg-white/95 backdrop-blur-md border border-[#501122]/15 rounded-2xl p-3.5 shadow-lg text-xs space-y-2 min-w-[215px]">
+                                      <div className="flex items-center justify-between gap-3 border-b border-[#501122]/10 pb-1.5">
+                                        <span className="font-bold text-[#501122]">{formatReportDayLabel(label)}</span>
+                                        <span className="text-[11px] font-bold text-[#3F634A] bg-[#3F634A]/10 px-2 py-0.5 rounded-md tabular-nums">
+                                          Total: {dayTotal} {dayTotal === 1 ? 'porc.' : 'porc.'}
+                                        </span>
+                                      </div>
+                                      <div className="space-y-1.5">
+                                        {sortedItems.map((entry) => (
+                                          <div key={entry.dataKey} className="flex items-center justify-between gap-3">
+                                            <span className="flex items-center gap-2 font-semibold text-[#501122] truncate">
+                                              <span
+                                                className="w-2.5 h-2.5 rounded-xs border-2 bg-white shrink-0"
+                                                style={{ borderColor: entry.color }}
+                                              />
+                                              <span className="truncate">{entry.name}</span>
+                                            </span>
+                                            <span
+                                              className="font-bold tabular-nums shrink-0"
+                                              style={{ color: entry.color }}
+                                            >
+                                              {entry.value || 0} {Number(entry.value) === 1 ? 'porción' : 'porciones'}
+                                            </span>
+                                          </div>
+                                        ))}
+                                      </div>
+                                    </div>
+                                  );
+                                }}
+                              />
+                              {rotationSeries.map((series) => {
+                                if (hiddenRotationFlavors[series.key]) return null;
+                                return (
+                                  <Line
+                                    key={series.key}
+                                    type="linear"
+                                    dataKey={series.key}
+                                    name={series.name}
+                                    stroke={series.color}
+                                    strokeWidth={2.5}
+                                    dot={(dotProps) => {
+                                      const { cx, cy, index } = dotProps;
+                                      if (typeof cx !== 'number' || typeof cy !== 'number') return null;
+                                      return (
+                                        <rect
+                                          key={`${series.key}-dot-${index}`}
+                                          x={cx - 4}
+                                          y={cy - 4}
+                                          width={8}
+                                          height={8}
+                                          rx={2}
+                                          fill="#ffffff"
+                                          stroke={series.color}
+                                          strokeWidth={2.5}
+                                        />
+                                      );
+                                    }}
+                                    activeDot={(dotProps) => {
+                                      const { cx, cy, index } = dotProps;
+                                      if (typeof cx !== 'number' || typeof cy !== 'number') return null;
+                                      return (
+                                        <rect
+                                          key={`${series.key}-activedot-${index}`}
+                                          x={cx - 5.5}
+                                          y={cy - 5.5}
+                                          width={11}
+                                          height={11}
+                                          rx={2.5}
+                                          fill="#ffffff"
+                                          stroke={series.color}
+                                          strokeWidth={3}
+                                        />
+                                      );
+                                    }}
+                                  />
+                                );
+                              })}
+                            </LineChart>
+                          </ResponsiveContainer>
+                        </div>
+                      </>
+                    )}
+                  </div>
+                );
+              })()}
 
               {/* Peak Hours & Orders per Day (2 Columns) */}
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
@@ -2750,207 +4274,417 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
         <div className="grid grid-cols-1 xl:grid-cols-[minmax(0,1fr)_var(--pedmap-w,520px)] gap-4 items-start" style={{ '--pedmap-w': `${mapColWidth}px` }}>
           <div className="space-y-4 min-w-0 order-2 xl:order-1">
 
-          {/* BURBUJA DE REVISIÓN DE PEDIDOS EN LÍNEA SIMPLIFICADA */}
+          {/* ACORDEÓN DE REVISIÓN DE PEDIDOS EN LÍNEA */}
           {unpaidOrders.length > 0 && (
-            <div className="bg-white text-[#341F23] p-4 sm:p-5 rounded-[1.8rem] shadow-sm border border-[#501122]/15 space-y-3.5 animate-in fade-in slide-in-from-top-2 duration-300">
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#501122]/10 pb-2.5">
-                <div className="flex items-center gap-2.5">
-                  <div className="h-8 w-8 rounded-xl bg-[#501122] text-white flex items-center justify-center font-bold text-sm shadow-xs">
-                    🛎️
+            <div className="bg-white text-[#341F23] rounded-[1.5rem] shadow-sm border border-[#501122]/15 overflow-hidden transition-all duration-200">
+              <div
+                role="button"
+                tabIndex={0}
+                onClick={() => setUnpaidAccordionOpen(prev => !prev)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    setUnpaidAccordionOpen(prev => !prev);
+                  }
+                }}
+                className="w-full px-4 py-3 flex items-center justify-between gap-2 hover:bg-[#FAF7F2]/60 transition-colors cursor-pointer select-none"
+                data-testid="unpaid-orders-accordion-header"
+              >
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="h-8 w-8 rounded-xl bg-[#501122]/10 border border-[#501122]/20 text-[#501122] flex items-center justify-center shrink-0">
+                    <Bell className="h-4 w-4" />
                   </div>
-                  <div>
-                    <div className="flex items-center gap-2">
-                      <h3 className="font-heading font-extrabold text-sm sm:text-base text-[#501122]">
-                        {unpaidOrders.length} {unpaidOrders.length === 1 ? 'Pedido pendiente por aprobación' : 'Pedidos pendientes por aprobación'}
-                      </h3>
-                      <span className="bg-[#C27A29]/15 text-[#C27A29] text-[10px] font-black px-2.5 py-0.5 rounded-full uppercase tracking-wider">
-                        Revisión
-                      </span>
+                  <div className="flex items-center gap-2 flex-wrap min-w-0">
+                    <h3 className="font-heading font-bold text-sm sm:text-base text-[#501122] truncate">
+                      {unpaidOrders.length} {unpaidOrders.length === 1 ? 'Pedido en revisión' : 'Pedidos en revisión'}
+                    </h3>
+                    <span className="bg-[#C27A29]/15 text-[#C27A29] text-[10px] font-black px-2.5 py-0.5 rounded-full uppercase tracking-wider shrink-0">
+                      Por aprobar
+                    </span>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {unpaidAccordionOpen && (canScrollUnpaidLeft || canScrollUnpaidRight || unpaidOrders.length > 1) && (
+                    <div className="flex items-center gap-1 mr-1" onClick={(e) => e.stopPropagation()}>
+                      <button
+                        type="button"
+                        onClick={() => scrollUnpaidCarousel(-1)}
+                        disabled={!canScrollUnpaidLeft}
+                        className="h-7 w-7 rounded-full border border-[#501122]/15 bg-white text-[#501122] hover:bg-[#F3EBE0] disabled:opacity-35 disabled:pointer-events-none flex items-center justify-center transition-all cursor-pointer"
+                        title="Anterior"
+                      >
+                        <ChevronLeft className="h-4 w-4" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => scrollUnpaidCarousel(1)}
+                        disabled={!canScrollUnpaidRight}
+                        className="h-7 w-7 rounded-full border border-[#501122]/15 bg-white text-[#501122] hover:bg-[#F3EBE0] disabled:opacity-35 disabled:pointer-events-none flex items-center justify-center transition-all cursor-pointer"
+                        title="Siguiente"
+                      >
+                        <ChevronRight className="h-4 w-4" />
+                      </button>
                     </div>
+                  )}
+                  <div className="h-7 w-7 rounded-full bg-[#501122]/5 text-[#501122] flex items-center justify-center">
+                    <ChevronDown className={`h-4 w-4 transition-transform duration-200 ${unpaidAccordionOpen ? 'rotate-180' : ''}`} />
                   </div>
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5 pt-0.5">
-                {unpaidOrders.map((uo) => {
-                  let bankName = '';
-                  let ref4 = '';
-                  if (uo.quote_description && uo.quote_description.includes('BANK:')) {
-                    const mBank = uo.quote_description.match(/BANK:([^|]+)/);
-                    if (mBank) bankName = mBank[1];
-                    const mRef = uo.quote_description.match(/REF:([^|]+)/);
-                    if (mRef) ref4 = mRef[1];
-                  } else if (uo.notes) {
-                    const mBank = uo.notes.match(/Banco(?: emisor)?:?\s*([^\n\r]+)/i);
-                    if (mBank) bankName = mBank[1].trim();
-                    const mRef = uo.notes.match(/Ref(?:erencia)?(?:\s*\(últimos 4\))?:?\s*([^\n\r]+)/i);
-                    if (mRef) ref4 = mRef[1].trim();
-                  }
-
-                  const cleanPhone = String(uo.customer_phone || '').replace(/[^0-9]/g, '');
-                  const customersList = clientStats?.customers || getLocalCache('customers') || [];
-                  const rawList = Array.isArray(customersList) ? customersList : (customersList.customers || []);
-                  const existingCustomer = rawList.find((c) => {
-                    const cPhone = String(c?.phone || '').replace(/[^0-9]/g, '');
-                    if (!cPhone || !cleanPhone) return false;
-                    return (
-                      cPhone === cleanPhone ||
-                      (cleanPhone.length >= 7 && cPhone.endsWith(cleanPhone.slice(-7))) ||
-                      (cPhone.length >= 7 && cleanPhone.endsWith(cPhone.slice(-7)))
-                    );
-                  });
-
-                  const isNewCustomer = !existingCustomer || (existingCustomer.order_count || 0) <= 1;
-                  const currentGender = onlineOrderGenders[uo.id] || uo.customer_gender || existingCustomer?.gender || null;
-
-                  return (
-                    <div
-                      key={uo.id}
-                      className="bg-white p-4 rounded-2xl border border-[#501122]/15 shadow-sm flex flex-col justify-between space-y-3 transition-all hover:border-[#501122]/30"
+              <div className={`accordion-grid-wrapper ${unpaidAccordionOpen ? 'is-open' : ''}`}>
+                <div className="accordion-grid-content">
+                  <div className="px-3 sm:px-4 pb-4 pt-3 border-t border-[#501122]/10 bg-[#F4EFE6]/70 relative">
+                    {canScrollUnpaidLeft && (
+                      <button
+                        type="button"
+                        onClick={() => scrollUnpaidCarousel(-1)}
+                        className="hidden sm:flex absolute left-2 top-1/2 -translate-y-1/2 z-10 h-8 w-8 rounded-full bg-white/95 border border-[#501122]/20 text-[#501122] shadow-md hover:bg-[#F3EBE0] items-center justify-center transition-all cursor-pointer"
+                        title="Desplazar a la izquierda"
+                      >
+                        <ChevronLeft className="h-4 w-4" />
+                      </button>
+                    )}
+                  {canScrollUnpaidRight && (
+                    <button
+                      type="button"
+                      onClick={() => scrollUnpaidCarousel(1)}
+                      className="hidden sm:flex absolute right-2 top-1/2 -translate-y-1/2 z-10 h-8 w-8 rounded-full bg-white/95 border border-[#501122]/20 text-[#501122] shadow-md hover:bg-[#F3EBE0] items-center justify-center transition-all cursor-pointer"
+                      title="Desplazar a la derecha"
                     >
-                      <div className="space-y-2.5">
-                        {/* Cabecera limpia: Pedido, Tipo y Monto */}
-                        <div className="flex items-start justify-between gap-2">
-                          <div>
-                            <div className="flex items-center gap-1.5 flex-wrap">
-                              <span className="font-heading font-black text-sm text-[#501122]">
-                                #{uo.order_number || uo.id.slice(0, 6)}
-                              </span>
-                              <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-[#501122]/10 text-[#501122]">
-                                {uo.order_type === 'delivery' ? '🛵 Delivery' : '🛍️ Pickup'}
-                              </span>
-                              {existingCustomer && (existingCustomer.order_count || 0) > 1 ? (
-                                <span className="text-[10px] font-bold text-[#C27A29] bg-[#C27A29]/10 px-2 py-0.5 rounded-full">
-                                  {existingCustomer.order_count} pedidos prev.
-                                </span>
-                              ) : (
-                                <span className="text-[10px] font-bold text-[#2E7D32] bg-[#2E7D32]/10 px-2 py-0.5 rounded-full">
-                                  ✨ Cliente nuevo
-                                </span>
-                              )}
-                            </div>
-                            <div className="text-sm font-bold text-[#341F23] mt-1">
-                              {uo.customer_name}
-                            </div>
-                            <div className="text-xs text-[#78686C] mt-0.5">
-                              <a
-                                href={`https://wa.me/${String(uo.customer_phone || '').replace(/[^0-9]/g, '')}`}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="text-[#128C7E] font-bold hover:underline inline-flex items-center gap-1 font-mono"
-                              >
-                                <Phone className="h-3 w-3" />
-                                <span>{uo.customer_phone}</span>
-                              </a>
-                            </div>
-                          </div>
+                      <ChevronRight className="h-4 w-4" />
+                    </button>
+                  )}
 
-                          <div className="text-right shrink-0">
-                            <div className="font-heading font-black text-base text-[#501122]">
-                              ${Number(uo.total_usd || 0).toFixed(2)}
-                            </div>
-                            <div className="text-[11px] font-bold text-[#78686C]">
-                              {Math.round(Number(uo.total_usd || 0) * (rate || 36.5)).toLocaleString('es-VE')} Bs
-                            </div>
-                          </div>
-                        </div>
+                  <div
+                    ref={unpaidCarouselRef}
+                    onScroll={updateUnpaidCarouselScroll}
+                    className={`flex items-stretch gap-4 overflow-x-auto scroll-smooth pb-1 [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden ${unpaidOrders.length === 1 ? 'justify-start' : ''}`}
+                    data-testid="unpaid-orders-carousel"
+                  >
+                    {unpaidOrders.map((uo) => {
+                      const parsedWeb = parseWebOrderDetails(uo);
+                      const { bankName, ref4, cleanNotes, deliveryReference } = parsedWeb;
+                      const deliveryRef = deliveryReference || uo.delivery_reference || extractDeliveryReference(uo.delivery_address, uo.quote_description);
+                      const mapsUrl = getGoogleMapsUrl(uo);
 
-                        {/* Resumen del pedido y pago */}
-                        <div className="text-xs text-neutral-700 space-y-1 bg-[#FAF7F2] p-2.5 rounded-xl border border-[#501122]/10">
-                          <div className="font-semibold text-[#341F23]">
-                            {(uo.items || []).map((it) => `${it.quantity}x ${it.flavor_name || it.flavor?.name || 'Tiramisú'}`).join(', ')}
-                          </div>
-                          {uo.order_type === 'delivery' && uo.delivery_address && (
-                            <div className="text-[11px] text-neutral-600 truncate">
-                              📍 {uo.delivery_address}
-                            </div>
-                          )}
-                          {uo.velitas && (
-                            <div className="text-[10px] text-[#C27A29] font-bold">
-                              🕯️ Con velitas para cumpleaños
-                            </div>
-                          )}
-                          {uo.receiver_name && (
-                            <div className="text-[10px] text-[#2E7D32] font-bold">
-                              🎁 Recibe: {uo.receiver_name} ({uo.receiver_phone})
-                            </div>
-                          )}
-                          {(bankName || ref4) && (
-                            <div className="text-[11px] text-[#501122] font-semibold pt-1 border-t border-[#501122]/10 flex items-center justify-between">
-                              <span>🏦 {bankName || 'Pago Móvil'}</span>
-                              <span>Ref: <strong className="font-mono">{ref4 || '---'}</strong></span>
-                            </div>
-                          )}
-                        </div>
+                      const cleanPhone = String(uo.customer_phone || '').replace(/[^0-9]/g, '');
+                      const last10 = cleanPhone.length >= 10 ? cleanPhone.slice(-10) : cleanPhone;
+                      const customersList = clientStats?.customers || getLocalCache('customers') || [];
+                      const rawList = Array.isArray(customersList) ? customersList : (customersList.customers || []);
+                      const localMatchedCustomer = rawList.find((c) => {
+                        if (uo.customer_id && c?.id === uo.customer_id) return true;
+                        const cPhone = String(c?.phone || '').replace(/[^0-9]/g, '');
+                        if (!cPhone || !cleanPhone) return false;
+                        const cLast10 = cPhone.length >= 10 ? cPhone.slice(-10) : cPhone;
+                        return (
+                          cPhone === cleanPhone ||
+                          (last10.length >= 7 && cLast10 === last10) ||
+                          (cleanPhone.length >= 7 && cPhone.endsWith(cleanPhone.slice(-7))) ||
+                          (cPhone.length >= 7 && cleanPhone.endsWith(cPhone.slice(-7)))
+                        );
+                      });
 
-                        {/* Botones de Hombre / Mujer para clientes nuevos */}
-                        {isNewCustomer && (
-                          <div className="space-y-1 pt-0.5">
-                            <div className="text-[11px] font-bold text-[#501122] flex items-center justify-between">
-                              <span>Selecciona género del cliente:</span>
-                              {currentGender && (
-                                <span className="text-[#2E7D32] text-[10px] font-bold">
-                                  ✓ {currentGender === 'M' ? 'Hombre' : 'Mujer'}
-                                </span>
-                              )}
-                            </div>
-                            <div className="grid grid-cols-2 gap-2">
-                              <button
-                                type="button"
-                                onClick={() => setOnlineOrderGenders(prev => ({ ...prev, [uo.id]: 'M' }))}
-                                className={`py-1.5 px-3 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-1.5 border cursor-pointer ${
-                                  currentGender === 'M'
-                                    ? 'bg-[#501122] text-white border-[#501122] shadow-xs'
-                                    : 'bg-white hover:bg-[#501122]/5 text-neutral-700 border-neutral-200'
-                                }`}
-                              >
-                                <span>👨 Hombre</span>
-                                {currentGender === 'M' && <Check className="h-3 w-3 ml-0.5" />}
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => setOnlineOrderGenders(prev => ({ ...prev, [uo.id]: 'F' }))}
-                                className={`py-1.5 px-3 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-1.5 border cursor-pointer ${
-                                  currentGender === 'F'
-                                    ? 'bg-[#501122] text-white border-[#501122] shadow-xs'
-                                    : 'bg-white hover:bg-[#501122]/5 text-neutral-700 border-neutral-200'
-                                }`}
-                              >
-                                <span>👩 Mujer</span>
-                                {currentGender === 'F' && <Check className="h-3 w-3 ml-0.5" />}
-                              </button>
-                            </div>
-                          </div>
-                        )}
-                      </div>
-
-                      {/* Botón de Aprobar Pedido y Cancelar */}
-                      <div className="flex items-center gap-2 pt-1 border-t border-[#501122]/10">
-                        <button
-                          type="button"
-                          onClick={() => handleApproveOnlineOrder(uo)}
-                          className="flex-1 flex items-center justify-center gap-1.5 py-2.5 px-4 bg-[#2E7D32] hover:bg-[#256829] text-white rounded-xl text-xs sm:text-sm font-bold shadow-xs transition-all active:scale-95 cursor-pointer"
-                        >
-                          <Check className="h-4 w-4" />
-                          <span>Aprobar Pedido</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            if (window.confirm('¿Deseas rechazar y cancelar este pedido?')) {
-                              updateStatus(uo.id, 'cancelado');
+                      const existingCustomer = uo.matched_customer || localMatchedCustomer || (
+                        (parsedWeb.isExistingCustomer || uo.customer_id)
+                          ? {
+                              id: uo.customer_id || parsedWeb.existingCustomerId || null,
+                              name: parsedWeb.existingCustomerName || uo.customer_name,
+                              phone: uo.customer_phone,
+                              gender: uo.customer_gender || null,
+                              order_count: Math.max(parsedWeb.prevOrdersCount || 1, 1),
                             }
-                          }}
-                          className="py-2.5 px-3 text-neutral-400 hover:text-red-600 hover:bg-red-50 rounded-xl text-xs font-bold transition-colors cursor-pointer"
-                          title="Rechazar pedido"
+                          : null
+                      );
+
+                      const hasExistingCustomer = Boolean(existingCustomer);
+                      const customerMode = hasExistingCustomer ? (onlineOrderCustomerModes[uo.id] || 'recurring') : 'new';
+                      const isAssigningToRecurring = hasExistingCustomer && customerMode === 'recurring';
+                      const inputCustomerName = uo.input_customer_name || parsedWeb.inputCustomerName || uo.customer_name;
+                      const displayCustomerName = isAssigningToRecurring
+                        ? (existingCustomer?.name || uo.customer_name)
+                        : inputCustomerName;
+
+                      const savedRecurringGender = isAssigningToRecurring
+                        ? (existingCustomer?.gender || uo.customer_gender || null)
+                        : null;
+                      const currentGender = onlineOrderGenders[uo.id] || savedRecurringGender || null;
+                      const showGenderPicker = !isAssigningToRecurring || !savedRecurringGender;
+
+                      return (
+                        <div
+                          key={uo.id}
+                          className={`shrink-0 bg-white p-3.5 sm:p-4 rounded-2xl border-2 border-[#501122]/20 shadow-md hover:shadow-lg hover:border-[#501122]/35 flex flex-col justify-between space-y-3 transition-all ${
+                            unpaidOrders.length === 1 ? 'w-full max-w-lg' : 'w-[320px] sm:w-[350px] md:w-[365px]'
+                          }`}
                         >
-                          ✕
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })}
+                          <div className="space-y-2.5">
+                            {/* Cabecera: Nombre + Badges a la derecha + Total */}
+                            <div className="flex items-start justify-between gap-2.5">
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-1.5 flex-wrap">
+                                  <span className="text-sm sm:text-base font-bold text-[#501122] tracking-tight">
+                                    {displayCustomerName}
+                                  </span>
+
+                                  {/* Burbuja Delivery (Azul) o Pickup (Amarillo) */}
+                                  <span
+                                    className={`text-[10px] font-bold px-2 py-0.5 rounded-full inline-flex items-center gap-1 shadow-2xs shrink-0 ${
+                                      uo.order_type === 'delivery'
+                                        ? 'bg-[#EBF3FF] text-[#1D4ED8] border border-[#BFDBFE]'
+                                        : 'bg-[#FEF3C7] text-[#B45309] border border-[#FDE68A]'
+                                    }`}
+                                  >
+                                    {uo.order_type === 'delivery' ? (
+                                      <Truck className="h-2.5 w-2.5 stroke-[2.5]" />
+                                    ) : (
+                                      <ShoppingBag className="h-2.5 w-2.5 stroke-[2.5]" />
+                                    )}
+                                    <span>{uo.order_type === 'delivery' ? 'Delivery' : 'Pickup'}</span>
+                                  </span>
+
+                                  {/* Burbuja Cliente recurrente o nuevo */}
+                                  {isAssigningToRecurring ? (
+                                    <span className="text-[10px] font-bold text-[#92400E] bg-[#FEF3C7]/80 border border-[#FDE68A] px-2 py-0.5 rounded-full shrink-0">
+                                      Recurrente · {existingCustomer?.order_count || 1} {(existingCustomer?.order_count || 1) === 1 ? 'pedido prev.' : 'pedidos prev.'}
+                                    </span>
+                                  ) : (
+                                    <span className="text-[10px] font-bold text-[#166534] bg-[#DCFCE7] border border-[#BBF7D0] px-2 py-0.5 rounded-full shrink-0">
+                                      Cliente nuevo
+                                    </span>
+                                  )}
+                                </div>
+
+                                <div className="flex items-center gap-2 flex-wrap text-xs text-[#78686C] mt-0.5">
+                                  <a
+                                    href={`https://wa.me/${String(uo.customer_phone || '').replace(/[^0-9]/g, '')}`}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="text-[#128C7E] font-bold hover:underline inline-flex items-center gap-1 font-mono text-[11px]"
+                                  >
+                                    <Phone className="h-3 w-3" />
+                                    <span>{uo.customer_phone}</span>
+                                  </a>
+                                  {uo.created_at && (
+                                    <span
+                                      className="text-[10px] text-[#78686C] inline-flex items-center gap-1 bg-[#F3EBE0]/80 border border-[#501122]/10 px-1.5 py-0.5 rounded-md font-semibold"
+                                      title={`Hora en que se hizo el pedido en la web: ${formatTimeCaracas(uo.created_at)}`}
+                                    >
+                                      <Clock className="h-2.5 w-2.5 text-[#C27A29]" />
+                                      <span>Hecho {formatTimeCaracas(uo.created_at)}</span>
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+
+                              <div className="text-right shrink-0 bg-[#FAF7F2] px-2.5 py-1 rounded-xl border border-[#501122]/10">
+                                <div className="font-heading font-black text-sm sm:text-base text-[#501122] leading-tight">
+                                  ${Number(uo.total_usd || 0).toFixed(2)}
+                                </div>
+                                <div className="text-[10px] font-bold text-[#78686C]">
+                                  {Math.round(Number(uo.total_usd || 0) * (rate || 36.5)).toLocaleString('es-VE')} Bs
+                                </div>
+                              </div>
+                            </div>
+
+                            {/* Aviso de número de celular ya registrado + Selector entre Asignar a recurrente y Crear nuevo */}
+                            {hasExistingCustomer && (
+                              <div
+                                className="bg-[#FEF3C7]/55 border border-[#FDE68A] rounded-xl p-2.5 space-y-2"
+                                data-testid={`online-order-existing-customer-box-${uo.id}`}
+                              >
+                                <p className="text-[11px] leading-snug text-[#78350F]">
+                                  Este número de celular ya lo tenemos registrado como:{' '}
+                                  <strong className="font-bold text-[#501122]">{existingCustomer.name}</strong>
+                                  {inputCustomerName &&
+                                    String(inputCustomerName).trim().toLowerCase() !== String(existingCustomer.name || '').trim().toLowerCase() && (
+                                      <span className="block text-[10px] text-[#92400E] mt-0.5">
+                                        Nombre ingresado en el pedido: <strong className="font-semibold">{inputCustomerName}</strong>
+                                      </span>
+                                    )}
+                                </p>
+                                <div className="grid grid-cols-2 gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => setOnlineOrderCustomerModes(prev => ({ ...prev, [uo.id]: 'recurring' }))}
+                                    data-testid={`online-order-mode-recurring-${uo.id}`}
+                                    className={`py-1.5 px-2 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1 transition-all cursor-pointer border ${
+                                      customerMode === 'recurring'
+                                        ? 'bg-[#501122] text-white border-[#501122] shadow-2xs'
+                                        : 'bg-white text-[#501122] border-[#501122]/20 hover:bg-[#FAF7F2]'
+                                    }`}
+                                  >
+                                    <UserCheck className="h-3 w-3 shrink-0" />
+                                    <span>Asignar a recurrente</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setOnlineOrderCustomerModes(prev => ({ ...prev, [uo.id]: 'new' }))}
+                                    data-testid={`online-order-mode-new-${uo.id}`}
+                                    className={`py-1.5 px-2 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1 transition-all cursor-pointer border ${
+                                      customerMode === 'new'
+                                        ? 'bg-[#166534] text-white border-[#166534] shadow-2xs'
+                                        : 'bg-white text-[#166534] border-[#166534]/25 hover:bg-[#DCFCE7]/40'
+                                    }`}
+                                  >
+                                    <UserPlus className="h-3 w-3 shrink-0" />
+                                    <span>Crear nuevo</span>
+                                  </button>
+                                </div>
+                              </div>
+                            )}
+
+                            {/* Resumen del pedido y pago */}
+                            <div className="text-xs text-neutral-700 space-y-1.5 bg-[#FAF7F2] p-2.5 rounded-xl border border-[#501122]/10">
+                              <div className="font-semibold text-[#341F23]">
+                                {(uo.items || []).map((it) => `${it.quantity}x ${it.flavor_name || it.flavor?.name || 'Tiramisú'}`).join(', ')}
+                              </div>
+
+                              <div className="flex flex-wrap gap-1.5 pt-0.5">
+                                {/* Ubicación por GPS en formato burbuja clickeable similar a la del banco */}
+                                {uo.order_type === 'delivery' && (
+                                  mapsUrl ? (
+                                    <a
+                                      href={mapsUrl}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="text-[10px] text-[#501122] bg-[#501122]/10 hover:bg-[#501122]/20 rounded-md px-1.5 py-0.5 inline-flex items-center gap-1 font-semibold transition-colors cursor-pointer group"
+                                      title="Abrir ubicación en Google Maps"
+                                    >
+                                      <MapPin className="h-3 w-3 shrink-0 text-[#501122]" />
+                                      <span>Ubicación por GPS</span>
+                                      <ExternalLink className="h-2.5 w-2.5 shrink-0 opacity-60 group-hover:opacity-100" />
+                                    </a>
+                                  ) : (
+                                    <span className="text-[10px] text-[#501122] bg-[#501122]/10 rounded-md px-1.5 py-0.5 inline-flex items-center gap-1 font-semibold">
+                                      <MapPin className="h-3 w-3 shrink-0 text-[#501122]" />
+                                      <span>Ubicación por GPS</span>
+                                    </span>
+                                  )
+                                )}
+
+                                {(bankName || ref4) && (
+                                  <span className="text-[10px] text-[#501122] bg-[#501122]/10 rounded-md px-1.5 py-0.5 inline-flex items-center gap-1">
+                                    <Landmark className="h-3 w-3 shrink-0" />
+                                    <span className="font-semibold">
+                                      {bankName || 'Pago Móvil'}{ref4 ? ` · Ref: ${ref4}` : ''}
+                                    </span>
+                                  </span>
+                                )}
+                                {deliveryRef && (
+                                  <span
+                                    className="text-[10px] text-[#501122] bg-[#F3EBE0]/90 border border-[#501122]/15 rounded-md px-1.5 py-0.5 inline-flex items-center gap-1 font-medium max-w-full"
+                                    title="Punto de referencia de entrega"
+                                    data-testid={`uo-delivery-ref-${uo.id}`}
+                                  >
+                                    <MapPin className="h-3 w-3 shrink-0 text-[#C27A29]" />
+                                    <span className="break-words font-semibold text-[#501122]">{deliveryRef}</span>
+                                  </span>
+                                )}
+                                {uo.velitas && (
+                                  <span className="text-[10px] text-[#C27A29] bg-[#C27A29]/10 rounded-md px-1.5 py-0.5 inline-flex items-center gap-1">
+                                    <Cake className="h-3 w-3 shrink-0" />
+                                    <span className="font-semibold">Con velitas</span>
+                                  </span>
+                                )}
+                                {uo.receiver_name && (
+                                  <span className="text-[10px] text-[#501122] bg-[#F3EBE0]/80 rounded-md px-1.5 py-0.5 inline-flex items-center gap-1">
+                                    <UserRound className="h-3 w-3 shrink-0" />
+                                    <span className="font-semibold">Recibe: {uo.receiver_name} {uo.receiver_phone ? `(${uo.receiver_phone})` : ''}</span>
+                                  </span>
+                                )}
+                                {cleanNotes && (
+                                  <span className="text-[10px] text-[#501122] bg-[#F3EBE0]/80 rounded-md px-1.5 py-0.5 inline-flex items-center gap-1">
+                                    <FileText className="h-3 w-3 shrink-0" />
+                                    <span>{cleanNotes}</span>
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          </div>
+
+                          {/* Fila inferior: Selección de género a la izquierda y botones de Aprobar/Rechazar a la derecha */}
+                          <div className="flex items-center justify-between gap-2 pt-2 border-t border-[#501122]/10">
+                            {/* Género del cliente */}
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              {showGenderPicker ? (
+                                <div className="flex items-center gap-1.5">
+                                  <span className="text-[11px] font-bold text-[#501122] whitespace-nowrap">
+                                    Género:
+                                  </span>
+                                  <div className="flex items-center gap-1.5">
+                                    <button
+                                      type="button"
+                                      onClick={() => setOnlineOrderGenders(prev => ({ ...prev, [uo.id]: 'M' }))}
+                                      title="Hombre (♂)"
+                                      className={`h-8 px-3 rounded-xl text-base font-bold flex items-center justify-center transition-all cursor-pointer border shadow-2xs active:scale-95 ${
+                                        currentGender === 'M'
+                                          ? 'bg-blue-600 text-white border-blue-600 shadow-xs ring-2 ring-blue-300'
+                                          : 'bg-blue-50/80 hover:bg-blue-100 text-blue-600 border-blue-200 hover:border-blue-300'
+                                      }`}
+                                    >
+                                      <span className="leading-none">&#9794;</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setOnlineOrderGenders(prev => ({ ...prev, [uo.id]: 'F' }))}
+                                      title="Mujer (♀)"
+                                      className={`h-8 px-3 rounded-xl text-base font-bold flex items-center justify-center transition-all cursor-pointer border shadow-2xs active:scale-95 ${
+                                        currentGender === 'F'
+                                          ? 'bg-pink-600 text-white border-pink-600 shadow-xs ring-2 ring-pink-300'
+                                          : 'bg-pink-50/80 hover:bg-pink-100 text-pink-600 border-pink-200 hover:border-pink-300'
+                                      }`}
+                                    >
+                                      <span className="leading-none">&#9792;</span>
+                                    </button>
+                                  </div>
+                                </div>
+                              ) : (
+                                <div className="text-[11px] font-semibold text-neutral-500 flex items-center gap-1">
+                                  {currentGender === 'M' && (
+                                    <span className="text-blue-600 font-bold inline-flex items-center gap-0.5">
+                                      &#9794; Hombre
+                                    </span>
+                                  )}
+                                  {currentGender === 'F' && (
+                                    <span className="text-pink-600 font-bold inline-flex items-center gap-0.5">
+                                      &#9792; Mujer
+                                    </span>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+
+                            {/* Botones Aprobar y Rechazar a la derecha */}
+                            <div className="flex items-center gap-1.5 shrink-0 ml-auto">
+                              <button
+                                type="button"
+                                onClick={() => handleApproveOnlineOrder(uo)}
+                                className="flex items-center justify-center gap-1 py-1.5 px-3 bg-[#2E7D32] hover:bg-[#256829] text-white rounded-xl text-xs font-bold shadow-xs transition-all active:scale-95 cursor-pointer"
+                                title="Aprobar pedido"
+                              >
+                                <Check className="h-3.5 w-3.5 stroke-[2.5]" />
+                                <span>Aprobar</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setRejectingOnlineOrder(uo)}
+                                className="flex items-center justify-center gap-1 py-1.5 px-2.5 text-red-600 hover:text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded-xl text-xs font-bold transition-all active:scale-95 cursor-pointer shrink-0"
+                                title="Rechazar y cancelar pedido"
+                              >
+                                <X className="h-3.5 w-3.5 stroke-[2.5]" />
+                                <span>Rechazar</span>
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
               </div>
+            </div>
             </div>
           )}
 
@@ -3034,32 +4768,9 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
           </div>
 
           <div className="bg-white rounded-[1.5rem] border border-[#501122]/10 shadow-[0_8px_30px_rgba(80,17,34,0.03)] overflow-hidden">
-            {(() => {
-              const ordersForList = (Array.isArray(orders) ? orders : []).filter(o => {
-                if (o.status === 'sin_pagar') return false;
-
-                // Status chip filter
-                const isAllStatus = !statusFilter || statusFilter.includes('all') || statusFilter.length === 0;
-                if (!isAllStatus && !statusFilter.includes(o.status)) return false;
-
-                // Order type chip filter
-                if (typeFilter && typeFilter !== 'all' && o.order_type !== typeFilter) return false;
-
-                // Time filter (Hoy / Futuros)
-                const isAllTime = !timeFilter || timeFilter.includes('all') || timeFilter.length === 0;
-                if (!isAllTime) {
-                  const isToday = isOrderToday(o);
-                  const isFuture = isOrderFuture(o);
-                  const matchToday = timeFilter.includes('hoy') && isToday;
-                  const matchFuture = timeFilter.includes('futuros') && isFuture;
-                  if (!matchToday && !matchFuture) return false;
-                }
-
-                return true;
-              });
-              return ordersForList.length === 0 ? <p className="text-center py-16 text-[#78686C]">Sin pedidos</p> : (
+            {ordersForList.length === 0 ? <p className="text-center py-16 text-[#78686C]">Sin pedidos</p> : (
               <div>
-                {ordersForList.slice(0, pedidosLimit).map(o => {
+                {visibleOrdersForList.map(o => {
                   const isWaitNoticeDelivery = o.wait_for_notice && o.order_type === 'delivery';
                   const gradientClass = isWaitNoticeDelivery
                     ? 'bg-gradient-to-l from-gray-400/40 via-white to-white'
@@ -3069,6 +4780,18 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
                         entregado: 'bg-gradient-to-l from-[#3F634A]/35 via-white to-white',
                         cancelado: 'bg-gradient-to-l from-red-400/25 via-white to-white',
                       }[o.status] || '');
+                  const highlightMode = orderCardHighlights[String(o.id)] || null;
+                  const highlightClass =
+                    highlightMode === 'new'
+                      ? 'z-10 ring-2 ring-inset ring-amber-400/75 shadow-[0_0_20px_rgba(245,158,11,0.22)]'
+                      : highlightMode === 'to_en_camino'
+                      ? 'z-10 ring-2 ring-inset ring-blue-500/70 shadow-[0_0_22px_rgba(59,130,246,0.25)]'
+                      : highlightMode === 'to_entregado'
+                      ? 'z-10 ring-2 ring-inset ring-[#3F634A]/65 shadow-[0_0_20px_rgba(63,99,74,0.22)]'
+                      : '';
+                  const webOrder = isWebOrder(o);
+                  const { bankName: webBank, ref4: webRef, cleanNotes, deliveryReference } = parseWebOrderDetails(o);
+                  const deliveryRef = deliveryReference || o.delivery_reference || extractDeliveryReference(o.delivery_address, o.quote_description);
                   const typeConfig = {
                     tienda: { icon: Store, bg: 'bg-emerald-100 text-emerald-800 border-emerald-200', badgeBg: 'bg-emerald-100 text-emerald-800', border: '!border-l-4 !border-l-emerald-600', label: 'Tienda' },
                     pickup: { icon: ShoppingBag, bg: 'bg-[#C27A29]/15 text-[#C27A29] border-[#C27A29]/30', badgeBg: 'bg-[#C27A29]/15 text-[#C27A29]', border: '!border-l-4 !border-l-amber-400', label: 'Pickup' },
@@ -3077,7 +4800,13 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
                   const TypeIcon = typeConfig.icon;
 
                   return (
-                  <div key={o.id} className={`p-3.5 px-4 flex flex-col md:flex-row md:items-center gap-3 relative min-h-[84px] border-t border-[#501122]/15 first:border-t-0 ${gradientClass} ${typeConfig.border}`}>
+                  <div
+                    key={o.id}
+                    ref={(el) => registerOrderCardRef(o.id, el)}
+                    data-testid={`order-row-${o.id}`}
+                    data-order-status={o.status}
+                    className={`p-3.5 px-4 flex flex-col md:flex-row md:items-center gap-3 relative min-h-[84px] border-t border-[#501122]/15 first:border-t-0 transition-[box-shadow,background-color] duration-500 ease-out will-change-transform ${gradientClass} ${typeConfig.border} ${highlightClass}`}
+                  >
                     <div className="flex items-start md:items-center gap-3 flex-1 min-w-0">
                       {/* Icono al comienzo del pedido */}
                       <div className={`p-2.5 rounded-2xl border flex items-center justify-center shrink-0 ${typeConfig.bg}`} title={`Tipo: ${typeConfig.label}`} data-testid={`order-type-icon-${o.id}`}>
@@ -3090,11 +4819,40 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
                           <Badge className={`${typeConfig.badgeBg} rounded-full px-2 py-0.5 text-[9px] font-bold uppercase tracking-wider border-0 pointer-events-none shrink-0`}>
                             <TypeIcon className="h-2.5 w-2.5 inline mr-0.5" />{typeConfig.label}
                           </Badge>
-                          {o.created_by_name && <span className="text-[10px] text-[#78686C] shrink-0">por <span className="font-semibold text-[#501122]">{o.created_by_name}</span></span>}
+                          {webOrder ? (
+                            <span
+                              className="text-[10px] text-[#78686C] shrink-0 inline-flex items-center gap-1 bg-[#F3EBE0]/80 border border-[#501122]/10 px-1.5 py-0.5 rounded-md"
+                              title={`Pedido hecho en la web a las ${formatTimeCaracas(o.created_at)}`}
+                              data-testid={`order-web-time-${o.id}`}
+                            >
+                              <Globe className="h-2.5 w-2.5 text-[#C27A29]" />
+                              <span>Web · <span className="font-semibold text-[#501122]">{formatTimeCaracas(o.created_at)}</span></span>
+                            </span>
+                          ) : (
+                            o.created_by_name && <span className="text-[10px] text-[#78686C] shrink-0">por <span className="font-semibold text-[#501122]">{o.created_by_name}</span></span>
+                          )}
                         </div>
                         <p className="text-xs text-[#78686C] mt-0.5">{o.items?.map(i => `${i.flavor_name} x${i.quantity}`).join(', ')}</p>
-                        {(o.notes || o.scheduled_for || isWaitNoticeDelivery || o.velitas || o.receiver_name || o.receiver_phone) && (
+                        {(cleanNotes || deliveryRef || o.scheduled_for || isWaitNoticeDelivery || o.velitas || o.receiver_name || o.receiver_phone || (webOrder && (webBank || webRef))) && (
                           <div className="mt-1 flex flex-wrap gap-1" data-testid={`order-meta-${o.id}`}>
+                            {webOrder && (webBank || webRef) && (
+                              <span className="text-[10px] text-[#501122] bg-[#501122]/10 rounded-md px-1.5 py-0.5 inline-flex items-center gap-1" title="Banco y referencia del pago" data-testid={`order-bank-ref-${o.id}`}>
+                                <Landmark className="h-3 w-3 shrink-0" />
+                                <span className="font-semibold">
+                                  {webBank || 'Pago Móvil'}{webRef ? ` · Ref: ${webRef}` : ''}
+                                </span>
+                              </span>
+                            )}
+                            {deliveryRef && (
+                              <span
+                                className="text-[10px] text-[#501122] bg-[#F3EBE0]/90 border border-[#501122]/15 rounded-md px-1.5 py-0.5 inline-flex items-start gap-1 max-w-full"
+                                title="Punto de referencia de entrega"
+                                data-testid={`order-delivery-ref-${o.id}`}
+                              >
+                                <MapPin className="h-3 w-3 mt-0.5 shrink-0 text-[#C27A29]" />
+                                <span className="break-words font-semibold text-[#501122]">{deliveryRef}</span>
+                              </span>
+                            )}
                             {isWaitNoticeDelivery && (
                               <span className="text-[10px] text-gray-700 bg-gray-200/90 border border-gray-300/60 rounded-md px-1.5 py-0.5 inline-flex items-center gap-1" title="Esperar aviso del cliente" data-testid={`order-wait-notice-meta-${o.id}`}>
                                 <Hourglass className="h-3 w-3 shrink-0" />
@@ -3124,10 +4882,10 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
                                 </span>
                               </span>
                             )}
-                            {o.notes && (
+                            {cleanNotes && (
                               <span className="text-[10px] text-[#501122] bg-[#F3EBE0]/80 rounded-md px-1.5 py-0.5 inline-flex items-start gap-1 max-w-full" data-testid={`order-notes-${o.id}`}>
                                 <FileText className="h-3 w-3 mt-0.5 shrink-0" />
-                                <span className="break-words">{o.notes}</span>
+                                <span className="break-words">{cleanNotes}</span>
                               </span>
                             )}
                           </div>
@@ -3247,7 +5005,27 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
                             <MoreVertical className="h-4 w-4" />
                           </button>
                         </PopoverTrigger>
-                        <PopoverContent align="end" className="w-48 p-1.5 rounded-2xl bg-white border border-[#501122]/15 shadow-xl space-y-1 z-50">
+                        <PopoverContent align="end" className="w-52 p-1.5 rounded-2xl bg-white border border-[#501122]/15 shadow-xl space-y-1 z-50">
+                          {o.order_type === 'delivery' && o.status !== 'cancelado' && (
+                            <PopoverClose asChild>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const link = `${window.location.origin}/rastreo/${o.id}`;
+                                  if (navigator.clipboard?.writeText) {
+                                    navigator.clipboard.writeText(link).then(() => {
+                                      toast.success('Link de rastreo copiado al portapapeles');
+                                    }).catch(() => {});
+                                  }
+                                }}
+                                data-testid={`copy-tracking-link-${o.id}`}
+                                className="w-full text-left px-3 py-2 text-xs font-semibold text-[#501122] hover:bg-[#F3EBE0]/80 rounded-xl flex items-center gap-2 transition-colors cursor-pointer"
+                              >
+                                <ExternalLink className="h-3.5 w-3.5 text-[#C27A29]" />
+                                <span>Copiar link de rastreo</span>
+                              </button>
+                            </PopoverClose>
+                          )}
                           {o.status !== 'cancelado' && o.status !== 'entregado' && (
                             <PopoverClose asChild>
                               <button
@@ -3325,7 +5103,7 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
                   </div>
                 )}
               </div>
-            ); })()}
+            )}
           </div>
           </div>{/* /pedidos left */}
 
@@ -3451,7 +5229,43 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
             <Select value={clientPeriod} onValueChange={setClientPeriod}><SelectTrigger className="w-[160px] border-[#501122]/15 text-[#501122] rounded-full h-10" data-testid="client-period-select"><SelectValue /></SelectTrigger><SelectContent className="rounded-2xl border-[#501122]/10"><SelectItem value="all">Todo el tiempo</SelectItem><SelectItem value="today">Hoy</SelectItem><SelectItem value="yesterday">Ayer</SelectItem><SelectItem value="month">Este mes</SelectItem><SelectItem value="year">Este ano</SelectItem></SelectContent></Select>
             <Input placeholder="Buscar por nombre, telf o # de cliente..." value={clientSearch} onChange={(e) => setClientSearch(e.target.value)} className="bg-white border-[#501122]/15 text-[#1F1517] w-72 h-10 rounded-full px-4" data-testid="client-search-input" />
             
-            <div className="flex items-center gap-2 ml-auto">
+            <div className="flex items-center gap-2 ml-auto flex-wrap">
+              <Button
+                type="button"
+                onClick={async () => {
+                  try {
+                    const response = await api.get('/contacts-sync/export?format=csv', {
+                      responseType: 'blob',
+                    });
+                    const countHeader = response.headers?.['x-contacts-count'];
+                    const blob = new Blob([response.data], { type: 'text/csv;charset=utf-8' });
+                    const url = window.URL.createObjectURL(blob);
+                    const link = document.createElement('a');
+                    const dateStr = new Date().toISOString().slice(0, 10);
+                    link.href = url;
+                    link.setAttribute('download', `contactos_lubos_google_${dateStr}.csv`);
+                    document.body.appendChild(link);
+                    link.click();
+                    link.remove();
+                    window.URL.revokeObjectURL(url);
+                    toast.success(
+                      countHeader
+                        ? `Descargados ${countHeader} contactos listos para importar en Google Contactos`
+                        : 'Contactos descargados para Google Contactos'
+                    );
+                  } catch {
+                    toast.error('Error al descargar contactos');
+                  }
+                }}
+                variant="outline"
+                className="border-[#501122]/20 text-[#501122] hover:bg-[#501122]/5 rounded-full h-10 px-4 font-semibold shadow-xs flex items-center gap-1.5"
+                data-testid="admin-export-google-contacts-btn"
+                title="Descargar todos los clientes en formato CSV para importar en contacts.google.com"
+              >
+                <Download className="h-4 w-4 text-[#501122] shrink-0" />
+                <span>Exportar Contactos</span>
+              </Button>
+
               <Button
                 type="button"
                 onClick={() => setShowUnassignedGenderDialog(true)}
@@ -3809,8 +5623,28 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
                               Repartidor
                             </Badge>
                           )}
+
+                          {Boolean(u.whatsapp_access) && (
+                            <span
+                              className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-[#25D366]/15 text-[#1E5622] border border-[#25D366]/30 text-[10px] font-bold uppercase tracking-wider"
+                              data-testid={`whatsapp-badge-${u.id}`}
+                            >
+                              <MessageCircle className="h-3 w-3 text-[#1E5622]" />
+                              WhatsApp Activo
+                            </span>
+                          )}
                         </div>
-                        <p className="text-xs text-[#78686C]">@{u.username}</p>
+                        <div className="flex items-center gap-2.5 flex-wrap text-xs text-[#78686C]">
+                          <span>@{u.username}</span>
+                          {u.phone ? (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#25D366]/10 text-[#1E5622] border border-[#25D366]/25 text-[11px] font-semibold">
+                              <Phone className="h-3 w-3 text-[#25D366]" />
+                              {u.phone}
+                            </span>
+                          ) : (
+                            <span className="text-[11px] text-[#78686C]/60 italic">Sin teléfono WhatsApp</span>
+                          )}
+                        </div>
 
                         {/* Allowed panels indicators for operators */}
                         {isOp && (
@@ -3845,7 +5679,24 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-1.5 self-end md:self-center shrink-0">
+                    <div className="flex items-center gap-2 self-end md:self-center shrink-0 flex-wrap justify-end">
+                      <div
+                        className={`flex items-center gap-2 px-3 py-1.5 rounded-full border transition-colors ${
+                          Boolean(u.whatsapp_access)
+                            ? 'bg-[#25D366]/10 border-[#25D366]/30 text-[#1E5622]'
+                            : 'bg-[#FBF7F0] border-[#501122]/10 text-[#78686C]'
+                        }`}
+                        title="Activar o desactivar acceso de este miembro en Lubo's Chats"
+                      >
+                        <MessageCircle className={`h-3.5 w-3.5 ${Boolean(u.whatsapp_access) ? 'text-[#25D366]' : 'text-[#78686C]/70'}`} />
+                        <span className="text-[11px] font-semibold">WhatsApp</span>
+                        <Switch
+                          checked={Boolean(u.whatsapp_access)}
+                          onCheckedChange={() => toggleUserWhatsappAccess(u)}
+                          data-testid={`user-whatsapp-toggle-${u.id}`}
+                        />
+                      </div>
+
                       {u.photo_data_url && (
                         <Button variant="ghost" size="sm" className="text-[#78686C] h-9 w-9 rounded-full p-0 hover:bg-black/5" onClick={() => clearUserPhoto(u.id)} title="Quitar foto" data-testid={`clear-photo-${u.id}`}>
                           <X className="h-4 w-4" />
@@ -3888,6 +5739,23 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
                     {editingUser ? 'Nueva Contraseña (dejar vacío si no se cambia)' : 'Contraseña de Acceso'}
                   </Label>
                   <Input type="password" value={userForm.password} onChange={(e) => setUserForm({ ...userForm, password: e.target.value })} autoComplete="new-password" placeholder="••••••••" className="bg-[#F3EBE0] border-[#501122]/10 text-[#1F1517] h-11 rounded-2xl px-4" data-testid="user-password-input" />
+                </div>
+
+                <div className="space-y-1.5">
+                  <Label className="text-xs font-semibold uppercase tracking-[0.1em] text-[#78686C]">
+                    Número Telefónico (WhatsApp)
+                  </Label>
+                  <Input
+                    type="tel"
+                    value={userForm.phone || ''}
+                    onChange={(e) => setUserForm({ ...userForm, phone: e.target.value })}
+                    placeholder="Ej: 04121234567 o +584121234567"
+                    className="bg-[#F3EBE0] border-[#501122]/10 text-[#1F1517] h-11 rounded-2xl px-4"
+                    data-testid="user-phone-input"
+                  />
+                  <p className="text-[10px] text-[#78686C]">
+                    Se utilizará como número de WhatsApp del repartidor en la página de seguimiento del cliente.
+                  </p>
                 </div>
 
                 <div className="space-y-1.5">
@@ -4028,6 +5896,44 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
                     </p>
                   </div>
                 )}
+
+                {/* Shared Access with Lubo's Chats (WhatsApp) */}
+                <div
+                  onClick={() => setUserForm(prev => ({ ...prev, whatsapp_access: !Boolean(prev.whatsapp_access) }))}
+                  className={`flex items-center justify-between gap-3 p-4 rounded-2xl border transition-all cursor-pointer select-none ${
+                    Boolean(userForm.whatsapp_access)
+                      ? 'bg-[#25D366]/10 border-[#25D366]/35 shadow-xs'
+                      : 'bg-[#FBF7F0] border-[#501122]/15 hover:border-[#501122]/25'
+                  }`}
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div
+                      className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 transition-colors ${
+                        Boolean(userForm.whatsapp_access)
+                          ? 'bg-[#25D366] text-white'
+                          : 'bg-[#501122]/10 text-[#501122]'
+                      }`}
+                    >
+                      <MessageCircle className="h-4 w-4" />
+                    </div>
+                    <div className="min-w-0">
+                      <p className="text-xs font-bold text-[#1F1517]">Acceso al WhatsApp</p>
+                      <p className="text-[11px] text-[#78686C] leading-snug">
+                        Habilita este perfil en Lubo&apos;s Chats usando su misma foto, rol y clave
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0" onClick={(e) => e.stopPropagation()}>
+                    <span className={`text-[10px] font-bold ${Boolean(userForm.whatsapp_access) ? 'text-[#1E5622]' : 'text-[#78686C]'}`}>
+                      {Boolean(userForm.whatsapp_access) ? 'Activo' : 'Inactivo'}
+                    </span>
+                    <Switch
+                      checked={Boolean(userForm.whatsapp_access)}
+                      onCheckedChange={(checked) => setUserForm(prev => ({ ...prev, whatsapp_access: checked }))}
+                      data-testid="user-whatsapp-access-switch"
+                    />
+                  </div>
+                </div>
                 
                 {/* Color Selector */}
                 <div className="space-y-2">
@@ -4484,13 +6390,70 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
                 <Button
                   type="button"
                   onClick={() => {
-                    updateStatus(viewingReceiptOrder.id, 'pendiente');
+                    handleApproveOnlineOrder(viewingReceiptOrder);
                     setViewingReceiptOrder(null);
                   }}
                   className="flex-1 bg-[#3F634A] hover:bg-[#2D4D35] text-white rounded-xl font-bold h-10 shadow-md"
                 >
                   ✓ Aprobar Pago y Pasar a Cocina
                 </Button>
+              </div>
+            </div>
+          )}
+        </DialogContent>
+      </Dialog>
+
+      {/* Confirmation Modal to Reject Online Order */}
+      <Dialog open={Boolean(rejectingOnlineOrder)} onOpenChange={(open) => !open && setRejectingOnlineOrder(null)}>
+        <DialogContent className="max-w-md bg-white border border-[#501122]/20 rounded-3xl p-6 text-[#341F23]">
+          <DialogHeader>
+            <DialogTitle className="font-heading text-lg font-bold text-[#501122] flex items-center gap-2">
+              <span className="w-8 h-8 rounded-full bg-red-100 text-red-600 flex items-center justify-center text-sm font-bold shrink-0">✕</span>
+              <span>¿Rechazar este pedido web?</span>
+            </DialogTitle>
+          </DialogHeader>
+
+          {rejectingOnlineOrder && (
+            <div className="space-y-4 pt-2 text-xs">
+              <div className="bg-[#FAF7F2] p-3.5 rounded-2xl border border-[#501122]/10 space-y-2">
+                <div className="flex justify-between items-center">
+                  <span className="font-bold text-[#501122] text-sm">
+                    {rejectingOnlineOrder.customer_name || 'Cliente'}
+                  </span>
+                  <span className="font-mono font-bold text-sm text-[#501122]">
+                    ${Number(rejectingOnlineOrder.total_usd || 0).toFixed(2)}
+                  </span>
+                </div>
+                <div className="text-neutral-600">
+                  {(rejectingOnlineOrder.items || []).map((it) => `${it.quantity}x ${it.flavor_name || it.flavor?.name || 'Tiramisú'}`).join(', ')}
+                </div>
+                {rejectingOnlineOrder.customer_phone && (
+                  <div className="text-[11px] text-[#78686C] font-mono">
+                    Tel: {rejectingOnlineOrder.customer_phone}
+                  </div>
+                )}
+              </div>
+
+              <p className="text-xs text-neutral-600 leading-relaxed">
+                El pedido saldrá de la lista de revisión y los sabores reservados se reintegrarán automáticamente al inventario. Si es un <strong>cliente nuevo</strong>, ni el pedido ni el contacto se guardarán en la base de datos.
+              </p>
+
+              <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-[#501122]/10">
+                <button
+                  type="button"
+                  onClick={() => setRejectingOnlineOrder(null)}
+                  className="px-4 py-2 rounded-xl text-xs font-bold text-neutral-600 hover:bg-neutral-100 transition-colors cursor-pointer"
+                >
+                  Volver
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleRejectOnlineOrder(rejectingOnlineOrder)}
+                  className="px-4 py-2 rounded-xl text-xs font-bold bg-red-600 hover:bg-red-700 text-white shadow-xs transition-all active:scale-95 cursor-pointer flex items-center gap-1.5"
+                >
+                  <X className="h-4 w-4" />
+                  <span>Sí, Rechazar Pedido</span>
+                </button>
               </div>
             </div>
           )}

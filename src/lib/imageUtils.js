@@ -73,8 +73,13 @@ export async function fileToAspect3x2DataUrl(file, targetWidth = 840, targetHeig
   return canvas.toDataURL('image/jpeg', quality);
 }
 
-// Client-side compression specifically fitted for widescreen promotional banners (~20:9 aspect ratio, 1200x540)
-export async function fileToBannerDataUrl(file, targetWidth = 1200, targetHeight = 540, quality = 0.82) {
+// Preserves 100% native resolution, aspect ratio, and original quality for banners without downsampling or cropping
+export async function fileToBannerDataUrl(file) {
+  return fileToOriginalOrHighResDataUrl(file);
+}
+
+// Client-side compression that NEVER crops the image (preserves 100% of the composition and aspect ratio)
+export async function fileToFullImageCompressedDataUrl(file, maxDimension = 1200, quality = 0.88) {
   if (!file) return null;
   const dataUrl = await new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -89,30 +94,43 @@ export async function fileToBannerDataUrl(file, targetWidth = 1200, targetHeight
     i.src = dataUrl;
   });
 
+  let w = img.width;
+  let h = img.height;
+  if (w > maxDimension || h > maxDimension) {
+    if (w > h) {
+      h = Math.round((h * maxDimension) / w);
+      w = maxDimension;
+    } else {
+      w = Math.round((w * maxDimension) / h);
+      h = maxDimension;
+    }
+  }
+
   const canvas = document.createElement('canvas');
-  canvas.width = targetWidth;
-  canvas.height = targetHeight;
+  canvas.width = w;
+  canvas.height = h;
   const ctx = canvas.getContext('2d');
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = 'high';
-
-  const targetAspect = targetWidth / targetHeight;
-  const imgAspect = img.width / img.height;
-
-  let sx = 0;
-  let sy = 0;
-  let sw = img.width;
-  let sh = img.height;
-
-  if (imgAspect > targetAspect) {
-    sw = img.height * targetAspect;
-    sx = (img.width - sw) / 2;
-  } else {
-    sh = img.width / targetAspect;
-    sy = (img.height - sh) / 2;
-  }
-
-  ctx.drawImage(img, sx, sy, sw, sh, 0, 0, targetWidth, targetHeight);
+  // Draw entire image: 0, 0, w, h — absolutely ZERO cropping!
+  ctx.drawImage(img, 0, 0, w, h);
   return canvas.toDataURL('image/jpeg', quality);
 }
+
+// Reads the image preserving 100% of the original quality and native resolution (zero recompression / zero downsampling / zero cropping)
+export async function fileToOriginalOrHighResDataUrl(file) {
+  if (!file) return null;
+  // If file is under 25MB, preserve exact original file bytes as Data URL with 100% native quality and resolution
+  if (file.size <= 25 * 1024 * 1024) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = reject;
+      reader.readAsDataURL(file);
+    });
+  }
+  // For extremely large camera RAW/huge files (>25MB), preserve ultra high-res (up to 4096px 4K) at 0.98 quality without cropping
+  return fileToFullImageCompressedDataUrl(file, 4096, 0.98);
+}
+
 

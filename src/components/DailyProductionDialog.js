@@ -3,17 +3,9 @@ import {
   ChefHat,
   Plus,
   Trash2,
-  Package,
-  Layers,
-  Sparkles,
-  ArrowRight,
-  CheckCircle2,
-  AlertCircle,
-  Clock,
-  Info,
   Scale,
 } from 'lucide-react';
-import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog';
+import { Dialog, DialogContent, DialogTitle, DialogFooter } from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -24,14 +16,12 @@ export default function DailyProductionDialog({
   isOpen,
   onClose,
   flavors = [],
-  inventoryItems = [],
-  formulas = [],
   onSuccess,
 }) {
   // Preparaciones por sabor (kilos de queso)
   const [preparations, setPreparations] = useState([
     { flavor: 'Clásico', cheese_kg: '' },
-    { flavor: 'Cacao denso', cheese_kg: '' },
+    { flavor: 'Chocolate denso', cheese_kg: '' },
   ]);
 
   // Porciones que salieron terminadas (flavor_id -> quantity)
@@ -39,7 +29,7 @@ export default function DailyProductionDialog({
   const [notes, setNotes] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
 
-  // Group flavors by base flavor or size for cleaner display
+  // Flavors with stock control
   const stockFlavors = useMemo(() => {
     return (flavors || []).filter((f) => f.has_stock || (f.stock !== undefined && f.stock !== null));
   }, [flavors]);
@@ -60,85 +50,6 @@ export default function DailyProductionDialog({
   const handleRemovePrepRow = (index) => {
     setPreparations((prev) => prev.filter((_, i) => i !== index));
   };
-
-  // Live calculation of raw materials needed
-  const calculatedIngredients = useMemo(() => {
-    const totalByIng = {};
-
-    preparations.forEach((prep) => {
-      const cheeseKg = parseFloat(prep.cheese_kg) || 0;
-      if (cheeseKg <= 0 || !prep.flavor) return;
-
-      const prepFlavor = prep.flavor.toLowerCase().trim();
-
-      (formulas || []).forEach((formula) => {
-        const formFlavors = Array.isArray(formula.flavors) ? formula.flavors : ['Todos'];
-        const matches = formFlavors.some((ff) => {
-          const fStr = String(ff).toLowerCase().trim();
-          return fStr === 'todos' || prepFlavor.includes(fStr) || fStr.includes(prepFlavor);
-        });
-
-        if (!matches) return;
-
-        const ings = Array.isArray(formula.ingredients) ? formula.ingredients : [];
-        ings.forEach((ing) => {
-          if (ing.is_text || Number(ing.amount_per_kg) <= 0) return;
-          const key = ing.name.trim().toLowerCase();
-          const needed = Number(ing.amount_per_kg) * cheeseKg;
-
-          if (!totalByIng[key]) {
-            totalByIng[key] = {
-              name: ing.name,
-              amount: 0,
-              unit: ing.unit,
-            };
-          }
-          totalByIng[key].amount += needed;
-        });
-      });
-    });
-
-    // Map each ingredient to available inventory item
-    return Object.values(totalByIng).map((req) => {
-      const key = req.name.toLowerCase();
-      const matched = (inventoryItems || []).find((inv) => {
-        const nom = inv.name.toLowerCase();
-        const fl = (inv.formula_ingredient_name || '').toLowerCase();
-        if (fl && fl === key) return true;
-        if (nom === key) return true;
-        if ((key.includes('queso') || key.includes('mascarpone')) && (nom.includes('queso') || nom.includes('mascarpone'))) return true;
-        if (nom.includes('huevo') && (key.includes('yema') || key.includes('clara') || key.includes('huevo'))) return true;
-        if (nom.includes('crema de leche') && key.includes('crema de leche')) return true;
-        if (nom.includes('azúcar') && key.includes('azúcar')) return true;
-        if (nom.includes('café') && key.includes('café')) return true;
-        if (nom.includes('cacao') && key.includes('cacao')) return true;
-        if ((nom.includes('gota') || nom.includes('chocolate')) && (key.includes('gota') || key.includes('chocolate'))) return true;
-        if (nom.includes('harina') && key.includes('harina')) return true;
-        if (nom.includes('ron') && key.includes('ron')) return true;
-        return false;
-      });
-
-      let displayAmount = req.amount;
-      let displayUnit = req.unit;
-
-      // Normalize if in grams/ml
-      if (req.unit === 'gr' && matched?.unit?.toLowerCase() === 'kg') {
-        displayAmount = req.amount / 1000;
-        displayUnit = 'kg';
-      } else if (req.unit === 'ml' && (matched?.unit?.toLowerCase() === 'l' || matched?.unit?.toLowerCase() === 'litros')) {
-        displayAmount = req.amount / 1000;
-        displayUnit = 'L';
-      }
-
-      return {
-        ...req,
-        displayAmount: parseFloat(displayAmount.toFixed(2)),
-        displayUnit,
-        inventoryItem: matched,
-        hasSufficient: matched ? matched.stock >= displayAmount : true,
-      };
-    });
-  }, [preparations, formulas, inventoryItems]);
 
   const totalCheeseKg = useMemo(() => {
     return preparations.reduce((sum, p) => sum + (parseFloat(p.cheese_kg) || 0), 0);
@@ -173,13 +84,6 @@ export default function DailyProductionDialog({
       }
     });
 
-    if (productsYield.length === 0) {
-      const confirmZero = window.confirm(
-        'No has colocado productos terminados para sumar al stock. ¿Deseas registrar solo el descuento de materia prima por la preparación?'
-      );
-      if (!confirmZero) return;
-    }
-
     setIsSubmitting(true);
     try {
       const res = await api.post('/api/production/daily', {
@@ -189,7 +93,7 @@ export default function DailyProductionDialog({
       });
 
       toast.success(
-        `Producción del día registrada con éxito: +${totalPortionsYield} porciones al stock y descuento de insumos aplicado.`
+        `Producción del día registrada con éxito: +${totalPortionsYield} porciones sumadas al stock.`
       );
 
       if (onSuccess) {
@@ -217,7 +121,7 @@ export default function DailyProductionDialog({
                 Producción del Día
               </DialogTitle>
               <p className="text-xs text-stone-300 mt-0.5">
-                Registra los kilos de queso preparados para descontar insumos y suma las porciones terminadas al stock
+                Registra los kilos de queso preparados y suma las porciones terminadas al stock
               </p>
             </div>
           </div>
@@ -238,7 +142,7 @@ export default function DailyProductionDialog({
                   Kilos de Queso Preparados por Sabor
                 </h4>
                 <p className="text-[11px] text-[#78686C]">
-                  Coloca cuántos kilos de queso se hicieron en cada sabor (base de las fórmulas del recetario).
+                  Coloca cuántos kilos de queso se hicieron en cada sabor.
                 </p>
               </div>
               <Button
@@ -261,7 +165,7 @@ export default function DailyProductionDialog({
                   <div className="flex-1">
                     <Label className="text-[10px] font-bold text-[#78686C] uppercase">Sabor</Label>
                     <Input
-                      placeholder="Ej: Clásico, Cacao denso, Coco"
+                      placeholder="Ej: Clásico, Chocolate denso, Coco"
                       value={prep.flavor}
                       onChange={(e) => {
                         const val = e.target.value;
@@ -304,44 +208,6 @@ export default function DailyProductionDialog({
                 </div>
               ))}
             </div>
-
-            {/* Insumos a descontar preview */}
-            {calculatedIngredients.length > 0 && (
-              <div className="mt-3 p-3 bg-amber-50/70 border border-amber-200/60 rounded-xl space-y-2">
-                <div className="flex items-center justify-between text-xs text-amber-900 font-bold">
-                  <span className="flex items-center gap-1.5">
-                    <Sparkles className="w-3.5 h-3.5 text-amber-600" />
-                    Insumos a descontar de inventario ({calculatedIngredients.length}):
-                  </span>
-                  <span className="text-[10px] text-amber-700 font-normal">
-                    Se descontarán en el momento de registrar
-                  </span>
-                </div>
-
-                <div className="flex flex-wrap gap-1.5">
-                  {calculatedIngredients.map((ing, i) => (
-                    <span
-                      key={i}
-                      className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium border ${
-                        ing.hasSufficient
-                          ? 'bg-white border-amber-200 text-stone-800'
-                          : 'bg-red-50 border-red-200 text-red-800 font-bold'
-                      }`}
-                    >
-                      <span>{ing.name}:</span>
-                      <strong className="text-[#501122]">
-                        {ing.displayAmount} {ing.displayUnit}
-                      </strong>
-                      {ing.inventoryItem && (
-                        <span className="text-[10px] text-[#78686C]">
-                          (disp: {ing.inventoryItem.stock} {ing.inventoryItem.unit})
-                        </span>
-                      )}
-                    </span>
-                  ))}
-                </div>
-              </div>
-            )}
           </div>
 
           {/* SECCIÓN 2: PRODUCTOS QUE SALIERON AL STOCK */}
@@ -456,7 +322,7 @@ export default function DailyProductionDialog({
               className="bg-[#501122] hover:bg-[#3D0C19] text-white font-bold rounded-full text-xs h-9 px-6 cursor-pointer gap-1.5 shadow-md"
             >
               {isSubmitting ? (
-                <span>Guardando y Descontando...</span>
+                <span>Guardando...</span>
               ) : (
                 <>
                   <ChefHat className="w-4 h-4 text-amber-300" />

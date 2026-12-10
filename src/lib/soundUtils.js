@@ -51,6 +51,36 @@ export function playPaymentPing() {
   }
 }
 
+let cachedLanzaAudio = null;
+
+export function playLanzaSound() {
+  if (typeof window === 'undefined') return;
+
+  try {
+    if (!cachedLanzaAudio) {
+      cachedLanzaAudio = new Audio('/lanza.mp3');
+      cachedLanzaAudio.preload = 'auto';
+      cachedLanzaAudio.volume = 1.0;
+      try { cachedLanzaAudio.setAttribute('playsinline', ''); } catch { /* ignore */ }
+    }
+
+    cachedLanzaAudio.currentTime = 0;
+    const playPromise = cachedLanzaAudio.play();
+    if (playPromise !== undefined) {
+      playPromise.catch((err) => {
+        console.warn('Lanza sound play prevented or file error, using synth chime fallback:', err);
+        playSynthesizedBell();
+      });
+      return;
+    }
+  } catch (err) {
+    console.warn('Error playing /lanza.mp3:', err);
+    playSynthesizedBell();
+  }
+}
+
+export const playSuperMario = playLanzaSound;
+
 function playSynthesizedBell() {
   try {
     const ctx = getAudioContext();

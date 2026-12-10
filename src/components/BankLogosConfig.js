@@ -5,6 +5,7 @@ import { VENEZUELAN_BANKS, getCustomBankLogos, saveCustomBankLogo, removeCustomB
 import { fileToCompressedDataUrl } from '@/lib/imageUtils';
 import BankLogo from './BankLogo';
 import { useGoogleAuth } from '@/context/GoogleAuthContext';
+import api from '@/lib/api';
 
 export default function BankLogosConfig() {
   const {
@@ -24,6 +25,7 @@ export default function BankLogosConfig() {
   const [activeSetupTab, setActiveSetupTab] = useState('cloudmailin'); // 'cloudmailin' | 'appsscript'
   const [copiedCode, setCopiedCode] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState(false);
+  const [forwardingCodeData, setForwardingCodeData] = useState(null);
   const fileInputRefs = useRef({});
 
   useEffect(() => {
@@ -32,7 +34,23 @@ export default function BankLogosConfig() {
       setLogos(e.detail || getCustomBankLogos());
     };
     window.addEventListener('lubos:bank_logos_updated', handleUpdate);
-    return () => window.removeEventListener('lubos:bank_logos_updated', handleUpdate);
+
+    // Fetch any detected Gmail forwarding verification code once on mount and on SSE event
+    const checkForwardingCode = async () => {
+      try {
+        const { data } = await api.get('/pagomovil/forwarding-code');
+        if (data && (data.code || data.url)) {
+          setForwardingCodeData(data);
+        }
+      } catch {}
+    };
+    checkForwardingCode();
+    window.addEventListener('lubos:pagomovil_received', checkForwardingCode);
+
+    return () => {
+      window.removeEventListener('lubos:bank_logos_updated', handleUpdate);
+      window.removeEventListener('lubos:pagomovil_received', checkForwardingCode);
+    };
   }, []);
 
   const handleFileChange = async (bankId, file) => {
@@ -250,6 +268,49 @@ export default function BankLogosConfig() {
                 </a>
               </div>
 
+              {/* Gmail Forwarding Confirmation Alert if detected */}
+              {forwardingCodeData && (
+                <div className="bg-emerald-50 border-2 border-emerald-300 rounded-2xl p-4 space-y-2 shadow-xs animate-in fade-in">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-extrabold text-emerald-900 flex items-center gap-1.5">
+                      <Check className="w-4 h-4 text-emerald-600" /> ¡Código de Verificación de Gmail Recibido!
+                    </span>
+                    <span className="text-[10px] text-emerald-700">Recibido hace un momento</span>
+                  </div>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    {forwardingCodeData.code && (
+                      <div className="flex items-center gap-2 bg-white px-3 py-1.5 rounded-xl border border-emerald-300">
+                        <span className="text-xs text-neutral-600">Código:</span>
+                        <span className="font-mono text-sm font-bold text-emerald-950 select-all">{forwardingCodeData.code}</span>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            try {
+                              await navigator.clipboard.writeText(forwardingCodeData.code);
+                              toast.success('¡Código copiado!');
+                            } catch {}
+                          }}
+                          className="text-xs text-emerald-700 hover:text-emerald-900 font-bold underline cursor-pointer"
+                        >
+                          Copiar
+                        </button>
+                      </div>
+                    )}
+                    {forwardingCodeData.url && (
+                      <a
+                        href={forwardingCodeData.url}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-700 text-white text-xs font-bold hover:bg-emerald-800 transition"
+                      >
+                        <span>Confirmar en Google</span>
+                        <ExternalLink className="w-3.5 h-3.5" />
+                      </a>
+                    )}
+                  </div>
+                </div>
+              )}
+
               {/* Webhook URL Box */}
               <div className="bg-white p-4 rounded-xl border border-[#501122]/15 space-y-2">
                 <div className="flex items-center justify-between">
@@ -364,9 +425,9 @@ export default function BankLogosConfig() {
   var startTime = new Date().getTime();
   
   while (new Date().getTime() - startTime < 50000) {
-    // Busca correos recientes que no tengan la etiqueta (funciona aunque abras el correo en el teléfono)
-    var query = 'newer_than:2d -label:' + labelName + ' (from:exteriornexo@bancoexterior.com OR from:bancoexterior.com OR "Exterior NEXO" OR "Pago Móvil Interbancario")';
-    var threads = GmailApp.search(query, 0, 10);
+    // Busca correos recientes exclusivamente de Banco Exterior (exteriornexo@bancoexterior.com)
+    var query = 'newer_than:2d -label:' + labelName + ' from:exteriornexo@bancoexterior.com';
+    var threads = GmailApp.search(query, 0, 15);
     
     for (var i = 0; i < threads.length; i++) {
       var thread = threads[i];
@@ -428,8 +489,8 @@ export default function BankLogosConfig() {
   var startTime = new Date().getTime();
   
   while (new Date().getTime() - startTime < 50000) {
-    var query = 'newer_than:2d -label:' + labelName + ' (from:exteriornexo@bancoexterior.com OR from:bancoexterior.com OR "Exterior NEXO" OR "Pago Móvil Interbancario")';
-    var threads = GmailApp.search(query, 0, 10);
+    var query = 'newer_than:2d -label:' + labelName + ' from:exteriornexo@bancoexterior.com';
+    var threads = GmailApp.search(query, 0, 15);
     
     for (var i = 0; i < threads.length; i++) {
       var thread = threads[i];

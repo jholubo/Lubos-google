@@ -6,10 +6,12 @@ const api = axios.create({
 });
 
 api.interceptors.request.use((config) => {
-  const token = localStorage.getItem('token');
-  if (token) {
-    config.headers.Authorization = `Bearer ${token}`;
-  }
+  try {
+    const token = localStorage.getItem('token');
+    if (token) {
+      config.headers.Authorization = `Bearer ${token}`;
+    }
+  } catch {}
   return config;
 });
 
@@ -20,14 +22,23 @@ api.interceptors.response.use(
       if (typeof window !== 'undefined') {
         const currentPath = window.location.pathname;
         const isExcluded = 
+          currentPath === '/app' ||
           currentPath === '/login' ||
+          currentPath === '/' ||
+          currentPath.startsWith('/lubos') ||
+          currentPath.startsWith('/pedir') ||
+          currentPath.startsWith('/ordenar') ||
+          currentPath.startsWith('/rastreo') ||
+          currentPath.startsWith('/pedido') ||
           currentPath.startsWith('/mapaentregas') ||
           currentPath.startsWith('/mapa-entregas');
 
         if (!isExcluded) {
-          localStorage.removeItem('token');
-          localStorage.removeItem('user');
-          window.location.href = '/login';
+          try {
+            localStorage.removeItem('token');
+            localStorage.removeItem('user');
+          } catch {}
+          window.location.href = '/app';
         }
       }
     }

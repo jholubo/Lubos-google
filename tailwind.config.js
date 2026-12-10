@@ -9,8 +9,11 @@ export default {
   theme: {
     extend: {
       fontFamily: {
-        heading: ['Playfair Display', 'serif'],
-        body: ['DM Sans', 'sans-serif'],
+        sans: ['"Creato Display"', 'Outfit', 'Inter', 'sans-serif'],
+        heading: ['"Creato Display"', 'Outfit', 'serif'],
+        body: ['"Creato Display"', 'Inter', 'sans-serif'],
+        pradis: ['"Pradis Retro"', '"Creato Display"', 'cursive', 'sans-serif'],
+        banner: ['"Pradis Retro"', '"Creato Display"', 'cursive', 'sans-serif'],
       },
       borderRadius: {
         lg: 'var(--radius)',

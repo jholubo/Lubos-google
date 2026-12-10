@@ -5,11 +5,12 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import {
-  Loader2, RefreshCw, MapPin, Truck, Radio, Smartphone, Copy, Check, Clock, QrCode, Power, ShieldCheck, Sun, Moon, Calendar, Sparkles
+  Loader2, RefreshCw, MapPin, Truck, Radio, Smartphone, Copy, Check, Clock, QrCode, Power, ShieldCheck, Sun, Moon, Calendar, Sparkles, Store
 } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
 import { saveCentralPointCoords } from '@/lib/centralPoint';
 import { setLocalCache } from '@/lib/cache';
+import GoogleContactsSyncCard from '@/pages/admin/GoogleContactsSyncCard';
 
 export default function ConfigSection({ settings, exchangeRate, setExchangeRate, onSaved }) {
   const [fetchingRate, setFetchingRate] = useState(false);
@@ -23,6 +24,12 @@ export default function ConfigSection({ settings, exchangeRate, setExchangeRate,
   const [savingTracking, setSavingTracking] = useState(false);
   const [trackingAutoSchedule, setTrackingAutoSchedule] = useState(settings.tracking_auto_schedule ?? true);
   const [savingSchedule, setSavingSchedule] = useState(false);
+
+  // Estado maestro de apertura y cierre del negocio (ej. hoy que no vamos a trabajar)
+  const [storeIsOpen, setStoreIsOpen] = useState(settings.store_is_open ?? true);
+  const [savingStoreStatus, setSavingStoreStatus] = useState(false);
+  const [storeClosedReason, setStoreClosedReason] = useState(settings.store_closed_reason || '');
+  const [savingReason, setSavingReason] = useState(false);
 
   const traccarEndpoint = typeof window !== 'undefined' ? `${window.location.origin}/api/traccar` : 'https://.../api/traccar';
 
@@ -55,6 +62,59 @@ export default function ConfigSection({ settings, exchangeRate, setExchangeRate,
     }
   }, [settings.tracking_auto_schedule]);
 
+  useEffect(() => {
+    if (settings.store_is_open !== undefined) {
+      setStoreIsOpen(Boolean(settings.store_is_open));
+    }
+  }, [settings.store_is_open]);
+
+  useEffect(() => {
+    if (settings.store_closed_reason !== undefined) {
+      setStoreClosedReason(settings.store_closed_reason || '');
+    }
+  }, [settings.store_closed_reason]);
+
+  const handleToggleStoreStatus = async () => {
+    const nextVal = !storeIsOpen;
+    setSavingStoreStatus(true);
+    try {
+      const payload = {
+        store_is_open: nextVal,
+        store_closed_reason: storeClosedReason,
+      };
+      const { data } = await api.put('/settings', payload);
+      const updatedVal = data?.store_is_open !== undefined ? Boolean(data.store_is_open) : nextVal;
+      setStoreIsOpen(updatedVal);
+      if (updatedVal) {
+        toast.success('¡Negocio abierto! La tienda online está activa para recibir pedidos.');
+      } else {
+        toast.success('Negocio cerrado. La tienda online mostrará que el negocio está cerrado por hoy.');
+      }
+      onSaved && onSaved();
+    } catch (err) {
+      console.error('Error toggling store status:', err);
+      toast.error('Error al cambiar el estado del negocio');
+    } finally {
+      setSavingStoreStatus(false);
+    }
+  };
+
+  const handleSaveClosedReason = async (reasonToSave = storeClosedReason) => {
+    setSavingReason(true);
+    try {
+      await api.put('/settings', {
+        store_is_open: storeIsOpen,
+        store_closed_reason: reasonToSave,
+      });
+      toast.success('Motivo de cierre actualizado');
+      onSaved && onSaved();
+    } catch {
+      toast.error('Error al guardar motivo de cierre');
+    } finally {
+      setSavingReason(false);
+    }
+  };
+
   const handleToggleTracking = async () => {
     const nextVal = !trackingEnabled;
     setSavingTracking(true);
@@ -82,13 +142,13 @@ export default function ConfigSection({ settings, exchangeRate, setExchangeRate,
     try {
       const { data } = await api.put('/settings', {
         tracking_auto_schedule: nextVal,
-        tracking_auto_start: '13:00',
-        tracking_auto_end: '21:15',
+        tracking_auto_start: '10:00',
+        tracking_auto_end: '19:15',
       });
       const updatedVal = data?.tracking_auto_schedule !== undefined ? Boolean(data.tracking_auto_schedule) : nextVal;
       setTrackingAutoSchedule(updatedVal);
       if (updatedVal) {
-        toast.success('Horario automático activado (1:00 PM a 9:15 PM hora Venezuela)');
+        toast.success('Horario automático activado (10:00 AM a 7:15 PM hora Venezuela)');
       } else {
         toast.success('Horario automático pausado. El rastreo se controlará solo de forma manual.');
       }
@@ -179,6 +239,146 @@ export default function ConfigSection({ settings, exchangeRate, setExchangeRate,
 
   return (
     <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5 items-start">
+      {/* ── INTERRUPTOR MAESTRO: APERTURA Y CIERRE DEL NEGOCIO (EJ. HOY NO VAMOS A TRABAJAR) ── */}
+      <div
+        className={`rounded-[1.5rem] border p-5 sm:p-6 shadow-[0_8px_30px_rgba(80,17,34,0.04)] md:col-span-2 lg:col-span-3 transition-all ${
+          storeIsOpen
+            ? 'bg-gradient-to-br from-emerald-50/70 via-white to-emerald-50/40 border-emerald-500/25'
+            : 'bg-gradient-to-br from-red-50/80 via-white to-amber-50/50 border-red-500/35'
+        }`}
+        data-testid="store-status-toggle-card"
+      >
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-[#501122]/10">
+          <div className="space-y-1.5 max-w-xl">
+            <div className="flex flex-wrap items-center gap-2">
+              <span
+                className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold transition-colors ${
+                  storeIsOpen
+                    ? 'bg-emerald-100 text-emerald-900 border border-emerald-300'
+                    : 'bg-red-100 text-red-950 border border-red-300'
+                }`}
+              >
+                <span
+                  className={`w-2.5 h-2.5 rounded-full ${
+                    storeIsOpen ? 'bg-emerald-500 animate-ping' : 'bg-red-500'
+                  }`}
+                />
+                {storeIsOpen ? 'Negocio: ABIERTO / OPERANDO' : 'Negocio: CERRADO (Hoy no laboramos)'}
+              </span>
+              <span className="text-[11px] font-semibold text-[#78686C] flex items-center gap-1">
+                <Power className="w-3.5 h-3.5 text-[#501122]" /> Control Maestro Inmediato
+              </span>
+            </div>
+
+            <h3 className="font-heading text-lg sm:text-xl text-[#501122] flex items-center gap-2 pt-1">
+              <Store className="h-5 w-5 text-[#501122]" />
+              Apertura y Cierre de la Tienda
+            </h3>
+            <p className="text-xs text-[#78686C] leading-relaxed">
+              {storeIsOpen ? (
+                <>
+                  La tienda online opera con normalidad según su horario habitual (10:00 AM a 7:00 PM). Si hoy o en cualquier momento <strong className="text-[#501122]">no van a trabajar</strong>, apaga este switch para cerrar la tienda de inmediato.
+                </>
+              ) : (
+                <>
+                  <strong className="text-red-900">La tienda online está cerrada manualmente.</strong> Los clientes verán la burbuja de estado en <strong className="text-red-800">Cerrados</strong> y el aviso de que el pedido se despachará al reanudar actividades. Puedes encenderlo aquí cuando vuelvan a abrir.
+                </>
+              )}
+            </p>
+          </div>
+
+          {/* Toggle Switch */}
+          <div className="flex items-center gap-3.5 shrink-0 self-start sm:self-center bg-white border border-[#501122]/15 rounded-2xl px-4 py-3 shadow-sm">
+            <div className="text-right">
+              <p className={`text-xs font-extrabold ${storeIsOpen ? 'text-emerald-700' : 'text-red-700'}`}>
+                {storeIsOpen ? 'Abierto' : 'Cerrado'}
+              </p>
+              <p className="text-[10px] text-[#78686C]">
+                {storeIsOpen ? 'Tienda activa' : 'Hoy cerrado'}
+              </p>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={storeIsOpen}
+              onClick={handleToggleStoreStatus}
+              disabled={savingStoreStatus}
+              className={`relative inline-flex h-9 w-16 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-[#501122] focus:ring-offset-2 ${
+                storeIsOpen ? 'bg-emerald-600' : 'bg-red-600'
+              } ${savingStoreStatus ? 'opacity-60 cursor-wait' : ''}`}
+              title={storeIsOpen ? 'Clic para cerrar el negocio' : 'Clic para abrir el negocio'}
+              data-testid="toggle-store-open-btn"
+            >
+              <span
+                aria-hidden="true"
+                className={`pointer-events-none inline-block h-8 w-8 transform rounded-full bg-white shadow-md ring-0 transition duration-200 ease-in-out flex items-center justify-center ${
+                  storeIsOpen ? 'translate-x-7' : 'translate-x-0'
+                }`}
+              >
+                {savingStoreStatus ? (
+                  <Loader2 className="h-4 w-4 animate-spin text-[#501122]" />
+                ) : storeIsOpen ? (
+                  <Check className="h-4 w-4 text-emerald-600 stroke-[3]" />
+                ) : (
+                  <Power className="h-4 w-4 text-red-600" />
+                )}
+              </span>
+            </button>
+          </div>
+        </div>
+
+        {/* Motivo de Cierre (Opcional) cuando está cerrado */}
+        {!storeIsOpen && (
+          <div className="mt-4 pt-3.5 border-t border-red-200/60 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 animate-in fade-in-50 duration-200">
+            <div className="space-y-1 flex-1 min-w-0">
+              <Label className="text-xs font-bold text-[#501122] flex items-center gap-1.5">
+                <span>Mensaje o motivo de cierre para los clientes:</span>
+              </Label>
+              <div className="flex flex-wrap gap-1.5 pt-1">
+                {['Hoy no vamos a trabajar', 'Feriado no laborable', 'Mantenimiento / Inventario', 'Descanso del equipo'].map((tag) => (
+                  <button
+                    key={tag}
+                    type="button"
+                    onClick={() => {
+                      setStoreClosedReason(tag);
+                      handleSaveClosedReason(tag);
+                    }}
+                    className={`text-[10px] font-semibold px-2.5 py-1 rounded-full border transition-all cursor-pointer ${
+                      storeClosedReason === tag
+                        ? 'bg-[#501122] text-white border-[#501122]'
+                        : 'bg-white hover:bg-[#501122]/10 text-[#501122] border-[#501122]/20'
+                    }`}
+                  >
+                    {tag}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="flex gap-2 w-full sm:w-auto items-center">
+              <Input
+                type="text"
+                value={storeClosedReason}
+                onChange={(e) => setStoreClosedReason(e.target.value)}
+                placeholder="Ej. Hoy no vamos a trabajar"
+                className="bg-white border-[#501122]/20 text-[#1F1517] h-9 text-xs rounded-xl flex-1 sm:w-64"
+                data-testid="store-closed-reason-input"
+              />
+              <Button
+                type="button"
+                size="sm"
+                onClick={() => handleSaveClosedReason(storeClosedReason)}
+                disabled={savingReason}
+                className="bg-[#501122] hover:bg-[#3D0C19] text-white text-xs h-9 px-3 rounded-xl shrink-0"
+              >
+                {savingReason ? <Loader2 className="h-3 w-3 animate-spin mr-1" /> : null}
+                Guardar
+              </Button>
+            </div>
+          </div>
+        )}
+      </div>
+
       <div className="bg-white rounded-[1.5rem] border border-[#501122]/10 p-6 shadow-[0_8px_30px_rgba(80,17,34,0.03)]">
         <p className="font-heading text-lg text-[#501122] mb-5">Tasa de Cambio BCV</p>
         <div className="space-y-4">
@@ -309,9 +509,10 @@ export default function ConfigSection({ settings, exchangeRate, setExchangeRate,
           </Button>
           <div className="bg-[#F3EBE0] rounded-2xl p-3 text-[10px] text-[#78686C] space-y-1">
             <p className="font-bold text-[#501122]">Formula de costo:</p>
-            <p>&middot; 0 a 3 km: <span className="font-bold">$1.50</span> (tarifa plana)</p>
-            <p>&middot; A partir de 3 km: <span className="font-bold">+$0.50 por km</span></p>
-            <p>&middot; Ejemplo: 5 km = $2.20 &middot; 10 km = $4.20 &middot; 20 km = $8.20</p>
+            <p>&middot; 0 a 1 km: <span className="font-bold">$0.50</span> (tarifa plana)</p>
+            <p>&middot; 1 a 2 km: <span className="font-bold">$1.50</span> (tarifa plana)</p>
+            <p>&middot; A partir de 2 km: <span className="font-bold">+$0.50 por km</span></p>
+            <p>&middot; Ejemplo: 0.8 km = $0.50 &middot; 1.5 km = $1.50 &middot; 4 km = $2.50 &middot; 10 km = $5.50</p>
           </div>
         </div>
       </div>
@@ -477,7 +678,7 @@ export default function ConfigSection({ settings, exchangeRate, setExchangeRate,
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mt-3.5">
-            {/* Box 1: Encendido 1:00 PM */}
+            {/* Box 1: Encendido 10:00 AM */}
             <div className="bg-white/90 border border-emerald-200 rounded-xl p-3 flex items-start gap-3 shadow-xs">
               <div className="w-8 h-8 rounded-lg bg-emerald-100 border border-emerald-300 flex items-center justify-center text-emerald-800 shrink-0 mt-0.5">
                 <Sun className="w-4 h-4 text-emerald-700" />
@@ -488,16 +689,16 @@ export default function ConfigSection({ settings, exchangeRate, setExchangeRate,
                     Encendido Automático
                   </span>
                   <span className="text-xs font-black font-mono text-emerald-800 bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200">
-                    1:00 PM
+                    10:00 AM
                   </span>
                 </div>
                 <p className="text-[11px] text-[#78686C] mt-1 leading-snug">
-                  A las <strong>13:00 hrs</strong> (Caracas) el rastreo se activa solo para el inicio de despachos de la tarde.
+                  A las <strong>10:00 hrs</strong> (Caracas) el rastreo se activa solo para el inicio de despachos del día.
                 </p>
               </div>
             </div>
 
-            {/* Box 2: Apagado 9:15 PM */}
+            {/* Box 2: Apagado 7:15 PM */}
             <div className="bg-white/90 border border-amber-200 rounded-xl p-3 flex items-start gap-3 shadow-xs">
               <div className="w-8 h-8 rounded-lg bg-amber-100 border border-amber-300 flex items-center justify-center text-amber-800 shrink-0 mt-0.5">
                 <Moon className="w-4 h-4 text-amber-800" />
@@ -508,11 +709,11 @@ export default function ConfigSection({ settings, exchangeRate, setExchangeRate,
                     Apagado Automático
                   </span>
                   <span className="text-xs font-black font-mono text-amber-900 bg-amber-50 px-2 py-0.5 rounded border border-amber-200">
-                    9:15 PM
+                    7:15 PM
                   </span>
                 </div>
                 <p className="text-[11px] text-[#78686C] mt-1 leading-snug">
-                  A las <strong>21:15 hrs</strong> (Caracas) pasa al Modo Ahorro, protegiendo al servidor de pings nocturnos.
+                  A las <strong>19:15 hrs</strong> (Caracas) pasa al Modo Ahorro, protegiendo al servidor de pings nocturnos.
                 </p>
               </div>
             </div>
@@ -620,6 +821,9 @@ export default function ConfigSection({ settings, exchangeRate, setExchangeRate,
           </div>
         </div>
       </div>
+
+      {/* ── SINCRONIZACIÓN AUTOMÁTICA CON GOOGLE CONTACTOS (WHATSAPP) ── */}
+      <GoogleContactsSyncCard />
     </div>
   );
 }

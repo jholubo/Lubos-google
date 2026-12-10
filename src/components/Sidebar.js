@@ -53,20 +53,65 @@ export default function Sidebar({ items, activeId, onSelect, testIdPrefix = 'nav
   const [unverifiedCount, setUnverifiedCount] = useState(0);
   const pagoMovilBtnRef = useRef(null);
   const recentPagoMovilToastsRef = useRef(new Map());
+  const knownNotifIdsRef = useRef(new Set());
+  const initialNotifLoadDoneRef = useRef(false);
 
   const isPaymentRole = user?.role === 'admin' || user?.role === 'vendedor' || user?.role === 'operador';
 
-  // Initial load of unverified Pago Móvil count (admin & vendedor/operador only)
+  // Initial load via bootstrap & periodic sync of unverified Pago Móvil notifications on tab visibility
   useEffect(() => {
-    if (isPaymentRole) {
-      api.get('/pagomovil/notifications')
-        .then(({ data }) => {
-          if (typeof data?.unverified_count === 'number') {
-            setUnverifiedCount(data.unverified_count);
+    if (!isPaymentRole) return;
+
+    const applyPagoMovilData = (data) => {
+      if (!data) return;
+      if (typeof data?.unverified_count === 'number') {
+        setUnverifiedCount(data.unverified_count);
+      }
+      const list = Array.isArray(data?.notifications) ? data.notifications : [];
+      if (!initialNotifLoadDoneRef.current) {
+        list.forEach((n) => {
+          if (n?.id) knownNotifIdsRef.current.add(n.id);
+        });
+        initialNotifLoadDoneRef.current = true;
+      } else {
+        // Detect any newly arrived unverified notification from database (e.g. via CloudMailin webhook)
+        for (const n of list) {
+          if (n?.id && !knownNotifIdsRef.current.has(n.id)) {
+            knownNotifIdsRef.current.add(n.id);
+            if (!n.verified) {
+              window.dispatchEvent(
+                new CustomEvent('lubos:pagomovil_received', {
+                  detail: {
+                    notification: n,
+                    unverified_count: data.unverified_count,
+                  },
+                })
+              );
+            }
           }
-        })
+        }
+      }
+    };
+
+    const checkNotifications = () => {
+      api.get('/pagomovil/notifications')
+        .then(({ data }) => applyPagoMovilData(data))
         .catch(() => {});
-    }
+    };
+
+    const onBootstrap = (e) => {
+      if (e.detail?.pagomovil) {
+        applyPagoMovilData(e.detail.pagomovil);
+      }
+    };
+
+    window.addEventListener('lubos:bootstrap-ready', onBootstrap);
+    window.addEventListener('lubos:tab_visible', checkNotifications);
+
+    return () => {
+      window.removeEventListener('lubos:bootstrap-ready', onBootstrap);
+      window.removeEventListener('lubos:tab_visible', checkNotifications);
+    };
   }, [isPaymentRole]);
 
   // Real-time listener for SSE events (only for admin and vendedor/operador!)
@@ -213,7 +258,7 @@ export default function Sidebar({ items, activeId, onSelect, testIdPrefix = 'nav
 
   const isDelivery = user?.role === 'delivery';
   const showBcv = !isDelivery;
-  const showRecords = user?.role === 'admin' || user?.role === 'operador' || user?.role === 'vendedor';
+  const showRecords = user?.role === 'admin';
 
   const loadRate = useCallback(async () => {
     if (!showBcv) return;
@@ -233,9 +278,19 @@ export default function Sidebar({ items, activeId, onSelect, testIdPrefix = 'nav
 
   useEffect(() => {
     if (showBcv) {
-      loadRate();
+      const cSettings = getLocalCache('settings');
+      if (cSettings && cSettings.exchange_rate_ves) {
+        setRate(cSettings.exchange_rate_ves);
+      }
+      const onBootstrap = (e) => {
+        if (e.detail?.settings?.exchange_rate_ves) {
+          setRate(e.detail.settings.exchange_rate_ves);
+        }
+      };
+      window.addEventListener('lubos:bootstrap-ready', onBootstrap);
       window.addEventListener('lubos:settings-changed', loadRate);
       return () => {
+        window.removeEventListener('lubos:bootstrap-ready', onBootstrap);
         window.removeEventListener('lubos:settings-changed', loadRate);
       };
     }
@@ -255,7 +310,7 @@ export default function Sidebar({ items, activeId, onSelect, testIdPrefix = 'nav
     setRefreshing(false);
   };
 
-  const handleLogout = () => { logout(); navigate('/login'); };
+  const handleLogout = () => { logout(); navigate('/app'); };
 
   // Detección y control de orientación de pantalla
   const getIsLandscape = () => {
@@ -414,7 +469,7 @@ export default function Sidebar({ items, activeId, onSelect, testIdPrefix = 'nav
           {/* Botón Pago Móvil - Abajo de Config y arriba de Records (Sólo Admin y Vendedor/Operador) */}
           {isPaymentRole && (() => {
             const statusTooltip = unverifiedCount > 0
-              ? `Pago Móvil · ${unverifiedCount} pendiente${unverifiedCount > 1 ? 's' : ''}`
+              ? 'Pago Móvil · Hay pagos pendientes por verificar'
               : 'Pago Móvil';
 
             return (
@@ -429,20 +484,23 @@ export default function Sidebar({ items, activeId, onSelect, testIdPrefix = 'nav
               >
                 <div className="relative shrink-0 flex items-center justify-center">
                   <Smartphone className="h-4 w-4 text-[#501122]" />
-                  {/* Badge de cantidad pendiente (fijo, sin parpadear) */}
                   {unverifiedCount > 0 && collapsed && (
-                    <span className="absolute -top-2 -right-2 bg-[#E53935] text-white text-[9px] font-black w-4 h-4 rounded-full flex items-center justify-center shadow-sm">
-                      {unverifiedCount > 9 ? '9+' : unverifiedCount}
-                    </span>
+                    <span
+                      className="absolute -top-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-[#E53935] ring-2 ring-white shadow-xs"
+                      aria-label="Hay pagos móviles pendientes por verificar"
+                      data-testid="sidebar-pagomovil-dot"
+                    />
                   )}
                 </div>
                 {!collapsed && (
                   <div className="flex items-center justify-between flex-1 min-w-0">
                     <span className="truncate">Pago Móvil</span>
                     {unverifiedCount > 0 && (
-                      <span className="bg-[#E53935] text-white text-[10px] font-black px-1.5 py-0.5 rounded-full min-w-5 text-center shadow-xs">
-                        {unverifiedCount}
-                      </span>
+                      <span
+                        className="w-2.5 h-2.5 rounded-full bg-[#E53935] shrink-0 shadow-xs"
+                        aria-label="Hay pagos móviles pendientes por verificar"
+                        data-testid="sidebar-pagomovil-dot"
+                      />
                     )}
                   </div>
                 )}
@@ -451,7 +509,7 @@ export default function Sidebar({ items, activeId, onSelect, testIdPrefix = 'nav
           })()}
         </nav>
 
-        {/* Records bar (admin & vendedor) - Justified to bottom */}
+        {/* Records bar (solo admin) - Justified to bottom */}
         {showRecords && (
           <div className={`mt-auto pt-2 border-t border-[#501122]/10 ${collapsed ? 'w-full' : 'w-full'}`}>
             <RecordsBar collapsed={collapsed} />

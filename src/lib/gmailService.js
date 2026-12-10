@@ -53,9 +53,9 @@ export async function syncGmailPayments(accessToken) {
     throw new Error('Se requiere token de acceso para sincronizar Gmail');
   }
 
-  // Filter reliably by Banco Exterior sender and subject
-  const query = 'newer_than:2d (from:exteriornexo@bancoexterior.com OR from:bancoexterior.com OR "Exterior NEXO" OR "Pago Móvil Interbancario")';
-  const url = `https://gmail.googleapis.com/gmail/v1/users/me/messages?q=${encodeURIComponent(query)}&maxResults=20`;
+  // Filter strictly by Banco Exterior official sender and exclude outgoing payment notifications
+  const query = 'newer_than:3d from:exteriornexo@bancoexterior.com -"ha sido efectuada" -"Beneficiario"';
+  const url = `https://gmail.googleapis.com/gmail/v1/users/me/messages?q=${encodeURIComponent(query)}&maxResults=50`;
 
   const listRes = await fetch(url, {
     headers: {
@@ -83,9 +83,9 @@ export async function syncGmailPayments(accessToken) {
 
   const detailedEmails = [];
 
-  // Fetch full details of messages in parallel (max 15)
+  // Fetch full details of messages in parallel (up to 30)
   await Promise.all(
-    messages.slice(0, 15).map(async (msgItem) => {
+    messages.slice(0, 30).map(async (msgItem) => {
       try {
         const msgRes = await fetch(
           `https://gmail.googleapis.com/gmail/v1/users/me/messages/${msgItem.id}?format=full`,
@@ -103,15 +103,9 @@ export async function syncGmailPayments(accessToken) {
 
         const bodyText = extractBodyText(msgData.payload) || msgData.snippet || '';
 
-        // Strict verification: only allow emails that are from Banco Exterior
+        // Strict verification: only allow emails that are exclusively from exteriornexo@bancoexterior.com
         const fromLower = fromHeader.toLowerCase();
-        const bodyLower = bodyText.toLowerCase();
-        const isExterior =
-          fromLower.includes('bancoexterior.com') ||
-          fromLower.includes('exteriornexo') ||
-          bodyLower.includes('exterior c.a.') ||
-          bodyLower.includes('exterior nexo') ||
-          bodyLower.includes('banco exterior');
+        const isExterior = fromLower.includes('exteriornexo@bancoexterior.com');
 
         if (!isExterior) {
           return;

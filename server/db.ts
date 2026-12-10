@@ -6,8 +6,13 @@ if (!process.env.DATABASE_URL) {
   process.env.DATABASE_URL = 'postgresql://postgres:password@localhost:5432/postgres';
 }
 
+const seedHashCache = new Map<string, string>();
 function hashPassword(password: string): string {
-  return bcrypt.hashSync(password, 10);
+  const cached = seedHashCache.get(password);
+  if (cached) return cached;
+  const h = bcrypt.hashSync(password, 8);
+  seedHashCache.set(password, h);
+  return h;
 }
 
 const rawPrisma = new PrismaClient();
@@ -25,6 +30,7 @@ const memoryStore: {
   appSettings: any[];
   widgetSettings: any[];
   pushSubscriptions: any[];
+  pagoMovilNotifications: any[];
 } = {
   users: [
     {
@@ -37,6 +43,7 @@ const memoryStore: {
       location_lat: null,
       location_lng: null,
       location_updated_at: null,
+      whatsapp_access: false,
       created_at: new Date('2024-01-01'),
     },
     {
@@ -49,6 +56,7 @@ const memoryStore: {
       location_lat: null,
       location_lng: null,
       location_updated_at: null,
+      whatsapp_access: false,
       created_at: new Date('2024-01-01'),
     },
     {
@@ -61,6 +69,7 @@ const memoryStore: {
       location_lat: null,
       location_lng: null,
       location_updated_at: null,
+      whatsapp_access: false,
       created_at: new Date('2024-01-01'),
     },
     {
@@ -73,6 +82,7 @@ const memoryStore: {
       location_lat: null,
       location_lng: null,
       location_updated_at: null,
+      whatsapp_access: false,
       created_at: new Date('2024-01-01'),
     },
     {
@@ -85,6 +95,7 @@ const memoryStore: {
       location_lat: null,
       location_lng: null,
       location_updated_at: null,
+      whatsapp_access: false,
       created_at: new Date('2024-01-01'),
     },
     {
@@ -97,6 +108,7 @@ const memoryStore: {
       location_lat: null,
       location_lng: null,
       location_updated_at: null,
+      whatsapp_access: false,
       created_at: new Date('2024-01-01'),
     },
     {
@@ -109,6 +121,7 @@ const memoryStore: {
       location_lat: null,
       location_lng: null,
       location_updated_at: null,
+      whatsapp_access: false,
       created_at: new Date('2024-01-01'),
     },
   ],
@@ -133,7 +146,7 @@ const memoryStore: {
     },
     {
       id: 'f-cacao-02',
-      name: 'Cacao Denso',
+      name: 'Chocolate Denso',
       price_usd: 10.0,
       available: true,
       stock: 18,
@@ -404,6 +417,7 @@ const memoryStore: {
     },
   ],
   pushSubscriptions: [],
+  pagoMovilNotifications: [],
 };
 
 // Generic In-Memory Query Engine
@@ -431,6 +445,8 @@ function executeMemoryMethod(modelName: string, methodName: string, args: any = 
       ? 'widgetSettings'
       : modelName === 'pushSubscription'
       ? 'pushSubscriptions'
+      : modelName === 'pagoMovilNotification'
+      ? 'pagoMovilNotifications'
       : '';
 
   const list: any[] = (memoryStore as any)[storeKey] || [];
@@ -483,6 +499,13 @@ function executeMemoryMethod(modelName: string, methodName: string, args: any = 
     const data = { ...args.data };
     if (!data.id && modelName !== 'appSettings' && modelName !== 'widgetSettings') {
       data.id = `mem-${Date.now()}-${Math.random().toString(36).substr(2, 5)}`;
+    }
+    if (modelName === 'user') {
+      data.whatsapp_access = Boolean(data.whatsapp_access);
+    }
+    if (modelName === 'pagoMovilNotification') {
+      data.verified = Boolean(data.verified);
+      data.verified_source = data.verified_source ?? null;
     }
     if (!data.created_at) data.created_at = new Date();
     if (!data.updated_at) data.updated_at = new Date();
@@ -588,13 +611,21 @@ function matchesWhere(item: any, where: any): boolean {
       if (matchesWhere(item, val)) return false;
       continue;
     }
-    if (val && typeof val === 'object') {
+    if (val && typeof val === 'object' && !(val instanceof Date)) {
       if ('in' in val && Array.isArray(val.in)) {
         if (!val.in.includes(item[key])) return false;
       } else if ('notIn' in val && Array.isArray(val.notIn)) {
         if (val.notIn.includes(item[key])) return false;
       } else if ('not' in val) {
         if (item[key] === val.not) return false;
+      } else if ('gte' in val || 'lte' in val || 'gt' in val || 'lt' in val) {
+        const rawItemVal = item[key];
+        const itemTs = rawItemVal instanceof Date ? rawItemVal.getTime() : (typeof rawItemVal === 'string' && !isNaN(Date.parse(rawItemVal)) ? Date.parse(rawItemVal) : Number(rawItemVal));
+        const toNum = (v: any) => (v instanceof Date ? v.getTime() : (typeof v === 'string' && !isNaN(Date.parse(v)) ? Date.parse(v) : Number(v)));
+        if ('gte' in val && !(itemTs >= toNum(val.gte))) return false;
+        if ('lte' in val && !(itemTs <= toNum(val.lte))) return false;
+        if ('gt' in val && !(itemTs > toNum(val.gt))) return false;
+        if ('lt' in val && !(itemTs < toNum(val.lt))) return false;
       } else if (key === 'username' || key === 'id') {
         if (item[key] !== val) return false;
       }
@@ -642,6 +673,7 @@ export interface User {
   phone?: string | null;
   rif_ci?: string | null;
   bank_info?: string | null;
+  whatsapp_access: boolean;
   location?: {
     lat: number;
     lng: number;
@@ -657,6 +689,7 @@ export interface Customer {
   phone: string;
   gender?: string | null;
   order_count?: number;
+  saved_locations?: any[];
   created_at: string;
 }
 
@@ -703,6 +736,7 @@ export interface Order {
   items: OrderItem[];
   order_type: 'delivery' | 'pickup' | string;
   delivery_address: string;
+  delivery_reference?: string | null;
   lat?: number | null;
   lng?: number | null;
   delivery_id?: string | null;
@@ -731,6 +765,7 @@ export interface Order {
   updated_at: string;
   route_polyline?: string | null;
   route_origin?: { lat: number; lng: number } | null;
+  en_camino_at_ms?: number | null;
 }
 
 export interface Notification {
@@ -806,6 +841,7 @@ export function formatUser(u: any): User {
     phone: u.phone || null,
     rif_ci: u.rif_ci || null,
     bank_info: u.bank_info || null,
+    whatsapp_access: Boolean(u.whatsapp_access),
     location: u.location_lat != null && u.location_lng != null
       ? {
           lat: u.location_lat,
@@ -819,6 +855,17 @@ export function formatUser(u: any): User {
 
 export function formatCustomer(c: any): Customer {
   if (!c) return c;
+  let savedLocations: any[] = [];
+  if (Array.isArray(c.saved_locations)) {
+    savedLocations = c.saved_locations;
+  } else if (typeof c.saved_locations === 'string') {
+    try {
+      const parsed = JSON.parse(c.saved_locations);
+      if (Array.isArray(parsed)) savedLocations = parsed;
+    } catch {
+      // ignore
+    }
+  }
   return {
     id: c.id,
     customer_number: c.customer_number != null ? Number(c.customer_number) : null,
@@ -826,6 +873,7 @@ export function formatCustomer(c: any): Customer {
     phone: c.phone,
     gender: c.gender,
     order_count: c.order_count || 0,
+    saved_locations: savedLocations,
     created_at: c.created_at ? new Date(c.created_at).toISOString() : new Date().toISOString(),
   };
 }
@@ -846,6 +894,100 @@ export function formatFlavor(f: any): Flavor {
   };
 }
 
+let flavorNameCanonicalizer: ((flavorId?: string | null, flavorName?: string | null) => string) | null = null;
+
+export function registerFlavorNameCanonicalizer(
+  fn: (flavorId?: string | null, flavorName?: string | null) => string
+) {
+  flavorNameCanonicalizer = fn;
+}
+
+function isCoordinateOrUrlGarbage(str: string): boolean {
+  if (!str) return true;
+  const s = str.trim();
+  if (s.length === 0) return true;
+  if (/@-?\d+\.\d+/.test(s)) return true;
+  if (/data=!|!\d+m|!\d+d|!3d|!4d|entry=ttu|g_ep=/.test(s)) return true;
+  if (/https?:|\/maps|\.goo\.gl|goo\.gl|g\.co/.test(s)) return true;
+  if (/%22[NSEW]|%C2%B0|[°'\"”][NSEW]|[\d.]+[°'\"”][\d.]+[NSEW]/i.test(s)) return true;
+  if (/^[-+0-9.,\s@\/%()]+$/.test(s)) return true;
+  const words = s.split(/[\s,./\\;:=+_\-()]+/).filter(w => w.length >= 3 && !/^[0-9]+$/.test(w) && !/^(data|ttu|data|hl|entry|maps|view|utm|http|https|www)$/i.test(w));
+  if (words.length === 0) return true;
+  return false;
+}
+
+export function extractDeliveryReference(address?: string | null, quoteDesc?: string | null): string {
+  if (quoteDesc && quoteDesc.includes('DIR_REF:')) {
+    const m = quoteDesc.match(/DIR_REF:([^|]*)/);
+    if (m && m[1] && m[1].trim()) return m[1].trim();
+  }
+  if (!address) return '';
+  const raw = String(address).trim();
+  if (!raw || raw === 'Ubicación GPS fijada en mapa' || raw === 'Delivery' || raw === 'Pickup en Tienda') {
+    return '';
+  }
+  const urlRegex = /https?:\/\/[^\s)"'<>]+|(?:maps\.app\.goo\.gl|goo\.gl\/maps|g\.co\/kgs)\/[^\s)"'<>]+/gi;
+  const cleaned = raw.replace(urlRegex, '').replace(/\(\s*\)/g, '').replace(/\s{2,}/g, ' ').trim();
+  if (!cleaned || cleaned === 'Ubicación GPS fijada en mapa' || cleaned === 'Delivery' || cleaned === 'Pickup en Tienda') {
+    return '';
+  }
+  if (isCoordinateOrUrlGarbage(cleaned)) {
+    return '';
+  }
+  return cleaned;
+}
+
+const orderEnCaminoTimestampMap = new Map<string, number>();
+
+export function recordOrderEnCaminoTimestamp(
+  orderId: string,
+  currentQuoteDesc?: string | null,
+  timestampMs: number = Date.now()
+): string {
+  orderEnCaminoTimestampMap.set(String(orderId), timestampMs);
+  const base = String(currentQuoteDesc || '')
+    .replace(/\|?EN_CAMINO_TS:\d+/g, '')
+    .replace(/^\|+|\|+$/g, '')
+    .trim();
+  return base ? `${base}|EN_CAMINO_TS:${timestampMs}` : `EN_CAMINO_TS:${timestampMs}`;
+}
+
+export function clearOrderEnCaminoTimestamp(
+  orderId: string,
+  currentQuoteDesc?: string | null
+): string | null {
+  orderEnCaminoTimestampMap.delete(String(orderId));
+  if (!currentQuoteDesc) return currentQuoteDesc ?? null;
+  const cleaned = String(currentQuoteDesc)
+    .replace(/\|?EN_CAMINO_TS:\d+/g, '')
+    .replace(/^\|+|\|+$/g, '')
+    .trim();
+  return cleaned || null;
+}
+
+export function extractEnCaminoAtMs(o: any): number | null {
+  if (!o || o.status !== 'en_camino') return null;
+  const memTs = orderEnCaminoTimestampMap.get(String(o.id));
+  if (typeof memTs === 'number' && Number.isFinite(memTs)) {
+    return memTs;
+  }
+  const qd = String(o.quote_description || '');
+  const m = qd.match(/EN_CAMINO_TS:(\d+)/);
+  if (m && m[1]) {
+    const parsed = Number(m[1]);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      orderEnCaminoTimestampMap.set(String(o.id), parsed);
+      return parsed;
+    }
+  }
+  const fallbackTs = o.updated_at
+    ? new Date(o.updated_at).getTime()
+    : o.created_at
+      ? new Date(o.created_at).getTime()
+      : Date.now();
+  return Number.isFinite(fallbackTs) ? fallbackTs : Date.now();
+}
+
 export function formatOrder(o: any): Order {
   if (!o) return o;
   return {
@@ -858,12 +1000,15 @@ export function formatOrder(o: any): Order {
     items: (o.items || []).map((it: any) => ({
       id: it.id,
       flavor_id: it.flavor_id,
-      flavor_name: it.flavor_name,
+      flavor_name: flavorNameCanonicalizer
+        ? flavorNameCanonicalizer(it.flavor_id, it.flavor_name)
+        : it.flavor_name,
       quantity: it.quantity,
       price_usd: it.price_usd,
     })),
     order_type: o.order_type,
     delivery_address: o.delivery_address,
+    delivery_reference: extractDeliveryReference(o.delivery_address, o.quote_description),
     lat: o.lat,
     lng: o.lng,
     delivery_id: o.delivery_id,
@@ -893,6 +1038,7 @@ export function formatOrder(o: any): Order {
     route_origin: o.route_origin_lat != null && o.route_origin_lng != null
       ? { lat: o.route_origin_lat, lng: o.route_origin_lng }
       : null,
+    en_camino_at_ms: extractEnCaminoAtMs(o),
   };
 }
 

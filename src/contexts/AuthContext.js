@@ -9,30 +9,38 @@ export function AuthProvider({ children }) {
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    const token = localStorage.getItem('token');
-    const savedUser = localStorage.getItem('user');
-    if (token && savedUser) {
-      try {
-        setUser(JSON.parse(savedUser));
-      } catch {
-        localStorage.removeItem('token');
-        localStorage.removeItem('user');
+    try {
+      const token = localStorage.getItem('token');
+      const savedUser = localStorage.getItem('user');
+      if (token && savedUser) {
+        try {
+          setUser(JSON.parse(savedUser));
+        } catch {
+          localStorage.removeItem('token');
+          localStorage.removeItem('user');
+        }
       }
+    } catch {
+      // ignore storage errors in restricted iframes
     }
     setLoading(false);
   }, []);
 
   const login = async (username, password) => {
     const { data } = await api.post('/auth/login', { username, password });
-    localStorage.setItem('token', data.token);
-    localStorage.setItem('user', JSON.stringify(data.user));
+    try {
+      localStorage.setItem('token', data.token);
+      localStorage.setItem('user', JSON.stringify(data.user));
+    } catch {}
     setUser(data.user);
     return data.user;
   };
 
   const logout = () => {
-    localStorage.removeItem('token');
-    localStorage.removeItem('user');
+    try {
+      localStorage.removeItem('token');
+      localStorage.removeItem('user');
+    } catch {}
     setUser(null);
   };
 
@@ -48,6 +56,7 @@ export function AuthProvider({ children }) {
         allowed_panels: data.allowed_panels,
         photo_data_url: data.photo_data_url,
         color: data.color,
+        whatsapp_access: Boolean(data.whatsapp_access),
       };
       setUser(next);
       localStorage.setItem('user', JSON.stringify(next));

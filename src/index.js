@@ -5,8 +5,26 @@ import App from "@/App";
 
 if ('serviceWorker' in navigator) {
   window.addEventListener('load', () => {
+    const p = (window.location.pathname || '').toLowerCase();
+    const isPublicStore =
+      p === '/' ||
+      p === '/lubos' ||
+      p.startsWith('/lubos/') ||
+      p === '/pedir' ||
+      p.startsWith('/pedir/') ||
+      p === '/ordenar' ||
+      p.startsWith('/ordenar/');
+
+    if (isPublicStore) {
+      if (navigator.serviceWorker.getRegistrations) {
+        navigator.serviceWorker.getRegistrations().then(regs => {
+          regs.forEach(r => r.unregister().catch(() => {}));
+        }).catch(() => {});
+      }
+      return;
+    }
+
     navigator.serviceWorker.register('/sw.js').then(reg => {
-      console.log('SW registrado con éxito:', reg.scope);
       reg.update().catch(() => {});
     }).catch(err => {
       console.warn('Error al registrar SW:', err);

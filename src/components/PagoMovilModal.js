@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import { X, Check, Smartphone, RefreshCw, Trash2, Loader2, AlertCircle, CheckCircle2 } from 'lucide-react';
 import { toast } from 'sonner';
 import api from '@/lib/api';
+import { useAuth } from '@/contexts/AuthContext';
 import BankLogo from './BankLogo';
 
 /**
@@ -53,6 +54,7 @@ export default function PagoMovilModal({
   setUnverifiedCount,
   anchorRef,
 }) {
+  const { user } = useAuth();
   const [notifications, setNotifications] = useState([]);
   const [loading, setLoading] = useState(false);
   const [clearing, setClearing] = useState(false);
@@ -78,12 +80,27 @@ export default function PagoMovilModal({
     }
   };
 
-  // Initial load once on mount only - ZERO queries on subsequent modal opens!
+  // Hydrate from bootstrap (saves an extra request on mount) and refresh whenever modal opens
   useEffect(() => {
-    if (!hasLoaded) {
+    const onBootstrap = (e) => {
+      const pm = e.detail?.pagomovil;
+      if (Array.isArray(pm?.notifications)) {
+        setNotifications(pm.notifications);
+        setHasLoaded(true);
+      }
+      if (typeof pm?.unverified_count === 'number') {
+        setUnverifiedCount(pm.unverified_count);
+      }
+    };
+    window.addEventListener('lubos:bootstrap-ready', onBootstrap);
+    return () => window.removeEventListener('lubos:bootstrap-ready', onBootstrap);
+  }, [setUnverifiedCount]);
+
+  useEffect(() => {
+    if (isOpen) {
       loadNotifications();
     }
-  }, [hasLoaded]);
+  }, [isOpen]);
 
   // Real-time listener for SSE events (zero polling!)
   useEffect(() => {
@@ -102,9 +119,12 @@ export default function PagoMovilModal({
       const updatedNotif = e.detail?.notification;
       const count = e.detail?.unverified_count;
       if (updatedNotif) {
-        setNotifications((prev) =>
-          prev.map((n) => (n.id === updatedNotif.id ? updatedNotif : n))
-        );
+        setNotifications((prev) => {
+          const exists = prev.some((n) => n.id === updatedNotif.id);
+          return exists
+            ? prev.map((n) => (n.id === updatedNotif.id ? updatedNotif : n))
+            : [updatedNotif, ...prev];
+        });
       }
       if (typeof count === 'number') {
         setUnverifiedCount(count);
@@ -112,7 +132,13 @@ export default function PagoMovilModal({
     };
 
     const handleCleared = (e) => {
-      setNotifications((prev) => prev.filter((n) => !n.verified));
+      if (e.detail?.cleared_all) {
+        setNotifications([]);
+      } else if (e.detail?.deleted_id) {
+        setNotifications((prev) => prev.filter((n) => n.id !== e.detail.deleted_id));
+      } else {
+        setNotifications((prev) => prev.filter((n) => !n.verified));
+      }
       const count = e.detail?.unverified_count;
       if (typeof count === 'number') {
         setUnverifiedCount(count);
@@ -188,6 +214,8 @@ export default function PagoMovilModal({
   }, [isOpen, onClose, anchorRef]);
 
   const toggleVerify = async (id, currentVerified) => {
+    const verifiedByName = user?.name || user?.username || 'Verificado';
+    const prevItem = notifications.find((n) => n.id === id);
     // Optimistic UI update: instantly opacity toggled
     setNotifications((prev) =>
       prev.map((n) =>
@@ -196,6 +224,8 @@ export default function PagoMovilModal({
               ...n,
               verified: !currentVerified,
               verified_at: !currentVerified ? new Date().toISOString() : null,
+              verified_by: !currentVerified ? verifiedByName : null,
+              verified_source: !currentVerified ? 'gestion' : null,
             }
           : n
       )
@@ -209,10 +239,13 @@ export default function PagoMovilModal({
           prev.map((n) => (n.id === id ? data.notification : n))
         );
       }
+      if (typeof data?.unverified_count === 'number') {
+        setUnverifiedCount(data.unverified_count);
+      }
     } catch (err) {
       // Revert optimistic update
       setNotifications((prev) =>
-        prev.map((n) => (n.id === id ? { ...n, verified: currentVerified } : n))
+        prev.map((n) => (n.id === id && prevItem ? prevItem : n))
       );
       setUnverifiedCount((prev) => Math.max(0, prev + (currentVerified ? -1 : 1)));
       toast.error('Error al actualizar verificación');
@@ -232,6 +265,9 @@ export default function PagoMovilModal({
 
     try {
       const { data } = await api.delete('/pagomovil/notifications/verified');
+      if (typeof data?.unverified_count === 'number') {
+        setUnverifiedCount(data.unverified_count);
+      }
       const deleted = data?.deleted_count ?? verifiedItems.length;
       toast.success(
         deleted === 1
@@ -250,12 +286,15 @@ export default function PagoMovilModal({
   if (!isOpen) return null;
 
   const verifiedCount = notifications.filter((n) => n.verified).length;
+  const visibleUnverifiedCount = hasLoaded
+    ? notifications.filter((n) => !n.verified).length
+    : unverifiedCount;
 
   return (
     <div
       ref={popoverRef}
       style={{ top: `${position.top}px`, left: `${position.left}px` }}
-      className="fixed z-50 w-[300px] max-w-[calc(100vw-24px)] bg-white rounded-xl shadow-[0_10px_35px_rgba(80,17,34,0.18)] border border-[#501122]/15 flex flex-col overflow-hidden animate-in fade-in zoom-in-95 duration-150"
+      className="fixed z-50 w-[310px] sm:w-[335px] max-w-[calc(100vw-24px)] bg-white rounded-xl shadow-[0_10px_35px_rgba(80,17,34,0.18)] border border-[#501122]/15 flex flex-col overflow-hidden animate-in fade-in zoom-in-95 duration-150"
     >
       {/* Top minimal bar */}
       <div className="px-3 py-2 bg-[#FAF6F0] border-b border-[#501122]/10 flex items-center justify-between">
@@ -263,13 +302,25 @@ export default function PagoMovilModal({
           <span className="font-heading text-xs font-bold text-[#501122]">
             Notificaciones de Pago
           </span>
-          {unverifiedCount > 0 && (
-            <span className="bg-[#E53935] text-white text-[9px] font-black px-1.5 py-0.2 rounded-full">
-              {unverifiedCount}
-            </span>
+          {visibleUnverifiedCount > 0 && (
+            <span
+              className="w-2 h-2 rounded-full bg-[#E53935] shrink-0"
+              aria-label="Hay pagos sin verificar"
+            />
           )}
         </div>
         <div className="flex items-center gap-0.5">
+          {/* Botón para actualizar notificaciones */}
+          <button
+            type="button"
+            onClick={loadNotifications}
+            disabled={loading}
+            title="Actualizar notificaciones"
+            className="p-1 rounded-lg text-[#78686C] hover:text-[#501122] hover:bg-[#501122]/5 active:scale-95 transition-colors"
+          >
+            <RefreshCw className={`h-3 w-3 ${loading ? 'animate-spin text-[#501122]' : ''}`} />
+          </button>
+
           {/* Botón para limpiar notificaciones verificadas */}
           <button
             type="button"
@@ -324,7 +375,7 @@ export default function PagoMovilModal({
                 key={item.id}
                 className={`relative flex items-center gap-2 p-1.5 px-2 rounded-lg border transition-all duration-200 ${
                   isVerified
-                    ? 'opacity-35 bg-[#F3EBE0]/30 border-transparent'
+                    ? 'opacity-65 bg-[#F3EBE0]/35 border-[#501122]/10'
                     : 'opacity-100 bg-white border-[#501122]/10 shadow-2xs hover:border-[#501122]/20'
                 }`}
               >
@@ -333,13 +384,33 @@ export default function PagoMovilModal({
 
                 {/* Content */}
                 <div className="flex-1 min-w-0">
-                  {/* Row 1: Bank & Time */}
+                  {/* Row 1: Bank, Verified By & Time */}
                   <div className="flex items-center justify-between gap-1 leading-none">
-                    <span className="font-heading text-[11px] font-bold text-[#501122] truncate">
-                      {item.bank || 'Pago Móvil'}
-                    </span>
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span className="font-heading text-[11px] font-bold text-[#501122] truncate">
+                        {item.bank || 'Pago Móvil'}
+                      </span>
+                      {isVerified && item.verified_by && (() => {
+                        const isFromChats = item.verified_source === 'chats';
+                        return (
+                          <span
+                            data-testid={`pagomovil-verified-badge-${item.id}`}
+                            data-verified-source={item.verified_source || 'gestion'}
+                            className={`inline-flex items-center gap-0.5 text-[9px] font-semibold px-1 py-0.5 rounded leading-none shrink-0 ${
+                              isFromChats
+                                ? 'text-[#7A1F36] bg-[#9E334D]/15 border border-[#9E334D]/40'
+                                : 'text-emerald-800 bg-emerald-50 border border-emerald-300/70'
+                            }`}
+                            title={`Verificado por ${item.verified_by}${isFromChats ? " (Lubo's Chats)" : ''}`}
+                          >
+                            <span className="max-w-[100px] truncate">{item.verified_by}</span>
+                            <Check className={`h-2.5 w-2.5 stroke-[3] shrink-0 ${isFromChats ? 'text-[#7A1F36]' : 'text-emerald-600'}`} />
+                          </span>
+                        );
+                      })()}
+                    </div>
                     {timeStr && (
-                      <span className="text-[9.5px] text-[#78686C] shrink-0 font-medium tabular-nums">
+                      <span className="text-[9.5px] text-[#78686C] shrink-0 font-medium tabular-nums ml-1">
                         {timeStr}
                       </span>
                     )}

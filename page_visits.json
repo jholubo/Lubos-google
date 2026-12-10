@@ -1,0 +1,188 @@
+{
+  "2026-10-16": {
+    "sales": 42,
+    "tracking": 10,
+    "cart_started": 0,
+    "payment_reached": 0
+  },
+  "2026-10-17": {
+    "sales": 90,
+    "tracking": 39,
+    "cart_started": 0,
+    "payment_reached": 0
+  },
+  "2026-10-18": {
+    "sales": 80,
+    "tracking": 39,
+    "cart_started": 8,
+    "payment_reached": 2
+  },
+  "2026-10-19": {
+    "sales": 37,
+    "tracking": 2,
+    "cart_started": 8,
+    "payment_reached": 3
+  },
+  "2026-10-20": {
+    "sales": 34,
+    "tracking": 21,
+    "cart_started": 10,
+    "payment_reached": 3
+  },
+  "2026-10-21": {
+    "sales": 31,
+    "tracking": 22,
+    "cart_started": 7,
+    "payment_reached": 3
+  },
+  "2026-10-22": {
+    "sales": 34,
+    "tracking": 9,
+    "cart_started": 9,
+    "payment_reached": 2
+  },
+  "2026-10-23": {
+    "sales": 59,
+    "tracking": 19,
+    "cart_started": 22,
+    "payment_reached": 8
+  },
+  "2026-10-24": {
+    "sales": 75,
+    "tracking": 28,
+    "cart_started": 17,
+    "payment_reached": 8
+  },
+  "2026-10-25": {
+    "sales": 96,
+    "tracking": 33,
+    "cart_started": 23,
+    "payment_reached": 8
+  },
+  "2026-10-26": {
+    "sales": 21,
+    "tracking": 0,
+    "cart_started": 5,
+    "payment_reached": 2
+  },
+  "2026-10-27": {
+    "sales": 22,
+    "tracking": 12,
+    "cart_started": 5,
+    "payment_reached": 3
+  },
+  "2026-10-28": {
+    "sales": 139,
+    "tracking": 19,
+    "cart_started": 25,
+    "payment_reached": 12
+  },
+  "2026-10-29": {
+    "sales": 49,
+    "tracking": 16,
+    "cart_started": 10,
+    "payment_reached": 5
+  },
+  "2026-10-30": {
+    "sales": 100,
+    "tracking": 21,
+    "cart_started": 26,
+    "payment_reached": 6
+  },
+  "2026-10-31": {
+    "sales": 82,
+    "tracking": 20,
+    "cart_started": 19,
+    "payment_reached": 3
+  },
+  "2026-11-01": {
+    "sales": 94,
+    "tracking": 17,
+    "cart_started": 20,
+    "payment_reached": 5
+  },
+  "2026-11-02": {
+    "sales": 23,
+    "tracking": 0,
+    "cart_started": 7,
+    "payment_reached": 0
+  },
+  "2026-11-03": {
+    "sales": 63,
+    "tracking": 9,
+    "cart_started": 10,
+    "payment_reached": 3
+  },
+  "2026-11-04": {
+    "sales": 35,
+    "tracking": 18,
+    "cart_started": 7,
+    "payment_reached": 1
+  },
+  "2026-11-05": {
+    "sales": 64,
+    "tracking": 10,
+    "cart_started": 5,
+    "payment_reached": 2
+  },
+  "2026-11-06": {
+    "sales": 81,
+    "tracking": 12,
+    "cart_started": 13,
+    "payment_reached": 2
+  },
+  "2026-11-07": {
+    "sales": 96,
+    "tracking": 24,
+    "cart_started": 18,
+    "payment_reached": 2
+  },
+  "2026-11-08": {
+    "sales": 83,
+    "tracking": 25,
+    "cart_started": 26,
+    "payment_reached": 6
+  },
+  "2026-11-09": {
+    "sales": 44,
+    "tracking": 0,
+    "cart_started": 1,
+    "payment_reached": 0
+  },
+  "2026-11-10": {
+    "sales": 69,
+    "tracking": 13,
+    "cart_started": 10,
+    "payment_reached": 1
+  },
+  "2026-11-11": {
+    "sales": 46,
+    "tracking": 9,
+    "cart_started": 9,
+    "payment_reached": 5
+  },
+  "2026-11-12": {
+    "sales": 37,
+    "tracking": 18,
+    "cart_started": 4,
+    "payment_reached": 2
+  },
+  "2026-11-13": {
+    "sales": 48,
+    "tracking": 11,
+    "cart_started": 10,
+    "payment_reached": 2
+  },
+  "2026-11-14": {
+    "sales": 86,
+    "tracking": 27,
+    "cart_started": 25,
+    "payment_reached": 8
+  },
+  "2026-11-15": {
+    "sales": 72,
+    "tracking": 37,
+    "cart_started": 21,
+    "payment_reached": 11
+  }
+}

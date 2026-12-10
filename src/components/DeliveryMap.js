@@ -1,8 +1,12 @@
 import { useState, useMemo, useCallback, useEffect, useRef, memo } from 'react';
-import { GoogleMap, Marker, OverlayViewF, Polyline } from '@react-google-maps/api';
+import { GoogleMap, MarkerF, OverlayViewF } from '@react-google-maps/api';
 import { SafeMapsLoader, DEFAULT_CENTER, DEFAULT_ZOOM, MAP_STYLES } from '@/lib/mapsLoader';
-import { Loader2, Maximize2, MapPin, Home, Crosshair, Frame, Package } from 'lucide-react';
+import { Loader2, Maximize2, MapPin, Crosshair, Frame, Package, Navigation, X } from 'lucide-react';
 import { formatMapScheduleLabel, getCalendarDayDiff } from '@/lib/scheduleUtils';
+import LubosStorePin from '@/components/LubosStorePin';
+import { fetchOsrmRoute, useDriverLiveRoutes, useSmoothDriverLocations } from '@/lib/osrmRouting';
+
+const MAX_VIEWER_AUTOZOOM_METERS = 2500;
 
 const STATUS_COLOR = {
   pendiente: '#C27A29',  // amber / amarillo normal
@@ -106,8 +110,10 @@ export const LiveDriverOverlay = memo(({ d, position, pixelOffsetX, pixelOffsetY
   );
 });
 
+const EMPTY_ARRAY = [];
+
 export function MapBody({ 
-  orders, 
+  orders = EMPTY_ARRAY, 
   height, 
   centralPoint, 
   centerRequestId = 0, 
@@ -118,7 +124,9 @@ export function MapBody({
   showRoute = false, 
   onRouteStatus = null, 
   fitAllRequestId = 0, 
-  deliveryLocations = [], 
+  deliveryLocations = EMPTY_ARRAY, 
+  viewerLocations = EMPTY_ARRAY,
+  excludeStoreFromBounds = false,
   userPanned, 
   setUserPanned, 
   interactive = true, 
@@ -130,63 +138,91 @@ export function MapBody({
   const setPanned = setUserPanned !== undefined ? setUserPanned : setLocalUserPanned;
 
   const [mapInstance, setMapInstance] = useState(null);
-  const [zoom, setZoom] = useState(defaultZoom);
+  const [labelPrecision, setLabelPrecision] = useState(defaultZoom >= 16 ? 4 : defaultZoom >= 14 ? 3 : 2);
   const [routePath, setRoutePath] = useState(null);
   const [now, setNow] = useState(Date.now());
+  const [selectedViewerKey, setSelectedViewerKey] = useState(null);
+  const programmaticMoveUntilRef = useRef(0);
+
+  const markProgrammaticMove = useCallback((durationMs = 1100) => {
+    programmaticMoveUntilRef.current = Date.now() + durationMs;
+  }, []);
 
   useEffect(() => {
     const updateNow = () => setNow(Date.now());
-    const interval = setInterval(updateNow, 60000);
-
-    const onVisibilityChange = () => {
-      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
-        updateNow();
-      }
-    };
-
-    document.addEventListener('visibilitychange', onVisibilityChange);
-    window.addEventListener('focus', updateNow);
     window.addEventListener('lubos:tab_visible', updateNow);
-
     return () => {
-      clearInterval(interval);
-      document.removeEventListener('visibilitychange', onVisibilityChange);
-      window.removeEventListener('focus', updateNow);
       window.removeEventListener('lubos:tab_visible', updateNow);
     };
   }, []);
 
-  const hasCentral = centralPoint && typeof centralPoint.lat === 'number' && typeof centralPoint.lng === 'number';
+  useEffect(() => {
+    const currentMs = Date.now();
+    let nextExpiry = Infinity;
+    for (const d of deliveryLocations || []) {
+      if (!d?.updated_at) continue;
+      const t = new Date(d.updated_at).getTime();
+      if (isNaN(t)) continue;
+      const threeMin = t + 3 * 60 * 1000;
+      const fiveMin = t + 5 * 60 * 1000;
+      if (threeMin > currentMs && threeMin < nextExpiry) nextExpiry = threeMin;
+      if (fiveMin > currentMs && fiveMin < nextExpiry) nextExpiry = fiveMin;
+    }
+    for (const v of viewerLocations || []) {
+      if (!v?.updated_at) continue;
+      const t = new Date(v.updated_at).getTime();
+      if (isNaN(t)) continue;
+      const fourMin = t + 4 * 60 * 1000;
+      const twentyFiveMin = t + 25 * 60 * 1000;
+      if (fourMin > currentMs && fourMin < nextExpiry) nextExpiry = fourMin;
+      if (twentyFiveMin > currentMs && twentyFiveMin < nextExpiry) nextExpiry = twentyFiveMin;
+    }
+    if (nextExpiry === Infinity) return;
+    const timer = setTimeout(() => setNow(Date.now()), Math.max(500, nextExpiry - currentMs + 250));
+    return () => clearTimeout(timer);
+  }, [deliveryLocations, viewerLocations, now]);
 
-  const getCentralOffset = useCallback((w, h) => ({ x: -(w / 2), y: -(h / 2) }), []);
+  const hasCentral = Boolean(centralPoint && typeof centralPoint.lat === 'number' && typeof centralPoint.lng === 'number');
+  const centralLat = hasCentral ? centralPoint.lat : null;
+  const centralLng = hasCentral ? centralPoint.lng : null;
+
+  const getCentralOffset = useCallback((w, h) => ({ x: -(w / 2), y: -h }), []);
   const getLabelOffset = useCallback((w, h) => ({ x: -(w / 2), y: -(h + 38) }), []);
 
   const onZoomChanged = useCallback(() => {
     if (mapInstance) {
       const z = mapInstance.getZoom();
-      if (typeof z === 'number') setZoom(z);
+      if (typeof z === 'number') {
+        const nextPrecision = z >= 16 ? 4 : z >= 14 ? 3 : 2;
+        setLabelPrecision(prev => (prev === nextPrecision ? prev : nextPrecision));
+        if (interactive !== false && Date.now() > programmaticMoveUntilRef.current) {
+          setPanned(true);
+        }
+      }
     }
-  }, [mapInstance]);
+  }, [mapInstance, interactive, setPanned]);
 
   // Set initial center once on load; do NOT keep the map centered on subsequent renders
   const handleLoad = useCallback((m) => {
-    const initial = hasCentral ? { lat: centralPoint.lat, lng: centralPoint.lng } : DEFAULT_CENTER;
+    markProgrammaticMove(1400);
+    const initial = (centralLat != null && centralLng != null) ? { lat: centralLat, lng: centralLng } : DEFAULT_CENTER;
     m.setCenter(initial);
     m.setZoom(defaultZoom);
     setMapInstance(m);
-  }, [hasCentral, centralPoint, defaultZoom]);
+  }, [centralLat, centralLng, defaultZoom, markProgrammaticMove]);
 
   // Explicit re-center only when parent bumps centerRequestId
   // (Skip this when we are showing a route — fitBounds handles framing there.)
   useEffect(() => {
-    if (!mapInstance || centerRequestId <= 0 || !hasCentral || showRoute) return;
-    mapInstance.panTo({ lat: centralPoint.lat, lng: centralPoint.lng });
+    if (!mapInstance || centerRequestId <= 0 || centralLat == null || centralLng == null || showRoute) return;
+    markProgrammaticMove(1200);
+    mapInstance.panTo({ lat: centralLat, lng: centralLng });
     mapInstance.setZoom(defaultZoom);
-  }, [centerRequestId, mapInstance, hasCentral, centralPoint, defaultZoom, showRoute]);
+  }, [centerRequestId, mapInstance, centralLat, centralLng, defaultZoom, showRoute, markProgrammaticMove]);
 
   // Per-order schedule info (used for label badge under the customer name)
   const orderPoints = useMemo(() => {
-    return orders
+    return (orders || [])
       .filter(o => typeof o.lat === 'number' && typeof o.lng === 'number')
       .map(o => {
         let scheduleLabel = null;
@@ -199,17 +235,80 @@ export function MapBody({
       });
   }, [orders]);
 
-  // Stack labels for nearby orders (visual clustering by rounded coords + zoom)
+  // Stack labels for nearby orders (visual clustering by rounded coords + zoom precision)
   const labelGroups = useMemo(() => {
-    const precision = zoom >= 16 ? 4 : zoom >= 14 ? 3 : 2;
     const map = new Map();
     for (const o of orderPoints) {
-      const key = `${o.lat.toFixed(precision)}|${o.lng.toFixed(precision)}`;
+      const key = `${o.lat.toFixed(labelPrecision)}|${o.lng.toFixed(labelPrecision)}`;
       if (!map.has(key)) map.set(key, { lat: o.lat, lng: o.lng, items: [] });
       map.get(key).items.push(o);
     }
     return Array.from(map.values());
-  }, [orderPoints, zoom]);
+  }, [orderPoints, labelPrecision]);
+
+  // Filter active live delivery drivers (seen in last 5 minutes, matching server threshold)
+  const activeDrivers = useMemo(() => {
+    return (deliveryLocations || []).filter(d => {
+      if (typeof d.lat !== 'number' || typeof d.lng !== 'number') return false;
+      if (d.updated_at) {
+        const updatedMs = new Date(d.updated_at).getTime();
+        const fiveMinutesAgo = now - 5 * 60 * 1000;
+        if (updatedMs < fiveMinutesAgo) return false;
+      }
+      return true;
+    });
+  }, [deliveryLocations, now]);
+
+  // Smoothly interpolated driver coordinates for fluid marker movement & route trimming (60fps)
+  const smoothActiveDrivers = useSmoothDriverLocations(activeDrivers);
+
+  // Filter active customer viewer locations shared from the unique tracking page (visible up to 25 min, turns gray after 4 min without signal)
+  const activeViewers = useMemo(() => {
+    return (viewerLocations || []).filter(v => {
+      if (!v || typeof v.lat !== 'number' || typeof v.lng !== 'number' || isNaN(v.lat) || isNaN(v.lng)) return false;
+      if (v.updated_at) {
+        const updatedMs = new Date(v.updated_at).getTime();
+        if (!isNaN(updatedMs) && now - updatedMs > 25 * 60 * 1000) return false;
+      }
+      return true;
+    });
+  }, [viewerLocations, now]);
+
+  // Offset viewer markers slightly if multiple people are sharing location from the same spot (< 15m)
+  const viewerMarkers = useMemo(() => {
+    if (!activeViewers.length) return [];
+    const clusters = [];
+    for (const v of activeViewers) {
+      let added = false;
+      for (const c of clusters) {
+        const ref = c[0];
+        if (getDistanceMeters(v.lat, v.lng, ref.lat, ref.lng) < 15) {
+          c.push(v);
+          added = true;
+          break;
+        }
+      }
+      if (!added) clusters.push([v]);
+    }
+    const markers = [];
+    for (const c of clusters) {
+      if (c.length === 1) {
+        markers.push({ viewer: c[0], pixelOffsetX: 0, pixelOffsetY: 0 });
+      } else {
+        const count = c.length;
+        const radius = 18;
+        c.forEach((v, i) => {
+          const angle = (-Math.PI / 2) + (i * (2 * Math.PI / count));
+          markers.push({
+            viewer: v,
+            pixelOffsetX: Math.round(radius * Math.cos(angle)),
+            pixelOffsetY: Math.round(radius * Math.sin(angle)),
+          });
+        });
+      }
+    }
+    return markers;
+  }, [activeViewers]);
 
   // Calculate route between central point and order pin when showRoute is enabled
   const routeDestLat = showRoute && orderPoints.length === 1 ? orderPoints[0].lat : null;
@@ -217,11 +316,24 @@ export function MapBody({
   const cpLat = hasCentral ? centralPoint.lat : null;
   const cpLng = hasCentral ? centralPoint.lng : null;
   const onRouteStatusRef = useRef(onRouteStatus);
+  const activeRoutePolylinesRef = useRef([]);
   useEffect(() => { onRouteStatusRef.current = onRouteStatus; }, [onRouteStatus]);
 
+  const clearActiveRoutePolylines = useCallback(() => {
+    if (activeRoutePolylinesRef.current.length > 0) {
+      for (const poly of activeRoutePolylinesRef.current) {
+        try { poly.setMap(null); } catch { /* ignore */ }
+      }
+      activeRoutePolylinesRef.current = [];
+    }
+  }, []);
+
   useEffect(() => {
-    if (!mapInstance || !showRoute || routeDestLat == null || cpLat == null) {
-      setRoutePath(null);
+    // Always clear any previously drawn polyline immediately when destination changes or is cleared
+    clearActiveRoutePolylines();
+    setRoutePath((prev) => (prev === null ? prev : null));
+
+    if (!mapInstance || !showRoute || routeDestLat == null || routeDestLng == null || cpLat == null || cpLng == null) {
       if (onRouteStatusRef.current) onRouteStatusRef.current(null);
       return;
     }
@@ -232,125 +344,123 @@ export function MapBody({
 
     let cancelled = false;
 
-    if (window.google?.maps?.DirectionsService) {
-      const directionsService = new window.google.maps.DirectionsService();
-      directionsService.route(
-        {
-          origin,
-          destination,
-          travelMode: window.google.maps.TravelMode.DRIVING,
-        },
-        (result, status) => {
-          if (cancelled) return;
-          if (status === window.google.maps.DirectionsStatus.OK && result?.routes?.[0]?.overview_path) {
-            const overviewPath = result.routes[0].overview_path.map(pt => ({ lat: pt.lat(), lng: pt.lng() }));
-            setRoutePath(overviewPath);
-            if (onRouteStatusRef.current) onRouteStatusRef.current('route');
-            try {
-              const bounds = new window.google.maps.LatLngBounds();
-              overviewPath.forEach(p => bounds.extend(p));
-              mapInstance.fitBounds(bounds, { top: 50, bottom: 50, left: 50, right: 50 });
-            } catch { /* ignore */ }
-          } else {
-            setRoutePath(straightPath);
-            if (onRouteStatusRef.current) onRouteStatusRef.current('fallback');
-            try {
-              const bounds = new window.google.maps.LatLngBounds();
-              straightPath.forEach(p => bounds.extend(p));
-              mapInstance.fitBounds(bounds, { top: 50, bottom: 50, left: 50, right: 50 });
-            } catch { /* ignore */ }
-          }
+    const singleOrder = orderPoints.length === 1 ? orderPoints[0] : null;
+    const routeStrokeColor =
+      singleOrder && singleOrder.delivery_id
+        ? getOrderPinColor(singleOrder, deliveryLocations)
+        : '#501122';
+
+    const drawPolylinesOnMap = (pathCoords) => {
+      clearActiveRoutePolylines();
+      if (cancelled || !mapInstance || !window.google?.maps?.Polyline || !Array.isArray(pathCoords) || pathCoords.length < 2) {
+        return;
+      }
+      const shadowPoly = new window.google.maps.Polyline({
+        path: pathCoords,
+        strokeColor: '#2B0912',
+        strokeOpacity: 0.35,
+        strokeWeight: 6,
+        geodesic: true,
+        clickable: false,
+        map: mapInstance,
+      });
+      const mainPoly = new window.google.maps.Polyline({
+        path: pathCoords,
+        strokeColor: routeStrokeColor,
+        strokeOpacity: 0.95,
+        strokeWeight: 4,
+        geodesic: true,
+        clickable: false,
+        map: mapInstance,
+      });
+      activeRoutePolylinesRef.current = [shadowPoly, mainPoly];
+    };
+
+    fetchOsrmRoute(origin.lat, origin.lng, destination.lat, destination.lng)
+      .then((res) => {
+        if (cancelled) return;
+        if (res && Array.isArray(res.points) && res.points.length >= 2) {
+          setRoutePath(res.points);
+          drawPolylinesOnMap(res.points);
+          if (onRouteStatusRef.current) onRouteStatusRef.current('route');
+          try {
+            markProgrammaticMove(1200);
+            const bounds = new window.google.maps.LatLngBounds();
+            res.points.forEach((p) => bounds.extend(p));
+            mapInstance.fitBounds(bounds, { top: 50, bottom: 50, left: 50, right: 50 });
+          } catch { /* ignore */ }
+        } else {
+          setRoutePath(straightPath);
+          drawPolylinesOnMap(straightPath);
+          if (onRouteStatusRef.current) onRouteStatusRef.current('fallback');
+          try {
+            markProgrammaticMove(1200);
+            const bounds = new window.google.maps.LatLngBounds();
+            straightPath.forEach((p) => bounds.extend(p));
+            mapInstance.fitBounds(bounds, { top: 50, bottom: 50, left: 50, right: 50 });
+          } catch { /* ignore */ }
         }
-      );
-    } else {
-      setRoutePath(straightPath);
-      if (onRouteStatusRef.current) onRouteStatusRef.current('fallback');
-      try {
-        const bounds = new window.google.maps.LatLngBounds();
-        straightPath.forEach(p => bounds.extend(p));
-        mapInstance.fitBounds(bounds, { top: 50, bottom: 50, left: 50, right: 50 });
-      } catch { /* ignore */ }
-    }
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setRoutePath(straightPath);
+        drawPolylinesOnMap(straightPath);
+        if (onRouteStatusRef.current) onRouteStatusRef.current('fallback');
+      });
 
-    return () => { cancelled = true; };
-  }, [mapInstance, showRoute, routeDestLat, routeDestLng, cpLat, cpLng]);
+    return () => {
+      cancelled = true;
+      clearActiveRoutePolylines();
+    };
+  }, [mapInstance, showRoute, routeDestLat, routeDestLng, cpLat, cpLng, orderPoints, deliveryLocations, clearActiveRoutePolylines, markProgrammaticMove]);
 
-  // "Encuadrar" (fit-all) — bumped by parent to reframe the map to include every
-  // order pin plus the store and live delivery driver locations. No-op when called with 0 (initial mount).
-  const lastFitAllIdRef = useRef(fitAllRequestId);
-  useEffect(() => {
-    if (!mapInstance || !window.google?.maps) return;
-
-    if (!autoFitAll) {
-      const isManualClick = fitAllRequestId > 0 && fitAllRequestId !== lastFitAllIdRef.current;
-      if (isManualClick) {
-        setPanned(false);
-        lastFitAllIdRef.current = fitAllRequestId;
-      } else {
-        if (fitAllRequestId <= 0) return;
-        if (isPanned) return;
+  // Set of driver IDs that currently have at least one order actively "en_camino"
+  const enCaminoDriverIds = useMemo(() => {
+    const ids = new Set();
+    for (const o of orderPoints) {
+      if (o && o.delivery_id != null && !o.wait_for_notice && o.status === 'en_camino') {
+        ids.add(String(o.delivery_id));
       }
     }
+    return ids;
+  }, [orderPoints]);
 
-    const pts = [];
-    if (hasCentral) pts.push({ lat: centralPoint.lat, lng: centralPoint.lng });
-    orderPoints.forEach(o => pts.push({ lat: o.lat, lng: o.lng }));
-    (deliveryLocations || []).forEach(d => {
-      if (typeof d.lat === 'number' && typeof d.lng === 'number') {
-        pts.push({ lat: d.lat, lng: d.lng });
+  // Raw un-interpolated road drivers strictly for camera bounds fingerprinting
+  const rawRoadDriversForBounds = useMemo(() => {
+    if (!activeDrivers.length) return [];
+    return activeDrivers.filter((d) => {
+      if (d?.delivery_id != null && enCaminoDriverIds.has(String(d.delivery_id))) {
+        return true;
       }
-    });
-    if (pts.length === 0) return;
-    if (pts.length === 1) {
-      mapInstance.panTo(pts[0]);
-      mapInstance.setZoom(15);
-      return;
-    }
-    try {
-      const bounds = new window.google.maps.LatLngBounds();
-      pts.forEach(p => bounds.extend(p));
-      const padding = fitPadding || 80;
-      mapInstance.fitBounds(bounds, padding);
-    } catch { /* ignore */ }
-  }, [fitAllRequestId, autoFitAll, fitPadding, isPanned, setPanned, mapInstance, hasCentral, centralPoint, orderPoints, deliveryLocations]);
-
-  // Filter active live delivery drivers (seen in last 15 minutes, matching server threshold)
-  const activeDrivers = useMemo(() => {
-    return (deliveryLocations || []).filter(d => {
-      if (typeof d.lat !== 'number' || typeof d.lng !== 'number') return false;
-      if (d.updated_at) {
-        const updatedMs = new Date(d.updated_at).getTime();
-        const fifteenMinutesAgo = now - 15 * 60 * 1000;
-        if (updatedMs < fifteenMinutesAgo) return false;
+      if (!excludeStoreFromBounds && centralLat != null && centralLng != null) {
+        return getDistanceMeters(d.lat, d.lng, centralLat, centralLng) >= 80;
       }
       return true;
     });
-  }, [deliveryLocations, now]);
+  }, [activeDrivers, centralLat, centralLng, excludeStoreFromBounds, enCaminoDriverIds]);
 
-  // Separate active drivers into: drivers at store vs drivers on the road
+  // Separate active drivers into: drivers at store (< 80m from store & no order "en_camino") vs drivers on the road / en_camino (smoothly animated)
   const { driversAtStore, roadDriverMarkers } = useMemo(() => {
-    if (!activeDrivers.length) return { driversAtStore: [], roadDriverMarkers: [] };
-
-    const storeLat = (hasCentral && centralPoint) ? centralPoint.lat : null;
-    const storeLng = (hasCentral && centralPoint) ? centralPoint.lng : null;
+    if (!smoothActiveDrivers.length) return { driversAtStore: [], roadDrivers: [], roadDriverMarkers: [] };
 
     const storeDrivers = [];
-    const roadDrivers = [];
+    const onRoadDrivers = [];
 
-    for (const d of activeDrivers) {
-      if (storeLat != null && storeLng != null) {
-        const distToStore = getDistanceMeters(d.lat, d.lng, storeLat, storeLng);
-        if (distToStore < 80) { // < 80 meters from store
+    for (const d of smoothActiveDrivers) {
+      const hasOrderEnCamino = d?.delivery_id != null && enCaminoDriverIds.has(String(d.delivery_id));
+      if (!hasOrderEnCamino && !excludeStoreFromBounds && centralLat != null && centralLng != null) {
+        const distToStore = getDistanceMeters(d.lat, d.lng, centralLat, centralLng);
+        if (distToStore < 80) { // < 80 meters from store and not yet "en_camino"
           storeDrivers.push(d);
           continue;
         }
       }
-      roadDrivers.push(d);
+      onRoadDrivers.push(d);
     }
 
     // Group drivers on the road if they are very close (< 30m) to avoid exact overlap
     const clusters = [];
-    for (const d of roadDrivers) {
+    for (const d of onRoadDrivers) {
       let added = false;
       for (const c of clusters) {
         const ref = c[0];
@@ -394,8 +504,151 @@ export function MapBody({
       }
     }
 
-    return { driversAtStore: storeDrivers, roadDriverMarkers: markers };
-  }, [activeDrivers, hasCentral, centralPoint]);
+    return { driversAtStore: storeDrivers, roadDrivers: onRoadDrivers, roadDriverMarkers: markers };
+  }, [smoothActiveDrivers, centralLat, centralLng, excludeStoreFromBounds, enCaminoDriverIds]);
+
+  // Draw live OSRM road route polylines for all drivers with "en_camino" orders (including when departing from store) in each delivery driver's color ($0.00)
+  useDriverLiveRoutes({
+    mapInstance,
+    roadDrivers: smoothActiveDrivers,
+    orderPoints,
+    resolveColor: deliveryColor,
+    enabled: !showRoute,
+    fallbackOrigin: hasCentral ? centralPoint : null,
+    allKnownDrivers: deliveryLocations,
+  });
+
+  // Filter activeViewers that are within <= 2.5km of their delivery point for auto-zoom
+  const nearViewersForBounds = useMemo(() => {
+    return activeViewers.filter(v => {
+      if (typeof v.lat !== 'number' || typeof v.lng !== 'number') return false;
+      if (typeof v.order_lat === 'number' && typeof v.order_lng === 'number') {
+        return getDistanceMeters(v.order_lat, v.order_lng, v.lat, v.lng) <= MAX_VIEWER_AUTOZOOM_METERS;
+      }
+      if (orderPoints.length > 0) {
+        const matchedOrder = v.order_id
+          ? orderPoints.find(o => String(o.id) === String(v.order_id))
+          : null;
+        if (matchedOrder) {
+          return getDistanceMeters(matchedOrder.lat, matchedOrder.lng, v.lat, v.lng) <= MAX_VIEWER_AUTOZOOM_METERS;
+        }
+        return orderPoints.some(
+          o => getDistanceMeters(o.lat, o.lng, v.lat, v.lng) <= MAX_VIEWER_AUTOZOOM_METERS
+        );
+      }
+      return true;
+    });
+  }, [activeViewers, orderPoints]);
+
+  // Compute a stable fingerprint of active map points (rounded to ~11m) so auto-fit only triggers
+  // when geographical points meaningfully change or when the user clicks Encuadrar.
+  const pointsFingerprint = useMemo(() => {
+    const parts = [];
+    if (!excludeStoreFromBounds && centralLat != null && centralLng != null) {
+      parts.push(`CP:${centralLat.toFixed(4)},${centralLng.toFixed(4)}`);
+    }
+    for (const o of orderPoints) {
+      parts.push(`O:${o.id}:${o.lat.toFixed(4)},${o.lng.toFixed(4)}`);
+    }
+    for (const d of rawRoadDriversForBounds) {
+      if (typeof d.lat === 'number' && typeof d.lng === 'number') {
+        parts.push(`D:${d.delivery_id}:${d.lat.toFixed(4)},${d.lng.toFixed(4)}`);
+      }
+    }
+    for (const v of nearViewersForBounds) {
+      parts.push(`V:${v.viewer_id}:${v.lat.toFixed(4)},${v.lng.toFixed(4)}`);
+    }
+    if (parts.length === 0 && centralLat != null && centralLng != null) {
+      parts.push(`FALLBACK:${centralLat.toFixed(4)},${centralLng.toFixed(4)}`);
+    }
+    return parts.join('|');
+  }, [excludeStoreFromBounds, centralLat, centralLng, orderPoints, rawRoadDriversForBounds, nearViewersForBounds]);
+
+  // "Encuadrar" (fit-all) — auto-frames active points while isPanned is false,
+  // and immediately re-frames & re-activates auto-fit when user clicks the Encuadrar button.
+  const lastFitAllIdRef = useRef(fitAllRequestId);
+  const lastFramedFingerprintRef = useRef('');
+
+  useEffect(() => {
+    if (!mapInstance || !window.google?.maps) return;
+
+    const isManualClick = fitAllRequestId > 0 && fitAllRequestId !== lastFitAllIdRef.current;
+    if (isManualClick) {
+      setPanned(false);
+      lastFitAllIdRef.current = fitAllRequestId;
+    } else if (!autoFitAll) {
+      if (fitAllRequestId <= 0) return;
+      if (isPanned) return;
+      if (lastFramedFingerprintRef.current === pointsFingerprint) return;
+    } else if (lastFramedFingerprintRef.current === pointsFingerprint) {
+      return;
+    }
+
+    lastFramedFingerprintRef.current = pointsFingerprint;
+
+    const pts = [];
+    if (!excludeStoreFromBounds && centralLat != null && centralLng != null) {
+      pts.push({ lat: centralLat, lng: centralLng });
+    }
+    orderPoints.forEach(o => pts.push({ lat: o.lat, lng: o.lng }));
+    rawRoadDriversForBounds.forEach(d => {
+      if (typeof d.lat === 'number' && typeof d.lng === 'number') {
+        pts.push({ lat: d.lat, lng: d.lng });
+      }
+    });
+    nearViewersForBounds.forEach(v => {
+      pts.push({ lat: v.lat, lng: v.lng });
+    });
+
+    if (pts.length === 0 && centralLat != null && centralLng != null) {
+      pts.push({ lat: centralLat, lng: centralLng });
+    }
+    if (pts.length === 0) return;
+
+    markProgrammaticMove(1200);
+
+    // Cuando no hay pedidos ni repartidores en ruta (todos están en tienda o hay un solo punto):
+    // En el mapa general (!excludeStoreFromBounds) se usa defaultZoom (13, vista panorámica alejada igual que en /mapaentregas).
+    if (pts.length === 1) {
+      mapInstance.panTo(pts[0]);
+      const targetSingleZoom = excludeStoreFromBounds
+        ? (orderPoints.length === 0 ? 14 : 16)
+        : defaultZoom;
+      mapInstance.setZoom(targetSingleZoom);
+      return;
+    }
+
+    try {
+      const bounds = new window.google.maps.LatLngBounds();
+      pts.forEach(p => bounds.extend(p));
+      // Garantizar un span mínimo (~310m) alrededor del centro para evitar que puntos muy cercanos
+      // hagan zoom 20-21 y reboten
+      const center = bounds.getCenter();
+      if (center) {
+        const MIN_HALF_SPAN_DEG = 0.0014;
+        bounds.extend({ lat: center.lat() + MIN_HALF_SPAN_DEG, lng: center.lng() + MIN_HALF_SPAN_DEG });
+        bounds.extend({ lat: center.lat() - MIN_HALF_SPAN_DEG, lng: center.lng() - MIN_HALF_SPAN_DEG });
+      }
+      const padding = fitPadding || (excludeStoreFromBounds ? { top: 58, bottom: 52, left: 48, right: 48 } : 80);
+      mapInstance.fitBounds(bounds, padding);
+    } catch { /* ignore */ }
+  }, [
+    fitAllRequestId,
+    autoFitAll,
+    fitPadding,
+    isPanned,
+    setPanned,
+    mapInstance,
+    pointsFingerprint,
+    excludeStoreFromBounds,
+    centralLat,
+    centralLng,
+    defaultZoom,
+    orderPoints,
+    rawRoadDriversForBounds,
+    nearViewersForBounds,
+    markProgrammaticMove,
+  ]);
 
   const mapOptions = useMemo(() => {
     const base = {
@@ -403,6 +656,7 @@ export function MapBody({
       streetViewControl: false,
       mapTypeControl: false,
       fullscreenControl: false,
+      zoomControl: false,
     };
     if (interactive === false) {
       return {
@@ -422,36 +676,12 @@ export function MapBody({
   return (
     <GoogleMap
       mapContainerStyle={{ width: '100%', height }}
-      zoom={defaultZoom}
       onLoad={handleLoad}
       onZoomChanged={onZoomChanged}
       onDragStart={interactive !== false ? () => setPanned(true) : undefined}
+      onClick={() => setSelectedViewerKey(null)}
       options={mapOptions}
     >
-      {routePath && (
-        <>
-          <Polyline
-            path={routePath}
-            options={{
-              strokeColor: '#2B0912',
-              strokeOpacity: 0.35,
-              strokeWeight: 6,
-              geodesic: true,
-              clickable: false,
-            }}
-          />
-          <Polyline
-            path={routePath}
-            options={{
-              strokeColor: '#501122',
-              strokeOpacity: 0.95,
-              strokeWeight: 4,
-              geodesic: true,
-              clickable: false,
-            }}
-          />
-        </>
-      )}
       {hasCentral && !hideCentralPin && (
         <OverlayViewF
           position={{ lat: centralPoint.lat, lng: centralPoint.lng }}
@@ -485,15 +715,7 @@ export function MapBody({
               </div>
             )}
 
-            <div className="relative">
-              <div className="absolute inset-0 rounded-full bg-[#501122]/25 animate-ping"></div>
-              <div className="relative w-8 h-8 rounded-full bg-gradient-to-br from-[#7A1A33] to-[#501122] border-2 border-white shadow-[0_3px_10px_rgba(80,17,34,0.4)] flex items-center justify-center">
-                <Home className="h-3.5 w-3.5 text-white" strokeWidth={2.4} fill="white" />
-              </div>
-            </div>
-            <span className="mt-0.5 px-1.5 py-0 rounded-full bg-[#501122] text-white text-[8px] font-bold uppercase tracking-wider shadow-md whitespace-nowrap">
-              Tienda
-            </span>
+            <LubosStorePin />
           </div>
         </OverlayViewF>
       )}
@@ -505,7 +727,7 @@ export function MapBody({
         const icon = window.google ? buildPinIcon(color, opacity) : null;
         const isDraggable = draggablePinId && o.id === draggablePinId;
         return (
-          <Marker
+          <MarkerF
             key={o.id}
             position={{ lat: o.lat, lng: o.lng }}
             icon={icon}
@@ -565,6 +787,117 @@ export function MapBody({
           />
         );
       })}
+
+      {/* Ubicación en vivo compartida por clientes desde la página única del pedido */}
+      {viewerMarkers.map(({ viewer: v, pixelOffsetX, pixelOffsetY }) => {
+        const vKey = `vloc-${v.order_id || 'ord'}-${v.viewer_id}`;
+        const isSelected = selectedViewerKey === vKey;
+        const hasMultipleOrders = (orders || []).length > 1;
+        const matchedOrder = (orders || []).find(o => String(o.id) === String(v.order_id));
+        const resolvedShortName =
+          v.short_name ||
+          String(matchedOrder?.receiver_name || matchedOrder?.customer_name || '')
+            .trim()
+            .split(/\s+/)[0] ||
+          '';
+        const fullDisplayName =
+          v.receiver_name || v.customer_name || matchedOrder?.receiver_name || matchedOrder?.customer_name || 'Cliente';
+        const updatedMs = v.updated_at ? new Date(v.updated_at).getTime() : 0;
+        const isInactive = updatedMs > 0 ? (now - updatedMs > 4 * 60 * 1000) : false;
+        const elapsedMin = updatedMs > 0 ? Math.max(1, Math.floor((now - updatedMs) / 60000)) : 0;
+        const baseBadge = hasMultipleOrders && resolvedShortName ? `cliente · ${resolvedShortName}` : 'cliente';
+        const badgeLabel = isInactive ? `${baseBadge} (sin señal)` : baseBadge;
+        const badgeBgClass = isInactive ? 'bg-[#6B7280]' : 'bg-[#16A34A] group-hover:bg-[#15803D]';
+        const dotBgClass = isInactive ? 'bg-[#9CA3AF]' : 'bg-[#16A34A]';
+        const mapsLiveHref = `https://www.google.com/maps?q=${Number(v.lat)},${Number(v.lng)}`;
+
+        return (
+          <OverlayViewF
+            key={vKey}
+            position={{ lat: Number(v.lat), lng: Number(v.lng) }}
+            mapPaneName="floatPane"
+            getPixelPositionOffset={(w, h) => ({
+              x: -(w / 2) + (pixelOffsetX || 0),
+              y: -(h / 2) + (pixelOffsetY || 0),
+            })}
+          >
+            <div
+              className="flex flex-col items-center select-none pointer-events-auto"
+              style={{ position: 'relative', zIndex: isSelected ? 10005 : 9999 }}
+              data-testid={`driver-map-viewer-${v.viewer_id}`}
+            >
+              {isSelected && (
+                <div
+                  onClick={(e) => e.stopPropagation()}
+                  data-testid={`driver-map-viewer-popup-${v.viewer_id}`}
+                  className="mb-1.5 bg-[#1F1517]/95 backdrop-blur-xs text-white rounded-2xl px-2.5 py-2 shadow-xl border border-white/20 flex flex-col items-center gap-1.5 min-w-[148px] animate-in fade-in zoom-in-95 duration-150"
+                >
+                  <div className="flex items-center justify-between gap-2 w-full">
+                    <div className="flex flex-col truncate">
+                      <span className={`text-[10px] font-extrabold ${isInactive ? 'text-gray-300' : 'text-emerald-400'} truncate max-w-[120px]`}>
+                        {fullDisplayName}
+                      </span>
+                      {isInactive ? (
+                        <span className="text-[8.5px] text-amber-300 font-semibold">
+                          Sin señal en vivo (hace {elapsedMin} min)
+                        </span>
+                      ) : (
+                        typeof v.accuracy === 'number' && v.accuracy > 0 && (
+                          <span className="text-[8.5px] text-white/60">
+                            Precisión GPS: ±{Math.round(v.accuracy)}m
+                          </span>
+                        )
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setSelectedViewerKey(null);
+                      }}
+                      className="text-white/60 hover:text-white p-0.5 rounded-full cursor-pointer"
+                      aria-label="Cerrar"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </div>
+                  <a
+                    href={mapsLiveHref}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    onClick={(e) => e.stopPropagation()}
+                    data-testid={`driver-map-viewer-gmaps-${v.viewer_id}`}
+                    className={`w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-full ${isInactive ? 'bg-[#4B5563] hover:bg-[#374151]' : 'bg-[#16A34A] hover:bg-[#15803D]'} text-white text-[10px] font-extrabold shadow-sm active:scale-95 transition-all whitespace-nowrap`}
+                  >
+                    <Navigation className="w-3 h-3 fill-current shrink-0" />
+                    <span>{isInactive ? 'Ir a última ubicación' : 'Ir en Google Maps'}</span>
+                  </a>
+                </div>
+              )}
+
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setSelectedViewerKey((prev) => (prev === vKey ? null : vKey));
+                }}
+                title={`Ubicación de ${fullDisplayName}${isInactive ? ` (sin señal hace ${elapsedMin} min)` : typeof v.accuracy === 'number' && v.accuracy > 0 ? ` (GPS ±${Math.round(v.accuracy)}m)` : ''}`}
+                className="flex flex-col items-center cursor-pointer group focus:outline-none"
+              >
+                <div className={`${badgeBgClass} text-white text-[8.5px] font-bold px-1.5 py-0.5 rounded-full shadow-md whitespace-nowrap mb-0.5 border border-white leading-none transition-transform group-active:scale-95`}>
+                  {badgeLabel}
+                </div>
+                <div className="relative flex items-center justify-center">
+                  {!isInactive && (
+                    <div className="absolute w-7 h-7 rounded-full bg-[#16A34A]/35 animate-ping" />
+                  )}
+                  <div className={`relative w-4 h-4 rounded-full ${dotBgClass} border-2 border-white shadow-md group-hover:scale-110 transition-transform`} />
+                </div>
+              </button>
+            </div>
+          </OverlayViewF>
+        );
+      })}
     </GoogleMap>
   );
 }
@@ -593,10 +926,12 @@ function DeliveryMapInner({
   defaultHeight = 320,
   minimal = false,
   deliveryLocations = [],
+  viewerLocations = [],
+  excludeStoreFromBounds = false,
   showRoute = false,
 }) {
   const [centerRequestId, setCenterRequestId] = useState(0);
-  const [fitAllRequestId, setFitAllRequestId] = useState(0);
+  const [fitAllRequestId, setFitAllRequestId] = useState(1);
   const [userPanned, setUserPanned] = useState(false);
 
   // Filter out orders scheduled for a future day so they only appear starting on their scheduled date.
@@ -605,22 +940,12 @@ function DeliveryMapInner({
     return (orders || []).filter(o => !isScheduledForFutureDay(o.scheduled_for));
   }, [orders, hideFutureDays]);
 
-  const validCount = useMemo(
-    () => visibleOrders.filter(o => typeof o.lat === 'number' && typeof o.lng === 'number').length,
-    [visibleOrders]
-  );
-
-  const activeDeliveriesCount = useMemo(
-    () => (deliveryLocations || []).filter(d => typeof d.lat === 'number' && typeof d.lng === 'number').length,
-    [deliveryLocations]
-  );
-
   const effectiveCentralPoint = useMemo(() => {
     if (centralPoint && typeof centralPoint.lat === 'number' && typeof centralPoint.lng === 'number') {
-      return centralPoint;
+      return { lat: centralPoint.lat, lng: centralPoint.lng };
     }
     return DEFAULT_CENTER;
-  }, [centralPoint]);
+  }, [centralPoint?.lat, centralPoint?.lng]);
 
   // JS-based resizable wrapper (CSS `resize` is not supported on divs in Safari).
   // Users can drag the bottom edge/handle to grow the map up to viewport height.
@@ -687,19 +1012,37 @@ function DeliveryMapInner({
             style={{ height: minimal ? '100%' : `${mapHeight}px`, touchAction: draggingRef.current ? 'none' : undefined }}
             data-testid={`${testId}-resizable`}
           >
-            {/* Top Center Floating Queue Badge */}
-            <div className="pointer-events-none absolute top-3 left-1/2 -translate-x-1/2 z-10 flex flex-col items-center gap-1.5 max-w-[92%] select-none">
-              <div className="flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-white/95 backdrop-blur-md border border-[#501122]/15 shadow-md text-xs font-bold text-[#501122]">
-                <Package className="h-4 w-4 text-[#C27A29]" />
-                <span>{validCount > 0 ? `${validCount} ${validCount === 1 ? 'pedido en cola' : 'pedidos en cola'}` : 'Sin entregas pendientes'}</span>
-              </div>
+            <div
+              className="w-full h-full"
+              onWheel={() => setUserPanned(true)}
+              onDoubleClick={() => setUserPanned(true)}
+              onTouchStart={(e) => {
+                if (e.touches && e.touches.length >= 2) {
+                  setUserPanned(true);
+                }
+              }}
+              onTouchMove={(e) => {
+                if (e.touches && e.touches.length >= 1) {
+                  setUserPanned(true);
+                }
+              }}
+            >
+              <MapBody
+                orders={visibleOrders}
+                height="100%"
+                centralPoint={effectiveCentralPoint}
+                centerRequestId={centerRequestId}
+                fitAllRequestId={fitAllRequestId}
+                deliveryLocations={deliveryLocations}
+                viewerLocations={viewerLocations}
+                excludeStoreFromBounds={excludeStoreFromBounds}
+                showRoute={showRoute}
+                userPanned={userPanned}
+                setUserPanned={setUserPanned}
+              />
             </div>
 
-            <div className="w-full h-full">
-              <MapBody orders={visibleOrders} height="100%" centralPoint={effectiveCentralPoint} centerRequestId={centerRequestId} fitAllRequestId={fitAllRequestId} deliveryLocations={deliveryLocations} showRoute={showRoute} userPanned={userPanned} setUserPanned={setUserPanned} />
-            </div>
-
-            {/* Bottom Center Floating Encuadrar Button */}
+            {/* Bottom Right Floating Encuadrar Icon Button */}
             <button
               type="button"
               onClick={() => {
@@ -707,11 +1050,15 @@ function DeliveryMapInner({
                 setUserPanned(false);
               }}
               data-testid={`${testId}-fit-all-btn`}
-              title="Encuadrar la tienda, pedidos por entregar y repartidores"
-              className="absolute left-1/2 -translate-x-1/2 bottom-5 z-10 flex items-center gap-2 px-5 h-10 rounded-full bg-[#501122] hover:bg-[#3D0C19] text-white text-xs font-bold uppercase tracking-wider shadow-lg active:scale-95 transition-all"
+              title="Encuadrar automáticamente"
+              aria-label="Encuadrar mapa"
+              className={`absolute right-3.5 bottom-5 z-10 w-10 h-10 rounded-full flex items-center justify-center shadow-lg active:scale-95 transition-all cursor-pointer ${
+                userPanned
+                  ? 'bg-white text-[#501122] border-2 border-[#501122]/25 hover:bg-[#F3EBE0]'
+                  : 'bg-[#501122] hover:bg-[#3D0C19] text-white ring-2 ring-white/80'
+              }`}
             >
-              <Frame className="h-4 w-4" />
-              <span>Encuadrar</span>
+              <Frame className="h-4.5 w-4.5" />
             </button>
 
             {!minimal && (

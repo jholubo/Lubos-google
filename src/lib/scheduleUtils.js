@@ -99,6 +99,14 @@ export function getCalendarDayDiff(targetDate, baseDate = new Date()) {
 }
 
 /**
+ * Returns true if the scheduled date is for a future calendar day (tomorrow or later) in Caracas time.
+ */
+export function isScheduledForFutureDay(targetDate, baseDate = new Date()) {
+  if (!targetDate) return false;
+  return getCalendarDayDiff(targetDate, baseDate) > 0;
+}
+
+/**
  * Formats time in 12-hour format with a. m. / p. m. in Caracas timezone
  */
 export function formatTimeCaracas(date) {
@@ -296,4 +304,17 @@ export function formatCaracasDateTime(iso, options = {}) {
     return { dateStr, timeStr };
   }
   return `${dateStr}, ${timeStr}`;
+}
+
+/**
+ * Detects if an order originated from the public web store
+ */
+export function isWebOrder(order) {
+  if (!order) return false;
+  return Boolean(
+    order.created_by === 'public_online' ||
+    String(order.order_number || '').startsWith('WEB-') ||
+    String(order.quote_description || '').startsWith('ONLINE_ORDER') ||
+    String(order.notes || '').includes('[PEDIDO EN LÍNEA')
+  );
 }

@@ -1,7 +1,7 @@
 import { useState, useMemo, useCallback, useEffect } from 'react';
 import { GoogleMap, Marker, OverlayViewF } from '@react-google-maps/api';
 import { DEFAULT_CENTER, DEFAULT_ZOOM, MAP_STYLES } from '@/lib/mapsLoader';
-import { Home } from 'lucide-react';
+import LubosStorePin from '@/components/LubosStorePin';
 import { formatMapScheduleLabel } from '@/lib/scheduleUtils';
 import {
   deliveryColor,
@@ -10,6 +10,7 @@ import {
   buildPinIcon,
   LiveDriverOverlay
 } from '@/components/DeliveryMap';
+import { useDriverLiveRoutes, useSmoothDriverLocations } from '@/lib/osrmRouting';
 
 /**
  * Dedicated, optimized map for DeliveryRoomScreen.
@@ -26,32 +27,36 @@ export default function DeliveryRoomMap({
   const [mapInstance, setMapInstance] = useState(null);
   const [now, setNow] = useState(Date.now());
 
-  // Re-render drivers state periodically & refresh immediately when tab is re-opened or focused
+  // Refresh driver expiration only when needed (zero periodic polling)
   useEffect(() => {
     const updateNow = () => setNow(Date.now());
-    const interval = setInterval(updateNow, 60000);
-
-    const onVisibilityChange = () => {
-      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
-        updateNow();
-      }
-    };
-
-    document.addEventListener('visibilitychange', onVisibilityChange);
-    window.addEventListener('focus', updateNow);
     window.addEventListener('lubos:tab_visible', updateNow);
-
     return () => {
-      clearInterval(interval);
-      document.removeEventListener('visibilitychange', onVisibilityChange);
-      window.removeEventListener('focus', updateNow);
       window.removeEventListener('lubos:tab_visible', updateNow);
     };
   }, []);
 
+  useEffect(() => {
+    const currentMs = Date.now();
+    setNow(currentMs);
+    let nextExpiry = Infinity;
+    for (const d of deliveryLocations || []) {
+      if (!d?.updated_at) continue;
+      const t = new Date(d.updated_at).getTime();
+      if (isNaN(t)) continue;
+      const threeMin = t + 3 * 60 * 1000;
+      const fiveMin = t + 5 * 60 * 1000;
+      if (threeMin > currentMs && threeMin < nextExpiry) nextExpiry = threeMin;
+      if (fiveMin > currentMs && fiveMin < nextExpiry) nextExpiry = fiveMin;
+    }
+    if (nextExpiry === Infinity) return;
+    const timer = setTimeout(() => setNow(Date.now()), Math.max(500, nextExpiry - currentMs + 250));
+    return () => clearTimeout(timer);
+  }, [deliveryLocations]);
+
   const hasCentral = centralPoint && typeof centralPoint.lat === 'number' && typeof centralPoint.lng === 'number';
 
-  const getCentralOffset = useCallback((w, h) => ({ x: -(w / 2), y: -(h / 2) }), []);
+  const getCentralOffset = useCallback((w, h) => ({ x: -(w / 2), y: -h }), []);
   const getLabelOffset = useCallback((w, h) => ({ x: -(w / 2), y: -(h + 38) }), []);
 
   // Filter valid order coordinates
@@ -69,30 +74,48 @@ export default function DeliveryRoomMap({
       });
   }, [orders]);
 
-  // Active drivers seen in last 15 minutes (matches backend server threshold)
+  // Active drivers seen in last 5 minutes (matches backend server threshold)
   const activeDrivers = useMemo(() => {
     return (deliveryLocations || []).filter(d => {
       if (typeof d.lat !== 'number' || typeof d.lng !== 'number') return false;
       if (d.updated_at) {
         const updatedMs = new Date(d.updated_at).getTime();
-        const fifteenMinutesAgo = now - 15 * 60 * 1000;
-        if (updatedMs < fifteenMinutesAgo) return false;
+        const fiveMinutesAgo = now - 5 * 60 * 1000;
+        if (updatedMs < fiveMinutesAgo) return false;
       }
       return true;
     });
   }, [deliveryLocations, now]);
 
-  // Split drivers: at store (< 50m) vs on road
+  // Smoothly interpolated driver coordinates for fluid marker movement & route trimming
+  const smoothActiveDrivers = useSmoothDriverLocations(activeDrivers);
+
+  // Set of driver IDs that currently have at least one order actively "en_camino"
+  const enCaminoDriverIds = useMemo(() => {
+    const ids = new Set();
+    for (const o of orderPoints) {
+      if (o && o.delivery_id != null && !o.wait_for_notice && o.status === 'en_camino') {
+        ids.add(String(o.delivery_id));
+      }
+    }
+    return ids;
+  }, [orderPoints]);
+
+  // Split drivers: at store (< 50m & no order "en_camino") vs on road / en_camino
   const { driversAtStore, roadDriverMarkers } = useMemo(() => {
     const storeDrivers = [];
-    const roadDrivers = [];
+    const onRoadDrivers = [];
 
-    for (const d of activeDrivers) {
-      const atStore = hasCentral && getDistanceMeters(centralPoint.lat, centralPoint.lng, d.lat, d.lng) < 50;
+    for (const d of smoothActiveDrivers) {
+      const hasOrderEnCamino = d?.delivery_id != null && enCaminoDriverIds.has(String(d.delivery_id));
+      const atStore =
+        !hasOrderEnCamino &&
+        hasCentral &&
+        getDistanceMeters(centralPoint.lat, centralPoint.lng, d.lat, d.lng) < 50;
       if (atStore) {
         storeDrivers.push(d);
       } else {
-        roadDrivers.push(d);
+        onRoadDrivers.push(d);
       }
     }
 
@@ -100,7 +123,7 @@ export default function DeliveryRoomMap({
     const usedPositions = [];
     const COLLISION_RADIUS_METERS = 25;
 
-    for (const d of roadDrivers) {
+    for (const d of onRoadDrivers) {
       let pixelOffsetX = 0;
       let pixelOffsetY = 0;
 
@@ -126,8 +149,19 @@ export default function DeliveryRoomMap({
       });
     }
 
-    return { driversAtStore: storeDrivers, roadDriverMarkers: markers };
-  }, [activeDrivers, hasCentral, centralPoint]);
+    return { driversAtStore: storeDrivers, roadDrivers: onRoadDrivers, roadDriverMarkers: markers };
+  }, [smoothActiveDrivers, hasCentral, centralPoint, enCaminoDriverIds]);
+
+  // Trazar en tiempo real las rutas OSRM ($0.00) de cada delivery hacia su pedido con el color del delivery (incluso cuando sale desde la tienda)
+  useDriverLiveRoutes({
+    mapInstance,
+    roadDrivers: smoothActiveDrivers,
+    orderPoints,
+    resolveColor: deliveryColor,
+    enabled: true,
+    fallbackOrigin: hasCentral ? centralPoint : null,
+    allKnownDrivers: deliveryLocations,
+  });
 
   // Stack labels for nearby orders
   const labelGroups = useMemo(() => {
@@ -251,15 +285,7 @@ export default function DeliveryRoomMap({
                 </div>
               )}
 
-              <div className="relative">
-                <div className="absolute inset-0 rounded-full bg-[#501122]/25 animate-ping"></div>
-                <div className="relative w-8 h-8 rounded-full bg-gradient-to-br from-[#7A1A33] to-[#501122] border-2 border-white shadow-[0_3px_10px_rgba(80,17,34,0.4)] flex items-center justify-center">
-                  <Home className="h-3.5 w-3.5 text-white" strokeWidth={2.4} fill="white" />
-                </div>
-              </div>
-              <span className="mt-0.5 px-1.5 py-0 rounded-full bg-[#501122] text-white text-[8px] font-bold uppercase tracking-wider shadow-md whitespace-nowrap">
-                Tienda
-              </span>
+              <LubosStorePin />
             </div>
           </OverlayViewF>
         )}

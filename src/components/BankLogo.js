@@ -274,18 +274,18 @@ export default function BankLogo({ bank, size = 'md', className = '' }) {
     ? 'w-8 h-8 rounded-xl' 
     : size === 'lg' 
     ? 'w-14 h-14 rounded-2xl' 
-    : 'w-11 h-11 rounded-2xl';
+    : 'w-10 h-10 sm:w-11 sm:h-11 rounded-xl';
 
   if (customLogo) {
     return (
       <div
-        className={`shrink-0 flex items-center justify-center p-0.5 shadow-2xs border border-[#501122]/15 bg-white overflow-hidden ${dims} ${className}`}
+        className={`shrink-0 flex items-center justify-center overflow-hidden ${dims} ${className}`}
         title={bankConfig.name}
       >
         <img
           src={customLogo}
           alt={bankConfig.name}
-          className="w-full h-full object-contain rounded-md"
+          className="w-full h-full object-contain"
           referrerPolicy="no-referrer"
         />
       </div>
@@ -294,7 +294,7 @@ export default function BankLogo({ bank, size = 'md', className = '' }) {
 
   return (
     <div
-      className={`shrink-0 flex items-center justify-center p-1 shadow-2xs border ${bankConfig.borderColor} ${bankConfig.bg} ${dims} ${className}`}
+      className={`shrink-0 flex items-center justify-center overflow-hidden ${bankConfig.bg} ${dims} ${className}`}
       title={bankConfig.name}
     >
       <div className="w-full h-full flex items-center justify-center text-white">

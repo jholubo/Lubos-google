@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo, useRef, useCallback } from 'react';
+import { useState, useEffect, useLayoutEffect, useMemo, useRef, useCallback } from 'react';
 import { SafeMapsLoader } from '@/lib/mapsLoader';
 import { deliveryColor, getDistanceMeters } from '@/components/DeliveryMap';
 import DeliveryRoomMap from '@/components/DeliveryRoomMap';
@@ -20,15 +20,36 @@ import {
   ShieldCheck,
   Hourglass,
   Crosshair,
-  Map,
+  Map as MapIcon,
   Plus,
-  Minus
+  Minus,
+  Globe
 } from 'lucide-react';
-import { formatTimeCaracas, getCalendarDayDiff, getCaracasDateParts } from '@/lib/scheduleUtils';
+import { formatTimeCaracas, getCalendarDayDiff, getCaracasDateParts, isWebOrder } from '@/lib/scheduleUtils';
 import { getStoredCentralPoint, syncCentralPointWithBackend } from '@/lib/centralPoint';
 
 const DELIVERY_ROOM_STORAGE_KEY = 'lubos_delivery_room_auth';
 const REQUIRED_PIN = '241198';
+
+// Lubo's Official Logo in Ivory Yellow (#FBF6CA)
+function LuboLogo({ className = 'h-8 sm:h-9 w-auto' }) {
+  return (
+    <svg
+      viewBox="0 0 1876 703"
+      fill="none"
+      xmlns="http://www.w3.org/2000/svg"
+      className={className}
+      aria-label="Lubo's"
+    >
+      <path d="M526.034 550.994C526.034 550.994 572.941 702.885 571.824 702.885C552.28 702.885 145.748 545.968 0 540.384V508.554C11.7269 507.437 26.8043 507.437 44.6738 507.437L164.176 124.918C187.071 50.089 251.848 19.3757 310.483 23.8431C488.061 36.6868 410.999 277.367 303.223 169.591C346.222 156.748 381.961 84.1527 345.663 69.0753C330.586 62.9327 306.574 79.1269 289.263 136.644C256.316 246.654 204.383 425.349 179.812 511.346C331.703 519.722 507.606 550.994 526.034 550.994Z" fill="#FBF6CA" />
+      <path d="M782.018 298.028C791.511 284.626 808.822 290.769 803.238 306.405C775.317 379.558 736.786 505.203 639.62 503.528C594.946 502.411 557.532 470.581 553.623 425.907C527.377 469.464 492.755 504.086 441.38 503.528C385.538 502.411 340.306 452.153 359.292 388.493C377.72 325.391 409.55 213.148 427.42 150.605H556.974C548.597 179.085 517.884 291.327 515.651 301.379C506.157 344.936 544.688 340.469 568.701 316.456C574.285 310.872 579.311 304.73 583.22 298.587L625.66 150.605H755.214C746.279 179.085 716.124 291.327 713.89 301.379C708.306 325.95 717.799 334.884 731.76 334.326C753.538 333.209 769.733 315.34 782.018 298.028Z" fill="#FBF6CA" />
+      <path d="M932.225 334.326C969.639 343.261 1004.82 219.291 969.081 216.499C951.211 215.382 933.342 242.186 923.848 270.666L920.498 280.717C913.797 306.405 915.472 330.417 932.225 334.326ZM1020.46 149.488C1173.46 158.423 1102.54 514.138 933.9 510.229C907.654 509.67 880.292 494.593 864.656 466.672L852.929 503.528H716.674C736.777 440.426 825.008 158.423 856.279 57.3485H988.067C979.132 86.3864 966.289 127.71 952.328 174.617C970.756 158.423 992.534 147.813 1020.46 149.488Z" fill="#FBF6CA" />
+      <path d="M1409.2 298.028C1418.69 284.626 1436 290.769 1430.42 306.405C1415.34 345.494 1385.74 359.455 1357.82 358.338C1326.55 440.426 1264.01 514.138 1197 510.229C1043.99 501.294 1115.47 139.437 1284.11 142.787C1376.81 145.021 1393 236.044 1368.43 326.508C1380.72 325.95 1395.24 318.132 1409.2 298.028ZM1286.9 341.585C1293.04 342.144 1299.19 338.793 1305.33 333.209C1295.28 321.482 1291.37 306.405 1296.95 291.327C1300.3 281.276 1309.24 274.575 1320.41 274.575C1325.99 274.575 1331.02 276.25 1334.93 279.042C1341.63 252.796 1340.51 227.667 1323.76 223.758C1286.34 214.824 1251.16 338.793 1286.9 341.585Z" fill="#FBF6CA" />
+      <path d="M1503.52 3.18151C1537.02 14.9084 1546.52 43.9463 1542.61 72.4259C1535.91 119.333 1501.84 150.047 1453.82 157.306C1412.49 164.007 1421.99 157.864 1424.22 121.567C1452.14 128.268 1471.69 129.943 1485.65 121.009C1477.83 121.567 1469.45 120.45 1461.64 117.658C1429.25 107.048 1412.49 72.4259 1424.22 41.1542C1435.39 9.32414 1471.13 -7.42851 1503.52 3.18151Z" fill="#FBF6CA" />
+      <path d="M1853.49 298.028C1862.98 284.626 1880.29 290.769 1874.71 306.405C1836.18 408.038 1804.91 513.579 1679.26 511.346C1596.06 509.67 1510.62 455.504 1521.23 362.805C1524.58 333.767 1542.45 305.288 1567.58 282.393C1580.42 261.173 1659.72 136.086 1674.8 109.282H1776.43C1773.08 113.749 1771.4 119.333 1770.84 125.476C1766.38 184.11 1803.79 245.537 1831.71 322.599C1840.09 315.898 1847.91 306.963 1853.49 298.028ZM1591.59 296.353C1576.51 356.104 1698.25 348.845 1693.22 287.418C1690.43 258.939 1667.54 217.057 1665.86 172.942C1656.37 186.344 1603.32 278.484 1591.59 296.353Z" fill="#FBF6CA" />
+    </svg>
+  );
+}
 
 // Caracas Live Clock Helper
 function useCaracasTime() {
@@ -63,15 +84,21 @@ function useCaracasTime() {
   return { timeStr, dateStr };
 }
 
-// Helper: checks if an order is scheduled or created for TODAY
+// Helper: checks if an active order belongs on today's dispatch board
+// Active (undelivered) orders without a future scheduled_for date always appear until delivered or cancelled,
+// even if created late the previous evening or approved today.
 function isOrderForToday(order) {
   if (!order) return false;
-  // If explicitly scheduled, it must be scheduled for today
+  // If explicitly scheduled, include if scheduled for today or already due (exclude future days > 0)
   if (order.scheduled_for) {
-    return getCalendarDayDiff(order.scheduled_for) === 0;
+    return getCalendarDayDiff(order.scheduled_for) <= 0;
   }
-  // If not scheduled, check created_at or date: only include if created today
-  const ref = order.created_at || order.date;
+  // If the order is still active (pendiente, en_camino, en_preparacion, listo), it is pending delivery right now
+  if (['pendiente', 'en_camino', 'en_preparacion', 'listo'].includes(order.status)) {
+    return true;
+  }
+  // For delivered orders fallback: check created_at or date for today
+  const ref = order.paid_at || order.created_at || order.date;
   if (!ref) return true;
   return getCalendarDayDiff(ref) === 0;
 }
@@ -88,39 +115,148 @@ function getScheduleDisplay(scheduledFor) {
   return { timeStr };
 }
 
-// Clean, compact dispatch card (Glassmorphism & Gradient Contrast):
-// - Translucent gradient background (dark on the left for contrast, fading towards right)
-// - No drop shadows
-// - Scheduled hour placed at top-right corner in compact size
-// - Customer name, fully rounded product chips with quantity circle, and driver bubble if assigned
-function OrderDispatchCard({ order, isEnCamino, driver }) {
+// Minimalist dispatch card:
+// - Active orders: subtle circular radial gradient (transparent at top-center 50% 0%, radiating to subtle yellow for pending or characteristic blue for en camino)
+// - Delivered orders: smaller, greyed out, with the last 3 at the bottom of the panel in progressive blur & opacity
+function OrderDispatchCard({ order, isEnCamino, isDelivered = false, fadeStyle = null, driver, cardRef = null, highlightMode = null }) {
   const sched = getScheduleDisplay(order.scheduled_for);
+  const deliveredTime = isDelivered ? getScheduleDisplay(order.delivered_at || order.updated_at) : null;
   const isReady = order.status === 'listo' || order.prepared;
 
-  // Dark-to-translucent gradient for optimal text contrast without heavy drop-shadows
-  const cardThemeClass = isEnCamino
-    ? 'bg-gradient-to-r from-sky-950/90 via-sky-950/60 to-sky-950/20 border-sky-400/50 hover:border-sky-300/80 hover:from-sky-950/95'
-    : 'bg-gradient-to-r from-[#221217]/90 via-[#221217]/65 to-[#221217]/25 border-amber-500/40 hover:border-amber-400/70 hover:from-[#221217]/95';
+  if (isDelivered) {
+    const deliveredHighlightClass =
+      highlightMode === 'to_entregado'
+        ? 'ring-1 ring-white/40 shadow-[0_0_20px_rgba(255,255,255,0.18)]'
+        : '';
+
+    return (
+      <div
+        ref={cardRef}
+        style={fadeStyle || undefined}
+        className={`relative bg-white/[0.04] border border-white/10 rounded-xl py-2 px-3 mx-1 grayscale transition-[opacity,filter,border-color,box-shadow] duration-500 ease-out will-change-transform select-none ${deliveredHighlightClass}`}
+        data-testid={`dispatch-card-delivered-${order.id}`}
+      >
+        <div className="flex items-center justify-between gap-2">
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-1.5 mb-0.5 flex-wrap">
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[9px] font-bold uppercase tracking-wider bg-white/10 text-white/70 border border-white/15 shrink-0">
+                <CheckCircle2 className="w-2.5 h-2.5 text-white/70 shrink-0" />
+                Entregado
+              </span>
+              {isWebOrder(order) && (
+                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[8.5px] font-semibold bg-white/10 text-white/75 border border-white/15 shrink-0" title={`Pedido hecho en la web a las ${formatTimeCaracas(order.created_at)}`}>
+                  <Globe className="w-2 h-2 text-[#FDE047]" />
+                  <span>Web {formatTimeCaracas(order.created_at)}</span>
+                </span>
+              )}
+              <p className="font-heading font-bold text-xs sm:text-[13px] leading-tight truncate text-white/75">
+                {order.customer_name}
+              </p>
+            </div>
+
+            {Array.isArray(order.items) && order.items.length > 0 ? (
+              <div className="mt-1 flex items-center gap-1 overflow-hidden whitespace-nowrap">
+                {order.items.slice(0, 2).map((it, idx) => (
+                  <span
+                    key={it.id || idx}
+                    className="inline-flex items-center gap-1 pl-1 pr-2 py-0.5 rounded-full text-[9px] font-medium bg-white/[0.06] border border-white/10 text-white/65 shrink-0"
+                  >
+                    <span className="w-3 h-3 rounded-full bg-white/60 text-black flex items-center justify-center text-[8px] font-black shrink-0">
+                      {it.quantity}
+                    </span>
+                    <span className="truncate max-w-[105px]">{it.flavor_name}</span>
+                  </span>
+                ))}
+                {order.items.length > 2 && (
+                  <span className="inline-flex items-center px-1.5 py-0.5 rounded-full text-[9px] font-bold bg-white/[0.06] border border-white/10 text-white/55 shrink-0">
+                    +{order.items.length - 2}
+                  </span>
+                )}
+              </div>
+            ) : null}
+          </div>
+
+          <div className="shrink-0 flex items-center gap-2">
+            {deliveredTime && (
+              <span className="text-[10px] font-mono font-semibold text-white/50">
+                {deliveredTime.timeStr}
+              </span>
+            )}
+            {driver && (
+              <div
+                className="w-8 h-8 rounded-full p-0.5 flex items-center justify-center border border-white/25 bg-white/15"
+                title={`Entregado por: ${driver.name}`}
+              >
+                {driver.photo ? (
+                  <img
+                    src={driver.photo}
+                    alt={driver.name}
+                    className="w-full h-full rounded-full object-cover"
+                    referrerPolicy="no-referrer"
+                  />
+                ) : (
+                  <div className="w-full h-full rounded-full flex items-center justify-center text-white font-black text-xs uppercase">
+                    {(driver.name || 'D')[0]}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   const statusBadgeClass = isEnCamino
-    ? 'bg-sky-500/25 text-sky-200 border-sky-400/50'
-    : 'bg-amber-500/25 text-amber-200 border-amber-400/50';
+    ? 'bg-blue-500/20 text-blue-200 border-blue-400/35'
+    : 'bg-amber-400/20 text-amber-200 border-amber-300/35';
+
+  const cardBorderClass = isEnCamino
+    ? 'border-blue-400/25 hover:border-blue-400/40'
+    : 'border-amber-300/25 hover:border-amber-300/40';
+
+  const activeHighlightClass =
+    highlightMode === 'new'
+      ? 'ring-2 ring-amber-300/70 shadow-[0_0_26px_rgba(251,191,36,0.35)]'
+      : highlightMode === 'to_en_camino'
+      ? 'ring-2 ring-blue-400/75 shadow-[0_0_28px_rgba(59,130,246,0.45)]'
+      : '';
+
+  // Circular radial gradient where transparent is at top-center (50% 0%) and transitions outward to subtle yellow or characteristic blue
+  const cardRadialBackground = isEnCamino
+    ? 'radial-gradient(80% 115% at 50% 0%, rgba(255, 255, 255, 0.03) 0%, rgba(59, 130, 246, 0.05) 36%, rgba(59, 130, 246, 0.20) 75%, rgba(37, 99, 235, 0.32) 100%)'
+    : 'radial-gradient(80% 115% at 50% 0%, rgba(255, 255, 255, 0.03) 0%, rgba(251, 191, 36, 0.04) 36%, rgba(251, 191, 36, 0.17) 75%, rgba(245, 158, 11, 0.27) 100%)';
 
   return (
     <div
-      className={`relative ${cardThemeClass} backdrop-blur-md border rounded-xl p-2.5 sm:p-3 transition-all duration-200`}
+      ref={cardRef}
+      style={{ background: cardRadialBackground }}
+      className={`relative border ${cardBorderClass} rounded-2xl p-3 sm:p-3.5 transition-[opacity,filter,border-color,box-shadow] duration-500 ease-out will-change-transform ${activeHighlightClass}`}
       data-testid={`dispatch-card-${order.id}`}
     >
       {/* Top Row: Left (Status + Esperar Aviso) | Right (Hora en esquina superior derecha) */}
-      <div className="flex items-center justify-between gap-2 mb-1">
+      <div className="flex items-center justify-between gap-2 mb-1.5">
         <div className="flex items-center gap-1.5 flex-wrap min-w-0">
-          <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider border ${statusBadgeClass}`}>
-            {isEnCamino && <span className="w-1.5 h-1.5 rounded-full bg-sky-400 animate-pulse shrink-0" />}
+          <span className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-extrabold uppercase tracking-wider border ${statusBadgeClass}`}>
+            {isEnCamino ? (
+              <span className="w-1.5 h-1.5 rounded-full bg-blue-400 animate-pulse shrink-0" />
+            ) : (
+              <span className="w-1.5 h-1.5 rounded-full bg-amber-300 shrink-0" />
+            )}
             {isEnCamino ? 'En camino' : isReady ? 'Listo' : 'Pendiente'}
           </span>
+          {isWebOrder(order) && (
+            <span
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-white/10 text-white/90 border border-white/15 shrink-0"
+              title={`Pedido hecho en la web a las ${formatTimeCaracas(order.created_at)}`}
+            >
+              <Globe className="w-2.5 h-2.5 text-[#FDE047]" />
+              <span>Web · {formatTimeCaracas(order.created_at)}</span>
+            </span>
+          )}
           {order.wait_for_notice && (
-            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-amber-500/25 text-amber-200 border border-amber-500/50">
-              <Hourglass className="w-3 h-3 shrink-0 text-amber-400" /> Esperar aviso
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-400/15 text-amber-200 border border-amber-300/30">
+              <Hourglass className="w-3 h-3 shrink-0 text-amber-300" /> Esperar aviso
             </span>
           )}
         </div>
@@ -128,14 +264,10 @@ function OrderDispatchCard({ order, isEnCamino, driver }) {
         {/* Scheduled time badge - Esquina superior derecha */}
         {sched && (
           <div
-            className={`shrink-0 inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg border text-xs font-black font-mono ${
-              isEnCamino
-                ? 'bg-sky-900/60 border-sky-400/50 text-sky-200'
-                : 'bg-amber-900/60 border-amber-400/50 text-amber-200'
-            }`}
+            className="shrink-0 inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-white/10 border border-white/15 text-[11px] font-bold font-mono text-white/90"
             title={`Programado para hoy: ${sched.timeStr}`}
           >
-            <Clock className={`w-3 h-3 shrink-0 ${isEnCamino ? 'text-sky-300' : 'text-amber-300'}`} />
+            <Clock className="w-3 h-3 shrink-0 text-white/70" />
             <span>{sched.timeStr}</span>
           </div>
         )}
@@ -149,33 +281,25 @@ function OrderDispatchCard({ order, isEnCamino, driver }) {
             {order.customer_name}
           </p>
 
-          {/* Small Items Summary (Fully rounded pill chips with embedded quantity circle) */}
+          {/* Small Items Summary (Minimalist pill chips with quantity circle) */}
           {Array.isArray(order.items) && order.items.length > 0 ? (
-            <div className="mt-1 flex flex-wrap gap-1">
+            <div className="mt-1.5 flex flex-wrap gap-1.5">
               {order.items.map((it, idx) => (
                 <span
                   key={it.id || idx}
-                  className={`inline-flex items-center gap-1.5 pl-1 pr-2.5 py-0.5 rounded-full text-[10px] font-medium border backdrop-blur-xs ${
-                    isEnCamino
-                      ? 'bg-sky-950/70 border-sky-400/40 text-sky-100'
-                      : 'bg-[#2a171c]/80 border-amber-400/40 text-amber-100'
-                  }`}
+                  className="inline-flex items-center gap-1.5 pl-1 pr-2.5 py-0.5 rounded-full text-[10px] font-medium bg-white/[0.09] border border-white/15 text-white/95"
                 >
-                  <span
-                    className={`w-3.5 h-3.5 rounded-full flex items-center justify-center text-[9px] font-black shrink-0 ${
-                      isEnCamino ? 'bg-sky-400 text-black' : 'bg-amber-400 text-black'
-                    }`}
-                  >
+                  <span className="w-4 h-4 rounded-full bg-white text-[#160E12] flex items-center justify-center text-[9px] font-black shrink-0">
                     {it.quantity}
                   </span>
-                  <span className="truncate max-w-[135px]">{it.flavor_name}</span>
+                  <span className="truncate max-w-[140px]">{it.flavor_name}</span>
                 </span>
               ))}
             </div>
           ) : null}
         </div>
 
-        {/* Delivery Driver Avatar Bubble (ONLY IF ASSIGNED - no empty placeholder) */}
+        {/* Delivery Driver Avatar Bubble (ONLY IF ASSIGNED) */}
         {driver && (
           <div
             className="shrink-0 flex items-center justify-center self-center"
@@ -432,18 +556,99 @@ function DeliveryRoomContent({ isLoaded, loadError, onLock }) {
     });
   };
 
-  // Fetch all initial or background data
-  const fetchData = useCallback(async () => {
+  // Cache driver photos in memory so lightweight polls don't re-transfer base64 images
+  const driverPhotosRef = useRef(new Map());
+  const isFetchingRef = useRef(false);
+  const lastSseLocationAtRef = useRef(0);
+  const lastOrdersSignatureRef = useRef('');
+  const panelBodyRef = useRef(null);
+  const activeOrdersRef = useRef(null);
+  const deliveredListRef = useRef(null);
+  const [maxDeliveredFit, setMaxDeliveredFit] = useState(6);
+
+  // iPhone-style FLIP & status transition animation refs
+  const cardElementsRef = useRef(new Map());
+  const prevRectsRef = useRef(new Map());
+  const prevStatusMapRef = useRef(new Map());
+  const hasInitializedAnimRef = useRef(false);
+  const [cardHighlights, setCardHighlights] = useState({});
+
+  const registerCardRef = useCallback((orderId, el) => {
+    const key = String(orderId);
+    if (el) {
+      cardElementsRef.current.set(key, el);
+    } else {
+      cardElementsRef.current.delete(key);
+    }
+  }, []);
+
+  // Merge incoming locations into state while preserving cached driver photos and newest timestamps
+  const mergeIncomingLocations = useCallback((incomingLocs) => {
+    const list = Array.isArray(incomingLocs) ? incomingLocs : [];
+    list.forEach(loc => {
+      if (loc.delivery_id && loc.photo_url) {
+        driverPhotosRef.current.set(String(loc.delivery_id), loc.photo_url);
+      }
+    });
+
+    setDeliveryLocations(prevLocs => {
+      const prevList = Array.isArray(prevLocs) ? prevLocs : [];
+      const prevMap = new Map(prevList.map(p => [String(p.delivery_id), p]));
+
+      const merged = list.map(inc => {
+        const idStr = String(inc.delivery_id);
+        const prev = prevMap.get(idStr);
+        const cachedPhoto = inc.photo_url || prev?.photo_url || driverPhotosRef.current.get(idStr) || null;
+        if (!prev) {
+          return { ...inc, photo_url: cachedPhoto };
+        }
+        const prevTime = prev.updated_at ? new Date(prev.updated_at).getTime() : 0;
+        const nextTime = inc.updated_at ? new Date(inc.updated_at).getTime() : 0;
+        if (prevTime > nextTime) {
+          return {
+            ...inc,
+            ...prev,
+            photo_url: cachedPhoto,
+            color: inc.color || prev.color || null,
+          };
+        }
+        return {
+          ...prev,
+          ...inc,
+          photo_url: cachedPhoto,
+          color: inc.color || prev.color || null,
+        };
+      });
+
+      // Also keep any driver that arrived via SSE in the last 60s if not yet in DB list
+      const nowMs = Date.now();
+      for (const prev of prevList) {
+        const idStr = String(prev.delivery_id);
+        if (!merged.some(m => String(m.delivery_id) === idStr)) {
+          const prevTime = prev.updated_at ? new Date(prev.updated_at).getTime() : 0;
+          if (nowMs - prevTime < 60000) {
+            merged.push(prev);
+          }
+        }
+      }
+
+      return merged;
+    });
+  }, []);
+
+  // Fetch full data (initial mount or when orders/settings change)
+  const fetchData = useCallback(async (isLite = false) => {
+    if (isFetchingRef.current) return;
+    isFetchingRef.current = true;
     try {
-      // First try specialized endpoint
-      const res = await api.get('/delivery-room/data?pin=241198', {
+      const url = `/delivery-room/data?pin=241198${isLite ? '&lite=1' : ''}`;
+      const res = await api.get(url, {
         headers: { 'X-Delivery-Pin': REQUIRED_PIN }
       }).catch(async () => {
-        // Fallback to standard endpoints
         const [s, o, dloc] = await Promise.all([
           api.get('/settings').catch(() => ({ data: {} })),
           api.get('/orders').catch(() => ({ data: [] })),
-          api.get('/delivery/locations').catch(() => ({ data: [] })),
+          api.get(`/delivery/locations${isLite ? '?lite=1' : ''}`).catch(() => ({ data: [] })),
         ]);
         return {
           data: {
@@ -455,38 +660,61 @@ function DeliveryRoomContent({ isLoaded, loadError, onLock }) {
       });
 
       if (res?.data) {
+        if (res.data.orders_signature) {
+          lastOrdersSignatureRef.current = res.data.orders_signature;
+        }
         const rawOrders = Array.isArray(res.data.orders) ? res.data.orders : [];
-        setOrders(rawOrders);
-        setSettings(res.data.settings || {});
-        syncCentralPointWithBackend(res.data.settings || {});
-        
-        // Merge delivery locations preserving newest timestamps
-        const incomingLocs = Array.isArray(res.data.deliveryLocations) ? res.data.deliveryLocations : [];
-        setDeliveryLocations(prevLocs => {
-          if (!Array.isArray(prevLocs) || prevLocs.length === 0) return incomingLocs;
-          // Keep newer state if SSE provided recent packet
-          const merged = [...incomingLocs];
-          for (const prev of prevLocs) {
-            const idx = merged.findIndex(m => String(m.delivery_id) === String(prev.delivery_id));
-            if (idx === -1) {
-              merged.push(prev);
-            } else {
-              const prevTime = prev.updated_at ? new Date(prev.updated_at).getTime() : 0;
-              const nextTime = merged[idx].updated_at ? new Date(merged[idx].updated_at).getTime() : 0;
-              if (prevTime > nextTime) {
-                merged[idx] = prev;
-              }
-            }
+        rawOrders.forEach(o => {
+          if (o.delivery_id && o.delivery_photo_url) {
+            driverPhotosRef.current.set(String(o.delivery_id), o.delivery_photo_url);
           }
-          return merged;
         });
+        setOrders(rawOrders.map(o => ({
+          ...o,
+          delivery_photo_url: o.delivery_photo_url || (o.delivery_id ? driverPhotosRef.current.get(String(o.delivery_id)) || null : null),
+        })));
+        if (res.data.settings) {
+          setSettings(res.data.settings);
+          syncCentralPointWithBackend(res.data.settings);
+        }
+        mergeIncomingLocations(res.data.deliveryLocations);
       }
     } catch (e) {
       console.warn('[DeliveryRoom] Fetch data warning:', e);
     } finally {
+      isFetchingRef.current = false;
       setLoading(false);
     }
-  }, []);
+  }, [mergeIncomingLocations]);
+
+  // Ultra-lightweight locations + order-signature fallback sync (~350 bytes)
+  const fetchLocationsOnly = useCallback(async () => {
+    if (isFetchingRef.current) return;
+    isFetchingRef.current = true;
+    let shouldRefreshOrders = false;
+    try {
+      const res = await api.get('/delivery-room/data?pin=241198&only_locations=1', {
+        headers: { 'X-Delivery-Pin': REQUIRED_PIN }
+      });
+      if (res?.data) {
+        if (typeof res.data.tracking_enabled === 'boolean') {
+          setSettings(prev => (prev.tracking_enabled === res.data.tracking_enabled ? prev : { ...prev, tracking_enabled: res.data.tracking_enabled }));
+        }
+        mergeIncomingLocations(res.data.deliveryLocations);
+        if (res.data.orders_signature && res.data.orders_signature !== lastOrdersSignatureRef.current) {
+          lastOrdersSignatureRef.current = res.data.orders_signature;
+          shouldRefreshOrders = true;
+        }
+      }
+    } catch (_) {
+      // silent fallback
+    } finally {
+      isFetchingRef.current = false;
+    }
+    if (shouldRefreshOrders) {
+      fetchData(true);
+    }
+  }, [mergeIncomingLocations, fetchData]);
 
   // ── 1. SCREEN WAKE LOCK (PREVENT MONITOR SLEEP / DISPLAY TIMEOUT) ──
   useEffect(() => {
@@ -519,32 +747,19 @@ function DeliveryRoomContent({ isLoaded, loadError, onLock }) {
     };
   }, []);
 
-  // ── 2. REAL-TIME KEEP-ALIVE & TAB VISIBILITY SYNC ──
+  // ── 2. REAL-TIME EVENT LISTENERS (SSE & BROADCAST CHANNEL) ──
   useEffect(() => {
-    // Immediate refresh when tab becomes visible again
-    const handleVisibilityChange = () => {
-      if (document.visibilityState === 'visible') {
-        fetchData();
-      }
-    };
-    document.addEventListener('visibilitychange', handleVisibilityChange);
-    window.addEventListener('focus', handleVisibilityChange);
-
-    return () => {
-      document.removeEventListener('visibilitychange', handleVisibilityChange);
-      window.removeEventListener('focus', handleVisibilityChange);
-    };
-  }, [fetchData]);
-
-  // ── 4. REAL-TIME EVENT LISTENERS (SSE & BROADCAST CHANNEL) ──
-  useEffect(() => {
-    fetchData();
+    fetchData(false);
 
     // Listen to real-time events from dataSync (SSE / BroadcastChannel)
     const onLocationUpdate = (e) => {
       const payload = e?.detail;
       if (!payload || typeof payload.lat !== 'number' || typeof payload.lng !== 'number') return;
+      lastSseLocationAtRef.current = Date.now();
       const driverId = String(payload.driver_id || payload.delivery_id);
+      if (payload.photo_url) {
+        driverPhotosRef.current.set(driverId, payload.photo_url);
+      }
       setDeliveryLocations(prevLocations => {
         const list = Array.isArray(prevLocations) ? prevLocations : [];
         const existing = list.find(d => String(d.delivery_id) === driverId);
@@ -567,7 +782,9 @@ function DeliveryRoomContent({ isLoaded, loadError, onLock }) {
           speed: typeof payload.speed === 'number' ? payload.speed : (existing ? existing.speed : 0),
           bearing: typeof payload.bearing === 'number' ? payload.bearing : (existing ? existing.bearing : 0),
           color: (payload.color !== undefined && payload.color !== null) ? payload.color : (existing ? existing.color : null),
-          photo_url: (payload.photo_url !== undefined && payload.photo_url !== null) ? payload.photo_url : (existing ? existing.photo_url : null),
+          photo_url: (payload.photo_url !== undefined && payload.photo_url !== null)
+            ? payload.photo_url
+            : (existing?.photo_url || driverPhotosRef.current.get(driverId) || null),
           updated_at: payload.updated_at || new Date().toISOString(),
         }];
       });
@@ -578,38 +795,76 @@ function DeliveryRoomContent({ isLoaded, loadError, onLock }) {
       if (detail?.action === 'delete' && detail?.order_id) {
         setOrders(prev => (Array.isArray(prev) ? prev : []).filter(o => o.id !== detail.order_id));
       } else if (detail?.action === 'status_change' && detail?.order_id && detail?.status) {
-        // If marked as entregado or cancelado, immediately remove from display!
-        if (detail.status === 'entregado' || detail.status === 'cancelado') {
+        if (detail.status === 'cancelado' || detail.status === 'sin_pagar' || detail.status === 'cotizacion') {
           setOrders(prev => (Array.isArray(prev) ? prev : []).filter(o => o.id !== detail.order_id));
         } else {
+          const nowIso = new Date().toISOString();
+          let foundInPrev = false;
           setOrders(prev => {
             const list = Array.isArray(prev) ? prev : [];
-            return list.map(o => (o.id === detail.order_id ? { ...o, status: detail.status } : o));
+            const exists = list.some(o => o.id === detail.order_id);
+            foundInPrev = exists;
+            if (exists) {
+              return list.map(o => (
+                o.id === detail.order_id
+                  ? {
+                      ...o,
+                      ...(detail.order || {}),
+                      status: detail.status,
+                      delivered_at: detail.status === 'entregado' ? (detail.delivered_at || nowIso) : o.delivered_at,
+                      updated_at: nowIso,
+                    }
+                  : o
+              ));
+            }
+            if (detail.order && detail.order.order_type === 'delivery') {
+              return [{ ...detail.order, status: detail.status, updated_at: nowIso }, ...list];
+            }
+            return list;
+          });
+          if (!foundInPrev && !detail.order) {
+            fetchData(true);
+          }
+        }
+      } else if (detail?.action === 'delete_quote' || detail?.action === 'update_quote' || detail?.is_quote) {
+        return;
+      } else if ((detail?.action === 'create' || detail?.action === 'convert_quote') && detail?.order) {
+        // Never add orders in review (sin_pagar) or quotes to /mapaentregas
+        if (detail.order.status === 'sin_pagar' || detail.order.status === 'cotizacion' || detail.order.is_quote) {
+          return;
+        }
+        if (detail.order.order_type === 'delivery') {
+          setOrders(prev => {
+            const list = Array.isArray(prev) ? prev : [];
+            if (list.some(o => o.id === detail.order.id)) return list;
+            return [detail.order, ...list];
           });
         }
       } else {
-        // Sync full list
-        fetchData();
+        // Sync orders using lite mode (no need to re-download driver photos)
+        fetchData(true);
       }
     };
 
-    // When returning to tab or window gains focus, re-fetch immediately to guarantee fresh state
+    const onSettingsSync = () => {
+      fetchData(true);
+    };
+
+    // When SSE reconnects after a drop, re-fetch to guarantee fresh state
     const onTabRevisit = () => {
-      fetchData();
+      fetchData(true);
     };
 
     window.addEventListener('lubos:location_update', onLocationUpdate);
     window.addEventListener('lubos:orders-changed', onOrdersSync);
+    window.addEventListener('lubos:settings-changed', onSettingsSync);
     window.addEventListener('lubos:tab_visible', onTabRevisit);
-    window.addEventListener('focus', onTabRevisit);
-    document.addEventListener('visibilitychange', onTabRevisit);
 
     return () => {
       window.removeEventListener('lubos:location_update', onLocationUpdate);
       window.removeEventListener('lubos:orders-changed', onOrdersSync);
+      window.removeEventListener('lubos:settings-changed', onSettingsSync);
       window.removeEventListener('lubos:tab_visible', onTabRevisit);
-      window.removeEventListener('focus', onTabRevisit);
-      document.removeEventListener('visibilitychange', onTabRevisit);
     };
   }, [fetchData]);
 
@@ -621,19 +876,38 @@ function DeliveryRoomContent({ isLoaded, loadError, onLock }) {
     return getStoredCentralPoint();
   }, [settings]);
 
-  // Filter only active delivery orders for TODAY (exclude entregado, cancelado, pickup, and non-today orders)
+  // Filter only active approved delivery orders for TODAY (exclude sin_pagar, cotizacion, entregado, cancelado, pickup, and future-scheduled orders)
   const activeDeliveryOrders = useMemo(() => {
     return (Array.isArray(orders) ? orders : []).filter(o => {
       if (o.order_type !== 'delivery') return false;
-      if (o.status === 'entregado' || o.status === 'cancelado') return false;
+      if (o.is_quote || o.status === 'entregado' || o.status === 'cancelado' || o.status === 'sin_pagar' || o.status === 'cotizacion') return false;
       if (!isOrderForToday(o)) return false;
       return true;
     });
   }, [orders]);
 
+  // Delivered delivery orders for TODAY (shown greyed-out & smaller at the bottom of the panel)
+  const deliveredTodayOrders = useMemo(() => {
+    const list = (Array.isArray(orders) ? orders : []).filter(o => {
+      if (o.order_type !== 'delivery') return false;
+      if (o.status !== 'entregado') return false;
+      const deliveredRef = o.delivered_at || o.updated_at || o.created_at;
+      if (deliveredRef && getCalendarDayDiff(deliveredRef) === 0) return true;
+      return isOrderForToday(o);
+    });
+    // Most recently delivered first; older delivered orders sink towards the bottom
+    list.sort((a, b) => {
+      const tA = new Date(a.delivered_at || a.updated_at || a.created_at || 0).getTime();
+      const tB = new Date(b.delivered_at || b.updated_at || b.created_at || 0).getTime();
+      return tB - tA;
+    });
+    return list;
+  }, [orders]);
+
   // SPLIT & ORDER HIERARCHY:
   // 1. "En camino" orders at the very top (first)
   // 2. "Pendientes" orders below them (earliest scheduled or created first)
+  // 3. "Entregados" today below them (smaller, greyed out, progressive blur & opacity towards the bottom)
   const { enCaminoOrders, pendientesOrders } = useMemo(() => {
     const enCamino = [];
     const pendientes = [];
@@ -658,6 +932,158 @@ function DeliveryRoomContent({ isLoaded, loadError, onLock }) {
     return { enCaminoOrders: enCamino, pendientesOrders: pendientes };
   }, [activeDeliveryOrders]);
 
+  // Dynamically calculate how many delivered cards fit in the remaining height of the left box
+  // without leaving any empty gap between active orders and delivered orders
+  useEffect(() => {
+    const updateFit = () => {
+      if (!panelBodyRef.current) return;
+      const bodyH = panelBodyRef.current.clientHeight;
+      const activeH = activeOrdersRef.current ? activeOrdersRef.current.offsetHeight : 0;
+      const firstDeliveredEl = deliveredListRef.current?.firstElementChild;
+      const singleCardH = firstDeliveredEl?.offsetHeight || 60;
+      const gap = 8; // space-y-2 = 8px
+      // Subtract vertical padding (28px) and gap between active and delivered sections (10px if active orders exist)
+      const availableH = bodyH - 28 - (activeH > 0 ? activeH + 10 : 0);
+      const fit = Math.floor((availableH + gap) / (singleCardH + gap));
+      const clamped = Math.max(1, fit);
+      setMaxDeliveredFit(prev => (prev === clamped ? prev : clamped));
+    };
+
+    updateFit();
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(updateFit) : null;
+    if (ro && panelBodyRef.current) ro.observe(panelBodyRef.current);
+    if (ro && activeOrdersRef.current) ro.observe(activeOrdersRef.current);
+    window.addEventListener('resize', updateFit);
+    return () => {
+      if (ro) ro.disconnect();
+      window.removeEventListener('resize', updateFit);
+    };
+  }, [enCaminoOrders.length, pendientesOrders.length, deliveredTodayOrders.length]);
+
+  const visibleDeliveredOrders = useMemo(() => {
+    return deliveredTodayOrders.slice(0, maxDeliveredFit);
+  }, [deliveredTodayOrders, maxDeliveredFit]);
+
+  // ── iPhone Notification Center FLIP & Status Transition Animations ──
+  useLayoutEffect(() => {
+    const allDisplayed = [...enCaminoOrders, ...pendientesOrders, ...visibleDeliveredOrders];
+    if (loading && allDisplayed.length === 0) return;
+
+    const currentRects = new Map();
+    const currentStatuses = new Map();
+
+    allDisplayed.forEach(o => {
+      const idStr = String(o.id);
+      currentStatuses.set(idStr, o.status);
+      const el = cardElementsRef.current.get(idStr);
+      if (el) {
+        currentRects.set(idStr, el.getBoundingClientRect());
+      }
+    });
+
+    // Also keep status memory of delivered orders beyond the visible slice so scrolling/fitting doesn't false-trigger "new"
+    deliveredTodayOrders.forEach(o => {
+      currentStatuses.set(String(o.id), o.status);
+    });
+
+    if (!hasInitializedAnimRef.current) {
+      if (allDisplayed.length > 0 || !loading) {
+        hasInitializedAnimRef.current = true;
+        prevRectsRef.current = currentRects;
+        prevStatusMapRef.current = currentStatuses;
+      }
+      return;
+    }
+
+    const newHighlights = {};
+    const springEasing = 'cubic-bezier(0.22, 1, 0.36, 1)';
+
+    allDisplayed.forEach(o => {
+      const idStr = String(o.id);
+      const el = cardElementsRef.current.get(idStr);
+      const nextRect = currentRects.get(idStr);
+      if (!el || !nextRect || typeof el.animate !== 'function') return;
+
+      const prevRect = prevRectsRef.current.get(idStr);
+      const prevStatus = prevStatusMapRef.current.get(idStr);
+
+      // 1. Brand-new order arriving (drops & scales in from top like an iOS notification)
+      if (!prevStatus) {
+        newHighlights[idStr] = 'new';
+        el.animate(
+          [
+            { opacity: 0, transform: 'translateY(-30px) scale(0.90)' },
+            { opacity: 1, transform: 'translateY(2px) scale(1.015)', offset: 0.72 },
+            { opacity: 1, transform: 'translateY(0px) scale(1)' },
+          ],
+          { duration: 560, easing: springEasing }
+        );
+        return;
+      }
+
+      // 2. Order status changed to "en_camino" (glides up to #1 spot with characteristic blue pulse)
+      if (prevStatus !== 'en_camino' && o.status === 'en_camino') {
+        newHighlights[idStr] = 'to_en_camino';
+        const deltaY = prevRect ? prevRect.top - nextRect.top : 24;
+        el.animate(
+          [
+            { transform: `translateY(${deltaY}px) scale(0.95)` },
+            { transform: 'translateY(-3px) scale(1.03)', offset: 0.7 },
+            { transform: 'translateY(0px) scale(1)' },
+          ],
+          { duration: 600, easing: springEasing }
+        );
+        return;
+      }
+
+      // 3. Order status changed to "entregado" (glides down from active list into compact greyed-out delivered stack)
+      if (prevStatus !== 'entregado' && o.status === 'entregado') {
+        newHighlights[idStr] = 'to_entregado';
+        const deltaY = prevRect ? prevRect.top - nextRect.top : -36;
+        el.animate(
+          [
+            { transform: `translateY(${deltaY}px) scale(1.06)`, filter: 'grayscale(0%) blur(0px)' },
+            { transform: 'translateY(2px) scale(0.98)', offset: 0.75 },
+            { transform: 'translateY(0px) scale(1)' },
+          ],
+          { duration: 600, easing: springEasing }
+        );
+        return;
+      }
+
+      // 4. Existing card whose position shifted because another card arrived, moved up, or was delivered
+      if (prevRect) {
+        const deltaY = prevRect.top - nextRect.top;
+        if (Math.abs(deltaY) > 1.5) {
+          el.animate(
+            [
+              { transform: `translateY(${deltaY}px)` },
+              { transform: 'translateY(0px)' },
+            ],
+            { duration: 520, easing: springEasing }
+          );
+        }
+      }
+    });
+
+    if (Object.keys(newHighlights).length > 0) {
+      setCardHighlights(prev => ({ ...prev, ...newHighlights }));
+      const timer = setTimeout(() => {
+        setCardHighlights(prev => {
+          const copy = { ...prev };
+          Object.keys(newHighlights).forEach(k => delete copy[k]);
+          return copy;
+        });
+      }, 1800);
+      prevRectsRef.current = currentRects;
+      prevStatusMapRef.current = currentStatuses;
+      return () => clearTimeout(timer);
+    }
+
+    prevRectsRef.current = currentRects;
+    prevStatusMapRef.current = currentStatuses;
+  }, [enCaminoOrders, pendientesOrders, visibleDeliveredOrders, deliveredTodayOrders, loading]);
+
   // Determine which drivers are active and on the road (outside store >= 60m)
   const driversOnRoad = useMemo(() => {
     const hasCentral = centralPoint && typeof centralPoint.lat === 'number' && typeof centralPoint.lng === 'number';
@@ -666,7 +1092,7 @@ function DeliveryRoomContent({ isLoaded, loadError, onLock }) {
       if (typeof d.lat !== 'number' || typeof d.lng !== 'number') return false;
       if (d.updated_at) {
         const updatedMs = new Date(d.updated_at).getTime();
-        if (now - updatedMs > 15 * 60 * 1000) return false;
+        if (now - updatedMs > 5 * 60 * 1000) return false;
       }
       if (hasCentral) {
         const dist = getDistanceMeters(centralPoint.lat, centralPoint.lng, d.lat, d.lng);
@@ -680,6 +1106,17 @@ function DeliveryRoomContent({ isLoaded, loadError, onLock }) {
   const hasActiveAction = useMemo(() => {
     return activeDeliveryOrders.length > 0 || driversOnRoad.length > 0;
   }, [activeDeliveryOrders, driversOnRoad]);
+
+  // ── 3. ADAPTIVE RESOURCE-SAVING GPS & ORDER SIGNATURE FALLBACK SYNC (/mapaentregas) ──
+  // - Checks lightweight (~350B) coordinates + orders_signature so changes made on the published app
+  //   or another Cloud Run instance immediately trigger a refresh & animation.
+  useEffect(() => {
+    const intervalMs = settings.tracking_enabled === false ? 30000 : (hasActiveAction ? 10000 : 25000);
+    const interval = setInterval(() => {
+      fetchLocationsOnly();
+    }, intervalMs);
+    return () => clearInterval(interval);
+  }, [fetchLocationsOnly, settings.tracking_enabled, hasActiveAction]);
 
   // Smart effective view mode:
   // - If user manually locked 'static': stays in 'static'
@@ -710,7 +1147,7 @@ function DeliveryRoomContent({ isLoaded, loadError, onLock }) {
     const match = (deliveryLocations || []).find(d => String(d.delivery_id) === String(order.delivery_id));
     const name = match?.name || order.delivery_name || 'Repartidor';
     const color = match?.color || order.delivery_color || deliveryColor(order.delivery_id);
-    const photo = match?.photo_url || order.delivery_photo_url || null;
+    const photo = match?.photo_url || order.delivery_photo_url || (order.delivery_id ? driverPhotosRef.current.get(String(order.delivery_id)) : null) || null;
     return { name, color, photo };
   };
 
@@ -757,96 +1194,170 @@ function DeliveryRoomContent({ isLoaded, loadError, onLock }) {
         </button>
       </div>
 
-      {/* ── TOP-LEFT FLOATING DISPATCH CARDS (OVERLAID ON MAP) ── */}
-      <aside className="absolute top-0 left-4 bottom-3 z-30 w-84 sm:w-[410px] md:w-[430px] max-w-[calc(100vw-1.5rem)] flex flex-col pointer-events-none">
-        {/* Panel Header - Tab attached to the top */}
-        <div className="pointer-events-auto bg-[#1A1014]/90 border-x border-b border-white/20 rounded-b-2xl pt-3.5 pb-3 px-4 shadow-[0_10px_25px_rgba(0,0,0,0.4)] backdrop-blur-xl mb-3.5 shrink-0">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2.5">
-              <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-[#7A1A33] to-[#501122] border border-white/20 flex items-center justify-center shadow-md">
-                <Truck className="w-4 h-4 text-amber-300" strokeWidth={2.2} />
-              </div>
-              <div>
-                <h2 className="text-sm font-black tracking-wider text-white uppercase font-heading leading-tight">
-                  Delivery Lubo's
-                </h2>
-                <div className="flex items-center gap-1.5 mt-0.5">
-                  {settings.tracking_enabled === false ? (
-                    <>
-                      <span className="relative inline-flex rounded-full h-2 w-2 bg-amber-400"></span>
-                      <span className="text-[10px] font-bold text-amber-300 uppercase tracking-widest">
-                        Rastreo Pausado (Modo Ahorro)
-                      </span>
-                    </>
-                  ) : (
-                    <>
-                      <span className="relative flex h-2 w-2">
-                        <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
-                        <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500"></span>
-                      </span>
-                      <span className="text-[10px] font-bold text-emerald-400 uppercase tracking-widest">
-                        Monitoreo en Vivo
-                      </span>
-                    </>
-                  )}
-                </div>
-              </div>
+      {/* ── FULL LEFT PANEL BOX WITH SUBTLE BLUR ── */}
+      <aside className="absolute top-3 left-3 bottom-3 z-30 w-84 sm:w-[415px] md:w-[435px] max-w-[calc(100vw-1.5rem)] rounded-3xl bg-[#160E12]/60 backdrop-blur-md border border-white/12 shadow-[0_12px_40px_rgba(0,0,0,0.45)] flex flex-col overflow-hidden pointer-events-auto">
+        {/* Panel Header: Logo + Entregas Bubble, and Time / Date / Live Monitoring Bubbles */}
+        <div className="pt-5 sm:pt-6 pb-3.5 px-4 border-b border-white/10 shrink-0">
+          {/* Row 1: Large Lubo's Logo (#FBF6CA) with extra top breathing room + Smaller "Entregas" Bubble */}
+          <div className="flex items-center gap-2.5 pt-0.5">
+            <LuboLogo className="h-8 sm:h-9 w-auto object-contain shrink-0" />
+            <span className="inline-flex items-center px-2.5 py-0.5 rounded-full bg-white/10 border border-white/15 text-white/95 text-[9px] sm:text-[10px] font-bold uppercase tracking-[0.12em]">
+              Entregas
+            </span>
+          </div>
+
+          {/* Row 2: Bubbles for Hora (Vinotinto), Día (Vinotinto) y Monitoreo en Vivo (Contorno Verde) */}
+          <div className="mt-3.5 flex items-center flex-wrap gap-1.5">
+            {/* Bubble 1: Hora (Vinotinto) */}
+            <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-gradient-to-b from-[#6B172E]/90 to-[#4A0F1F]/95 border border-[#9E2847]/65 text-xs font-mono font-bold text-[#FBF6CA] shadow-xs">
+              <Clock className="w-3 h-3 text-[#FBF6CA]/80 shrink-0" />
+              <span>{timeStr || '--:--:--'}</span>
             </div>
 
-            {/* Live Clock */}
-            <div className="text-right">
-              <div className="text-xs font-mono font-bold text-amber-300 tracking-tight">
-                {timeStr || '--:--:--'}
-              </div>
-              <div className="text-[10px] font-semibold text-gray-400 capitalize">
-                {dateStr}
-              </div>
+            {/* Bubble 2: Día / Fecha (Vinotinto) */}
+            <div className="inline-flex items-center px-2.5 py-1 rounded-full bg-gradient-to-b from-[#6B172E]/90 to-[#4A0F1F]/95 border border-[#9E2847]/65 text-[11px] font-semibold text-[#FBF6CA] capitalize shadow-xs">
+              {dateStr}
+            </div>
+
+            {/* Bubble 3: Monitoreo en Vivo (Contorno Verde) */}
+            <div
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border ${
+                settings.tracking_enabled === false
+                  ? 'bg-amber-500/15 border-amber-400/55'
+                  : 'bg-emerald-500/15 border-emerald-400/65 shadow-[0_0_12px_rgba(16,185,129,0.16)]'
+              }`}
+            >
+              {settings.tracking_enabled === false ? (
+                <>
+                  <span className="relative inline-flex rounded-full h-2 w-2 bg-amber-400"></span>
+                  <span className="text-[10px] font-bold text-amber-300 uppercase tracking-wider">
+                    Rastreo Pausado
+                  </span>
+                </>
+              ) : (
+                <>
+                  <span className="relative flex h-2 w-2">
+                    <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
+                    <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500"></span>
+                  </span>
+                  <span className="text-[10px] font-bold text-emerald-300 uppercase tracking-wider">
+                    Monitoreo en Vivo
+                  </span>
+                </>
+              )}
             </div>
           </div>
         </div>
 
-        {/* Scrollable Cards Container */}
-        <div className="pointer-events-auto flex-1 overflow-y-auto pr-1 space-y-3 custom-scrollbar min-h-0">
-          {/* Empty State */}
-          {enCaminoOrders.length === 0 && pendientesOrders.length === 0 && (
-            <div className="bg-[#1A1014]/90 border border-white/10 rounded-2xl p-6 text-center backdrop-blur-md shadow-xl">
-              <CheckCircle2 className="w-10 h-10 text-emerald-400 mx-auto mb-2 opacity-80" />
+        {/* Cards Container: Seamless notification stack without empty gap between active and delivered */}
+        <div
+          ref={panelBodyRef}
+          className="relative flex-1 flex flex-col overflow-hidden p-3.5 min-h-0"
+        >
+          {/* Empty State when no active nor delivered orders */}
+          {enCaminoOrders.length === 0 && pendientesOrders.length === 0 && deliveredTodayOrders.length === 0 && (
+            <div className="bg-white/[0.06] border border-white/10 rounded-2xl p-6 text-center">
+              <CheckCircle2 className="w-9 h-9 text-emerald-400/80 mx-auto mb-2" />
               <p className="text-sm font-bold text-white tracking-wide">
                 ¡Todo al día!
               </p>
-              <p className="text-xs text-gray-400 mt-1 leading-relaxed">
-                No hay pedidos de delivery pendientes en este momento. Las entregas se han completado.
+              <p className="text-xs text-white/60 mt-1 leading-relaxed">
+                No hay pedidos de delivery pendientes en este momento.
               </p>
             </div>
           )}
 
-          {/* ── 1. GRUPO: PEDIDOS EN CAMINO (SIEMPRE DE PRIMEROS) ── */}
-          {enCaminoOrders.length > 0 && (
-            <div className="space-y-2">
-              {enCaminoOrders.map((o) => (
-                <OrderDispatchCard
-                  key={o.id}
-                  order={o}
-                  isEnCamino={true}
-                  driver={getDriverDetails(o)}
-                />
-              ))}
+          {/* ── ACTIVE ORDERS WRAPPER (TOP OF PANEL) ── */}
+          {(enCaminoOrders.length > 0 || pendientesOrders.length > 0) && (
+            <div ref={activeOrdersRef} className="space-y-2.5 shrink-0">
+              {/* 1. GRUPO: PEDIDOS EN CAMINO (SIEMPRE DE PRIMEROS) */}
+              {enCaminoOrders.length > 0 && (
+                <div className="space-y-2.5">
+                  {enCaminoOrders.map((o) => (
+                    <OrderDispatchCard
+                      key={o.id}
+                      order={o}
+                      isEnCamino={true}
+                      driver={getDriverDetails(o)}
+                      cardRef={(el) => registerCardRef(o.id, el)}
+                      highlightMode={cardHighlights[String(o.id)] || null}
+                    />
+                  ))}
+                </div>
+              )}
+
+              {/* 2. GRUPO: PEDIDOS PENDIENTES (ABAJO DE LOS QUE ESTÁN EN CAMINO) */}
+              {pendientesOrders.length > 0 && (
+                <div className="space-y-2.5">
+                  {pendientesOrders.map((o) => (
+                    <OrderDispatchCard
+                      key={o.id}
+                      order={o}
+                      isEnCamino={false}
+                      driver={getDriverDetails(o)}
+                      cardRef={(el) => registerCardRef(o.id, el)}
+                      highlightMode={cardHighlights[String(o.id)] || null}
+                    />
+                  ))}
+                </div>
+              )}
             </div>
           )}
 
-          {/* ── 2. GRUPO: PEDIDOS PENDIENTES (ABAJO DE LOS QUE ESTÁN EN CAMINO) ── */}
-          {pendientesOrders.length > 0 && (
-            <div className="space-y-2">
-              {pendientesOrders.map((o) => (
-                <OrderDispatchCard
-                  key={o.id}
-                  order={o}
-                  isEnCamino={false}
-                  driver={getDriverDetails(o)}
-                />
-              ))}
+          {/* ── 3. GRUPO: PEDIDOS ENTREGADOS HOY (SEGUIDOS SIN ESPACIO VACÍO, ÚLTIMOS 3 ABAJO EN BLUR PROGRESIVO) ── */}
+          {visibleDeliveredOrders.length > 0 && (
+            <div
+              ref={deliveredListRef}
+              className={`${enCaminoOrders.length > 0 || pendientesOrders.length > 0 ? 'mt-2.5' : ''} space-y-2 shrink-0`}
+            >
+              {visibleDeliveredOrders.map((o, idx, arr) => {
+                const total = arr.length;
+                const distFromEnd = total - 1 - idx; // 0 = último abajo en el cuadro, 1 = penúltimo, 2 = antepenúltimo
+                let opacity = 0.76;
+                let blurPx = 0;
+
+                if (distFromEnd === 0) {
+                  // Último abajo en el cuadro: mayor blur y menor opacidad
+                  opacity = 0.22;
+                  blurPx = 3.8;
+                } else if (distFromEnd === 1) {
+                  // Penúltimo abajo en el cuadro: blur y opacidad intermedios
+                  opacity = 0.42;
+                  blurPx = 2.2;
+                } else if (distFromEnd === 2) {
+                  // Antepenúltimo (3ro desde abajo): blur y opacidad sutiles
+                  opacity = 0.60;
+                  blurPx = 1.1;
+                }
+
+                return (
+                  <OrderDispatchCard
+                    key={o.id}
+                    order={o}
+                    isEnCamino={false}
+                    isDelivered={true}
+                    fadeStyle={{
+                      opacity,
+                      filter: blurPx > 0 ? `grayscale(100%) blur(${blurPx}px)` : 'grayscale(100%)',
+                    }}
+                    driver={getDriverDetails(o)}
+                    cardRef={(el) => registerCardRef(o.id, el)}
+                    highlightMode={cardHighlights[String(o.id)] || null}
+                  />
+                );
+              })}
             </div>
           )}
+        </div>
+
+        {/* Bottom Centered Signature Footer (2 distributed lines) */}
+        <div className="pt-1 pb-3 px-4 text-center shrink-0 select-none">
+          <p className="text-[10px] leading-tight font-medium text-[#FBF6CA]/55 tracking-wide">
+            Hecho con mucho amor
+            <span className="block text-[9.5px] text-[#FBF6CA]/40 mt-0.5">
+              por el equipo de Lubo&apos;s
+            </span>
+          </p>
         </div>
       </aside>
 
@@ -921,7 +1432,7 @@ function DeliveryRoomContent({ isLoaded, loadError, onLock }) {
             }`}
             data-testid="toggle-view-static"
           >
-            <Map className={`w-5 h-5 transition-transform ${viewMode === 'static' ? 'stroke-[2.5]' : 'stroke-2'}`} />
+            <MapIcon className={`w-5 h-5 transition-transform ${viewMode === 'static' ? 'stroke-[2.5]' : 'stroke-2'}`} />
           </button>
 
           {/* 3. Static Zoom Controls (+ / -) - Visible whenever static view is active */}

@@ -5,21 +5,114 @@
         <meta name="viewport" content="width=device-width, initial-scale=1" />
         <meta name="theme-color" content="#501122" />
         <meta name="description" content="Sistema de Gestión Logística y Tienda Online para Lubo's Tiramisú" />
+        <meta property="og:type" content="website" />
+        <meta property="og:site_name" content="Lubo's Tiramisú" />
+        <meta property="og:title" content="Lubo's Tiramisú" />
+        <meta property="og:description" content="Sistema de Gestión Logística y Tienda Online para Lubo's Tiramisú" />
+        <meta property="og:image" content="/api/public/og-image.jpg" />
+        <meta name="twitter:card" content="summary_large_image" />
+        <meta name="twitter:title" content="Lubo's Tiramisú" />
+        <meta name="twitter:description" content="Sistema de Gestión Logística y Tienda Online para Lubo's Tiramisú" />
+        <meta name="twitter:image" content="/api/public/og-image.jpg" />
         <meta name="apple-mobile-web-app-capable" content="yes" />
         <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
         <meta name="apple-mobile-web-app-title" content="Lubo's" />
-        <link rel="icon" type="image/webp" href="https://lubos.com.ve/wp-content/uploads/2026/05/Isotipo.webp" />
-        <link rel="shortcut icon" type="image/webp" href="https://lubos.com.ve/wp-content/uploads/2026/05/Isotipo.webp" />
-        <link rel="manifest" href="/manifest.json" />
-        <link rel="apple-touch-icon" href="https://lubos.com.ve/wp-content/uploads/2026/05/Isotipo.webp" />
+        <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+        <link rel="shortcut icon" type="image/svg+xml" href="/favicon.svg" />
+        <link rel="apple-touch-icon" href="/favicon.svg" />
+        <link rel="preload" href="/fonts/PradisRetro.otf" as="font" type="font/opentype" crossorigin />
+        <script>
+          (function () {
+            var p = (window.location.pathname || '').toLowerCase();
+            var isPublicStore =
+              p === '/' ||
+              p === '/lubos' ||
+              p.indexOf('/lubos/') === 0 ||
+              p === '/pedir' ||
+              p.indexOf('/pedir/') === 0 ||
+              p === '/ordenar' ||
+              p.indexOf('/ordenar/') === 0;
+            window.__isPublicStoreRoute = isPublicStore;
+
+            // Clean up any stale Service Worker caches that could block module loading
+            try {
+              if ('caches' in window) {
+                caches.keys().then(function (keys) {
+                  keys.forEach(function (k) {
+                    caches.delete(k).catch(function () {});
+                  });
+                }).catch(function () {});
+              }
+              if ('serviceWorker' in navigator && navigator.serviceWorker.getRegistrations) {
+                navigator.serviceWorker.getRegistrations().then(function (regs) {
+                  regs.forEach(function (r) {
+                    if (isPublicStore) {
+                      r.unregister().catch(function () {});
+                    } else {
+                      r.update().catch(function () {});
+                    }
+                  });
+                }).catch(function () {});
+              }
+            } catch (e) {}
+
+            // Recover automatically once if a Vite module fails to load after a server restart
+            window.addEventListener('vite:preloadError', function () {
+              try {
+                if (!sessionStorage.getItem('lubos_vite_reload_once')) {
+                  sessionStorage.setItem('lubos_vite_reload_once', '1');
+                  window.location.reload();
+                }
+              } catch (e) {}
+            });
+
+            window.addEventListener('beforeinstallprompt', function (e) {
+              // Always prevent automatic browser mini-infobar; only store prompt for internal app routes
+              e.preventDefault();
+              if (!window.__isPublicStoreRoute) {
+                window.__deferredPwaPrompt = e;
+                window.dispatchEvent(new Event('lubos:pwa-installable'));
+              }
+            });
+            if (!isPublicStore) {
+              var link = document.createElement('link');
+              link.rel = 'manifest';
+              link.href = '/manifest.json';
+              document.head.appendChild(link);
+            }
+          })();
+        </script>
+        <script>
+          (function () {
+            if (!window.__isPublicStoreRoute) return;
+            !function(f,b,e,v,n,t,s)
+            {if(f.fbq)return;n=f.fbq=function(){n.callMethod?
+            n.callMethod.apply(n,arguments):n.queue.push(arguments)};
+            if(!f._fbq)f._fbq=n;n.push=n;n.loaded=!0;n.version='2.0';
+            n.queue=[];t=b.createElement(e);t.async=!0;
+            t.src=v;s=b.getElementsByTagName(e)[0];
+            s.parentNode.insertBefore(t,s)}(window, document,'script',
+            'https://connect.facebook.net/en_US/fbevents.js');
+            window.fbq('init', '2181007426012997');
+            window.fbq('track', 'PageView');
+            window.__fbPixelPageViewTracked = true;
+          })();
+        </script>
         <link rel="preconnect" href="https://fonts.googleapis.com" />
         <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
         <link href="https://fonts.googleapis.com/css2?family=Inter:wght@600&display=swap" rel="stylesheet" />
         <title>Lubo's Tiramisú</title>
     </head>
-    <body>
-        <noscript>You need to enable JavaScript to run this app.</noscript>
-        <div id="root"></div>
+    <body class="bg-[#FBF6CA] min-h-screen m-0">
+        <noscript>
+          <img height="1" width="1" style="display:none" src="https://www.facebook.com/tr?id=2181007426012997&ev=PageView&noscript=1" alt="" />
+          You need to enable JavaScript to run this app.
+        </noscript>
+        <div id="root">
+          <div class="min-h-screen bg-[#FBF6CA] flex items-center justify-center">
+            <div class="h-11 w-11 rounded-full border-[2.5px] border-[#501122]/20 border-t-[#501122] animate-spin"></div>
+          </div>
+        </div>
         <script type="module" src="/src/index.js"></script>
     </body>
 </html>

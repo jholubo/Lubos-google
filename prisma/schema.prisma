@@ -23,6 +23,7 @@ model User {
   phone               String?
   rif_ci              String?
   bank_info           String?
+  whatsapp_access     Boolean   @default(false)
 }
 
 model Customer {
@@ -172,6 +173,8 @@ model AppSettings {
   tracking_auto_schedule Boolean? @default(true)
   tracking_auto_start    String?  @default("13:00")
   tracking_auto_end      String?  @default("21:15")
+  store_is_open          Boolean? @default(true)
+  store_closed_reason    String?  @default("")
 }
 
 model WidgetSettings {
@@ -353,10 +356,11 @@ model PagoMovilNotification {
   sender_name String?
   sender_id   String?
   raw_text    String?
-  verified    Boolean   @default(false)
-  verified_at DateTime?
-  verified_by String?
-  created_at  DateTime  @default(now())
+  verified        Boolean   @default(false)
+  verified_at     DateTime?
+  verified_by     String?
+  verified_source String?
+  created_at      DateTime  @default(now())
 
   @@index([created_at])
   @@index([verified])
