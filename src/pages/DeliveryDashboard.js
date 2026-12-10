@@ -325,7 +325,9 @@ export default function DeliveryDashboard() {
           const list = Array.isArray(prev) ? prev : [];
           const exists = list.some(o => o.id === detail.order_id);
           if (exists) {
-            const updated = list.map(o => (o.id === detail.order_id ? { ...o, ...(detail.order || {}), status: detail.status } : o));
+            const updated = detail.status === 'entregado'
+              ? list.filter(o => o.id !== detail.order_id)
+              : list.map(o => (o.id === detail.order_id ? { ...o, ...(detail.order || {}), status: detail.status } : o));
             setLocalCache('delivery_avail_orders', updated);
             return updated;
           }

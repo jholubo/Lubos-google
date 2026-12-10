@@ -8,6 +8,7 @@
     "build": "vite build",
     "start": "node server.ts",
     "lint": "tsc --noEmit",
+    "postinstall": "prisma generate",
     "prisma:generate": "prisma generate",
     "prisma:migrate": "prisma db push",
     "prisma:seed": "tsx prisma/seed.ts"

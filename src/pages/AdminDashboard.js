@@ -1325,20 +1325,32 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
     // 0ms Optimistic UI update
     const patch = {
       status,
-      delivered_at: status === 'entregado' ? new Date().toISOString() : (status !== 'entregado' ? null : prev?.delivered_at)
+      delivered_at: status === 'entregado' ? new Date().toISOString() : (status !== 'entregado' ? null : prev?.delivered_at),
+      ...(status === 'entregado' ? { route_polyline: null } : {}),
     };
     applyOptimisticOrderUpdate(orderId, patch);
     if (prevStatus === 'sin_pagar' && status === 'pendiente') {
       playNotificationSound('new_sale', orderId); // caja registradora instantanea
     }
-    notifyLocalChange('orders_changed', { order_id: orderId, action: 'status_change', previous_status: prevStatus, status, delivered_at: patch.delivered_at, self: true });
-    toast.success('Estado actualizado');
+    notifyLocalChange('orders_changed', {
+      order_id: orderId,
+      action: 'status_change',
+      previous_status: prevStatus,
+      status,
+      delivered_at: patch.delivered_at,
+      ...(status === 'entregado' ? { route_polyline: null } : {}),
+      self: true,
+    });
+    toast.success(status === 'entregado' ? 'Pedido marcado como entregado' : 'Estado actualizado');
 
     try {
-      await api.patch(`/orders/${orderId}/status`, { status });
+      const res = await api.patch(`/orders/${orderId}/status`, { status });
+      if (res.data?.order) {
+        setOrders(p => p.map(o => o.id === orderId ? { ...o, ...res.data.order } : o));
+      }
     } catch (err) {
       clearOptimisticOrderUpdate(orderId);
-      setOrders(p => p.map(o => o.id === orderId ? { ...o, status: prevStatus } : o));
+      setOrders(p => p.map(o => o.id === orderId ? { ...o, status: prevStatus, delivered_at: prev?.delivered_at, route_polyline: prev?.route_polyline } : o));
       toast.error(err.response?.data?.detail || 'Error actualizando estado');
     }
   };
@@ -4781,14 +4793,7 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
                         cancelado: 'bg-gradient-to-l from-red-400/25 via-white to-white',
                       }[o.status] || '');
                   const highlightMode = orderCardHighlights[String(o.id)] || null;
-                  const highlightClass =
-                    highlightMode === 'new'
-                      ? 'z-10 ring-2 ring-inset ring-amber-400/75 shadow-[0_0_20px_rgba(245,158,11,0.22)]'
-                      : highlightMode === 'to_en_camino'
-                      ? 'z-10 ring-2 ring-inset ring-blue-500/70 shadow-[0_0_22px_rgba(59,130,246,0.25)]'
-                      : highlightMode === 'to_entregado'
-                      ? 'z-10 ring-2 ring-inset ring-[#3F634A]/65 shadow-[0_0_20px_rgba(63,99,74,0.22)]'
-                      : '';
+                  const highlightClass = highlightMode ? 'z-10' : '';
                   const webOrder = isWebOrder(o);
                   const { bankName: webBank, ref4: webRef, cleanNotes, deliveryReference } = parseWebOrderDetails(o);
                   const deliveryRef = deliveryReference || o.delivery_reference || extractDeliveryReference(o.delivery_address, o.quote_description);
@@ -5006,6 +5011,19 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
                           </button>
                         </PopoverTrigger>
                         <PopoverContent align="end" className="w-52 p-1.5 rounded-2xl bg-white border border-[#501122]/15 shadow-xl space-y-1 z-50">
+                          {['pendiente', 'en_camino'].includes(o.status) && (
+                            <PopoverClose asChild>
+                              <button
+                                type="button"
+                                onClick={() => updateStatus(o.id, 'entregado')}
+                                data-testid={`mark-delivered-order-${o.id}`}
+                                className="w-full text-left px-3 py-2 text-xs font-semibold text-[#3F634A] hover:bg-[#3F634A]/10 rounded-xl flex items-center gap-2 transition-colors cursor-pointer"
+                              >
+                                <PackageCheck className="h-3.5 w-3.5 text-[#3F634A]" />
+                                <span>Marcar como entregado</span>
+                              </button>
+                            </PopoverClose>
+                          )}
                           {o.order_type === 'delivery' && o.status !== 'cancelado' && (
                             <PopoverClose asChild>
                               <button
