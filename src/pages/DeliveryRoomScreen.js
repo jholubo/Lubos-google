@@ -2,7 +2,9 @@ import { useState, useEffect, useLayoutEffect, useMemo, useRef, useCallback } fr
 import { SafeMapsLoader } from '@/lib/mapsLoader';
 import { deliveryColor, getDistanceMeters } from '@/components/DeliveryMap';
 import DeliveryRoomMap from '@/components/DeliveryRoomMap';
+import FloatingMapRecordsBar from '@/components/FloatingMapRecordsBar';
 import api from '@/lib/api';
+import { getLocalCache, setLocalCache } from '@/lib/cache';
 import { 
   Truck, 
   Package, 
@@ -509,6 +511,7 @@ function DeliveryRoomContent({ isLoaded, loadError, onLock }) {
   const [orders, setOrders] = useState([]);
   const [settings, setSettings] = useState({});
   const [deliveryLocations, setDeliveryLocations] = useState([]);
+  const [recordsProgress, setRecordsProgress] = useState(() => getLocalCache('delivery_room_records_progress') || null);
   const [loading, setLoading] = useState(true);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [viewMode, setViewMode] = useState(() => {
@@ -561,6 +564,13 @@ function DeliveryRoomContent({ isLoaded, loadError, onLock }) {
   const isFetchingRef = useRef(false);
   const lastSseLocationAtRef = useRef(0);
   const lastOrdersSignatureRef = useRef('');
+  const recordsDebounceRef = useRef(null);
+  const applyRecordsProgress = useCallback((rp) => {
+    if (rp && typeof rp === 'object' && rp.today && rp.month) {
+      setLocalCache('delivery_room_records_progress', rp);
+      setRecordsProgress(rp);
+    }
+  }, []);
   const panelBodyRef = useRef(null);
   const activeOrdersRef = useRef(null);
   const deliveredListRef = useRef(null);
@@ -677,6 +687,9 @@ function DeliveryRoomContent({ isLoaded, loadError, onLock }) {
           setSettings(res.data.settings);
           syncCentralPointWithBackend(res.data.settings);
         }
+        if (res.data.recordsProgress) {
+          applyRecordsProgress(res.data.recordsProgress);
+        }
         mergeIncomingLocations(res.data.deliveryLocations);
       }
     } catch (e) {
@@ -685,7 +698,7 @@ function DeliveryRoomContent({ isLoaded, loadError, onLock }) {
       isFetchingRef.current = false;
       setLoading(false);
     }
-  }, [mergeIncomingLocations]);
+  }, [mergeIncomingLocations, applyRecordsProgress]);
 
   // Ultra-lightweight locations + order-signature fallback sync (~350 bytes)
   const fetchLocationsOnly = useCallback(async () => {
@@ -701,6 +714,9 @@ function DeliveryRoomContent({ isLoaded, loadError, onLock }) {
           setSettings(prev => (prev.tracking_enabled === res.data.tracking_enabled ? prev : { ...prev, tracking_enabled: res.data.tracking_enabled }));
         }
         mergeIncomingLocations(res.data.deliveryLocations);
+        if (res.data.recordsProgress) {
+          applyRecordsProgress(res.data.recordsProgress);
+        }
         if (res.data.orders_signature && res.data.orders_signature !== lastOrdersSignatureRef.current) {
           lastOrdersSignatureRef.current = res.data.orders_signature;
           shouldRefreshOrders = true;
@@ -714,7 +730,7 @@ function DeliveryRoomContent({ isLoaded, loadError, onLock }) {
     if (shouldRefreshOrders) {
       fetchData(true);
     }
-  }, [mergeIncomingLocations, fetchData]);
+  }, [mergeIncomingLocations, fetchData, applyRecordsProgress]);
 
   // ── 1. SCREEN WAKE LOCK (PREVENT MONITOR SLEEP / DISPLAY TIMEOUT) ──
   useEffect(() => {
@@ -790,8 +806,31 @@ function DeliveryRoomContent({ isLoaded, loadError, onLock }) {
       });
     };
 
+    const scheduleRecordsRefresh = () => {
+      if (recordsDebounceRef.current) clearTimeout(recordsDebounceRef.current);
+      recordsDebounceRef.current = setTimeout(() => {
+        fetchLocationsOnly();
+      }, 1500);
+    };
+
     const onOrdersSync = (e) => {
       const detail = e?.detail;
+      const action = detail?.action;
+      const affectsRevenue =
+        action === 'create' ||
+        action === 'convert_quote' ||
+        action === 'delete' ||
+        action === 'update' ||
+        action === 'edit' ||
+        (action === 'status_change' &&
+          (detail?.status === 'cancelado' ||
+            detail?.previous_status === 'sin_pagar' ||
+            detail?.previous_status === 'cancelado'));
+
+      if (affectsRevenue && detail?.action !== 'delete_quote' && detail?.action !== 'update_quote' && !detail?.is_quote) {
+        scheduleRecordsRefresh();
+      }
+
       if (detail?.action === 'delete' && detail?.order_id) {
         setOrders(prev => (Array.isArray(prev) ? prev : []).filter(o => o.id !== detail.order_id));
       } else if (detail?.action === 'status_change' && detail?.order_id && detail?.status) {
@@ -865,8 +904,9 @@ function DeliveryRoomContent({ isLoaded, loadError, onLock }) {
       window.removeEventListener('lubos:orders-changed', onOrdersSync);
       window.removeEventListener('lubos:settings-changed', onSettingsSync);
       window.removeEventListener('lubos:tab_visible', onTabRevisit);
+      if (recordsDebounceRef.current) clearTimeout(recordsDebounceRef.current);
     };
-  }, [fetchData]);
+  }, [fetchData, fetchLocationsOnly]);
 
   // Central point
   const centralPoint = useMemo(() => {
@@ -1467,6 +1507,8 @@ function DeliveryRoomContent({ isLoaded, loadError, onLock }) {
           )}
         </div>
       </div>
+      {/* ── FLOATING PERCENTAGE-ONLY RECORDS BAR (BOTTOM OF MAP) ── */}
+      <FloatingMapRecordsBar recordsProgress={recordsProgress} />
     </div>
   );
 }

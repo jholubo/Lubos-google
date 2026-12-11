@@ -8800,6 +8800,49 @@ async function computeDashboardRecords() {
   return result;
 }
 
+function toRecordsProgressOnly(records: any) {
+  const todayRecord = Number(records?.today?.record) || 0;
+  const todayRevenue = Number(records?.today?.revenue) || 0;
+  const todayBroken = Boolean(records?.today?.broken);
+  let dailyPct = 0;
+  if (todayRecord > 0) {
+    const exact = (todayRevenue / todayRecord) * 100;
+    dailyPct = todayBroken || todayRevenue >= todayRecord
+      ? Math.max(100, Math.round(exact))
+      : Math.min(99, Math.round(exact));
+  } else if (todayRevenue > 0) {
+    dailyPct = 100;
+  }
+
+  const isFirstMonth = Boolean(records?.month?.is_first_month);
+  const monthRecord = Number(records?.month?.record) || 0;
+  const monthRevenue = Number(records?.month?.revenue) || 0;
+  const monthBroken = Boolean(records?.month?.broken);
+  let monthlyPct = 0;
+  if (isFirstMonth) {
+    monthlyPct = monthRevenue > 0 ? 100 : 0;
+  } else if (monthRecord > 0) {
+    const exact = (monthRevenue / monthRecord) * 100;
+    monthlyPct = monthBroken || monthRevenue >= monthRecord
+      ? Math.max(100, Math.round(exact))
+      : Math.min(99, Math.round(exact));
+  } else if (monthRevenue > 0) {
+    monthlyPct = 100;
+  }
+
+  return {
+    today: {
+      pct: Math.max(0, dailyPct),
+      broken: todayBroken,
+    },
+    month: {
+      pct: Math.max(0, monthlyPct),
+      broken: monthBroken,
+      is_first_month: isFirstMonth,
+    },
+  };
+}
+
 app.get('/api/dashboard/records', requireRoles('admin'), async (_req: Request, res: Response) => {
   try {
     const result = await computeDashboardRecords();
@@ -10485,7 +10528,7 @@ app.get('/api/delivery-room/data', async (req: Request, res: Response) => {
     // Ultra-lightweight mode: return driver coordinates + cached tracking_enabled flag + lightweight orders signature
     const twoDaysAgo = new Date(Date.now() - 48 * 60 * 60 * 1000);
     if (onlyLocations) {
-      const [trackingEnabled, orderAggr] = await Promise.all([
+      const [trackingEnabled, orderAggr, recordsRaw] = await Promise.all([
         getCachedTrackingEnabled(),
         prisma.order.aggregate({
           where: {
@@ -10499,6 +10542,7 @@ app.get('/api/delivery-room/data', async (req: Request, res: Response) => {
           _count: { id: true },
           _max: { updated_at: true, created_at: true, delivered_at: true },
         }),
+        computeDashboardRecords().catch(() => null),
       ]);
       const ordersSignature = `${orderAggr._count.id}:${orderAggr._max.updated_at?.getTime() || 0}:${orderAggr._max.created_at?.getTime() || 0}:${orderAggr._max.delivered_at?.getTime() || 0}`;
       return res.json({
@@ -10506,6 +10550,7 @@ app.get('/api/delivery-room/data', async (req: Request, res: Response) => {
         deliveryLocations,
         tracking_enabled: trackingEnabled,
         orders_signature: ordersSignature,
+        recordsProgress: recordsRaw ? toRecordsProgressOnly(recordsRaw) : null,
         serverTime: new Date().toISOString(),
       });
     }
@@ -10559,20 +10604,23 @@ app.get('/api/delivery-room/data', async (req: Request, res: Response) => {
       delivery_color: o.delivery_id ? colorMap.get(o.delivery_id) || null : null,
     }));
 
-    const settings = await prisma.appSettings.findUnique({
-      where: { key: 'app_settings' },
-      select: {
-        key: true,
-        exchange_rate_ves: true,
-        delivery_driver_pct: true,
-        central_point_lat: true,
-        central_point_lng: true,
-        tracking_enabled: true,
-        tracking_auto_schedule: true,
-        tracking_auto_start: true,
-        tracking_auto_end: true,
-      },
-    });
+    const [settings, recordsRaw] = await Promise.all([
+      prisma.appSettings.findUnique({
+        where: { key: 'app_settings' },
+        select: {
+          key: true,
+          exchange_rate_ves: true,
+          delivery_driver_pct: true,
+          central_point_lat: true,
+          central_point_lng: true,
+          tracking_enabled: true,
+          tracking_auto_schedule: true,
+          tracking_auto_start: true,
+          tracking_auto_end: true,
+        },
+      }),
+      computeDashboardRecords().catch(() => null),
+    ]);
 
     return res.json({
       orders: ordersWithDriverInfo,
@@ -10582,6 +10630,7 @@ app.get('/api/delivery-room/data', async (req: Request, res: Response) => {
       centralPoint: (settings?.central_point_lat && settings?.central_point_lng)
         ? { lat: settings.central_point_lat, lng: settings.central_point_lng }
         : null,
+      recordsProgress: recordsRaw ? toRecordsProgressOnly(recordsRaw) : null,
       serverTime: new Date().toISOString(),
     });
   } catch (err: any) {

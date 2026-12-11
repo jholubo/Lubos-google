@@ -3,6 +3,7 @@ import { useAuth } from '@/contexts/AuthContext';
 import { useNavigate } from 'react-router-dom';
 import { LogOut, Download, X, Share } from 'lucide-react';
 import Avatar from '@/components/Avatar';
+import RecordsBar from '@/components/RecordsBar';
 
 export default function Layout({ children }) {
   const { user, logout } = useAuth();
@@ -189,9 +190,10 @@ export default function Layout({ children }) {
           </div>
         </header>
       )}
-      <main className="pb-24 md:pb-4 px-4 py-4 md:px-5 md:py-4">
+      <main className={`${user?.role === 'admin' ? 'pb-28 md:pb-10' : 'pb-24 md:pb-4'} px-4 py-4 md:px-5 md:py-4`}>
         {children}
       </main>
+      <RecordsBar />
     </div>
   );
 }

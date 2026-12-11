@@ -1,43 +1,36 @@
 /**
- * Sidebar vertical para desktop.
+ * Sidebar vertical compacta (siempre cerrada) para desktop/tablet.
  *
- * Contiene TODO el chrome de navegación / identidad: logo, avatar del usuario,
- * nav, RecordsBar y footer (BCV + sonido + logout). En móvil se oculta.
- *
- * Props:
- *   - items: [{ id, icon, label }]
- *   - activeId: string
- *   - onSelect: (id) => void
- *   - testIdPrefix: string (ej: "admin-tab")
+ * Orden exacto de arriba a abajo:
+ *   1. Logo (isotipo)
+ *   2. Íconos de navegación + Pago Móvil
+ *   3. Abajo fijo:
+ *      - Ícono de pantalla completa / girar pantalla (tablets)
+ *      - Tasa BCV
+ *      - Foto de perfil
+ *      - Botón de salir
  */
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { toast } from 'sonner';
-import { LogOut, Volume2, VolumeX, RefreshCw, Loader2, ChevronsLeft, ChevronsRight, Smartphone, RotateCw } from 'lucide-react';
+import { LogOut, Loader2, Smartphone, Maximize2, Minimize2 } from 'lucide-react';
 import { useAuth } from '@/contexts/AuthContext';
 import api from '@/lib/api';
 import { getLocalCache, setLocalCache } from '@/lib/cache';
 import Avatar from '@/components/Avatar';
-import RecordsBar from '@/components/RecordsBar';
 import PagoMovilModal from '@/components/PagoMovilModal';
 import BankLogo from '@/components/BankLogo';
 import { playPaymentPing } from '@/lib/soundUtils';
 
 const roleLabels = { admin: 'Administrador', operador: 'Operador', vendedor: 'Operador', delivery: 'Repartidor' };
 
-// Read the persisted collapse state (kept outside so dashboards can also read it if needed)
+// La columna lateral permanece siempre cerrada (compacta)
 export function getSidebarCollapsed() {
-  try { return localStorage.getItem('lubos-sidebar-collapsed') === '1'; } catch { return false; }
+  return true;
 }
-// Subscribe to sidebar collapse changes so main content can shift.
+
 export function useSidebarCollapsed() {
-  const [collapsed, setCollapsed] = useState(() => getSidebarCollapsed());
-  useEffect(() => {
-    const onChange = (e) => setCollapsed(!!e.detail);
-    window.addEventListener('lubos:sidebar-toggle', onChange);
-    return () => window.removeEventListener('lubos:sidebar-toggle', onChange);
-  }, []);
-  return collapsed;
+  return true;
 }
 
 export default function Sidebar({ items, activeId, onSelect, testIdPrefix = 'nav' }) {
@@ -45,12 +38,11 @@ export default function Sidebar({ items, activeId, onSelect, testIdPrefix = 'nav
   const navigate = useNavigate();
   const [rate, setRate] = useState(null);
   const [refreshing, setRefreshing] = useState(false);
-  const [collapsed, setCollapsed] = useState(() => getSidebarCollapsed());
-  const [soundEnabled, setSoundEnabled] = useState(() => {
-    try { return localStorage.getItem('lubos-sound-enabled') !== 'false'; } catch { return true; }
-  });
   const [pagoMovilOpen, setPagoMovilOpen] = useState(false);
   const [unverifiedCount, setUnverifiedCount] = useState(0);
+  const [isFullscreen, setIsFullscreen] = useState(() =>
+    typeof document !== 'undefined' ? Boolean(document.fullscreenElement) : false
+  );
   const pagoMovilBtnRef = useRef(null);
   const recentPagoMovilToastsRef = useRef(new Map());
   const knownNotifIdsRef = useRef(new Set());
@@ -58,7 +50,7 @@ export default function Sidebar({ items, activeId, onSelect, testIdPrefix = 'nav
 
   const isPaymentRole = user?.role === 'admin' || user?.role === 'vendedor' || user?.role === 'operador';
 
-  // Initial load via bootstrap & periodic sync of unverified Pago Móvil notifications on tab visibility
+  // Sincronización inicial vía bootstrap y al volver a la pestaña (sin polling)
   useEffect(() => {
     if (!isPaymentRole) return;
 
@@ -74,7 +66,6 @@ export default function Sidebar({ items, activeId, onSelect, testIdPrefix = 'nav
         });
         initialNotifLoadDoneRef.current = true;
       } else {
-        // Detect any newly arrived unverified notification from database (e.g. via CloudMailin webhook)
         for (const n of list) {
           if (n?.id && !knownNotifIdsRef.current.has(n.id)) {
             knownNotifIdsRef.current.add(n.id);
@@ -114,7 +105,7 @@ export default function Sidebar({ items, activeId, onSelect, testIdPrefix = 'nav
     };
   }, [isPaymentRole]);
 
-  // Real-time listener for SSE events (only for admin and vendedor/operador!)
+  // Escucha en tiempo real de eventos SSE para Pago Móvil (admin y operador/vendedor)
   useEffect(() => {
     if (!isPaymentRole) return;
 
@@ -128,23 +119,27 @@ export default function Sidebar({ items, activeId, onSelect, testIdPrefix = 'nav
       }
 
       if (item) {
-        // Strict deduplication: do not double-toast or double-ring for the same transaction
         const toastKey = item.id || `${item.bank || ''}-${item.reference || ''}-${item.amount_ves || ''}`;
         const now = Date.now();
         if (recentPagoMovilToastsRef.current.has(toastKey)) {
           const prevTs = recentPagoMovilToastsRef.current.get(toastKey);
           if (now - prevTs < 8000) {
-            return; // Skip duplicate notification
+            return;
           }
         }
         recentPagoMovilToastsRef.current.set(toastKey, now);
 
-        // Clean cache entries older than 15 seconds
         for (const [k, ts] of recentPagoMovilToastsRef.current.entries()) {
           if (now - ts > 15000) recentPagoMovilToastsRef.current.delete(k);
         }
 
-        if (soundEnabled) {
+        let allowSound = true;
+        try {
+          allowSound = localStorage.getItem('lubos-sound-enabled') !== 'false';
+        } catch {
+          allowSound = true;
+        }
+        if (allowSound) {
           playPaymentPing();
         }
 
@@ -236,29 +231,10 @@ export default function Sidebar({ items, activeId, onSelect, testIdPrefix = 'nav
       window.removeEventListener('lubos:pagomovil_updated', handleUpdated);
       window.removeEventListener('lubos:pagomovil_cleared', handleUpdated);
     };
-  }, [isPaymentRole, soundEnabled]);
-
-  const toggleCollapsed = () => {
-    setCollapsed(prev => {
-      const next = !prev;
-      try { localStorage.setItem('lubos-sidebar-collapsed', next ? '1' : '0'); } catch { /* ignore */ }
-      window.dispatchEvent(new CustomEvent('lubos:sidebar-toggle', { detail: next }));
-      return next;
-    });
-  };
-
-  const toggleSound = () => {
-    setSoundEnabled(prev => {
-      const next = !prev;
-      try { localStorage.setItem('lubos-sound-enabled', String(next)); } catch { /* storage unavailable */ }
-      toast.success(next ? 'Notificaciones activadas' : 'Notificaciones silenciadas');
-      return next;
-    });
-  };
+  }, [isPaymentRole]);
 
   const isDelivery = user?.role === 'delivery';
   const showBcv = !isDelivery;
-  const showRecords = user?.role === 'admin';
 
   const loadRate = useCallback(async () => {
     if (!showBcv) return;
@@ -306,13 +282,18 @@ export default function Sidebar({ items, activeId, onSelect, testIdPrefix = 'nav
       } else {
         toast.success(`Tasa BCV activa: ${data.rate.toFixed(2)} Bs`);
       }
-    } catch { toast.error('No se pudo actualizar la tasa'); }
+    } catch {
+      toast.error('No se pudo actualizar la tasa');
+    }
     setRefreshing(false);
   };
 
-  const handleLogout = () => { logout(); navigate('/app'); };
+  const handleLogout = () => {
+    logout();
+    navigate('/app');
+  };
 
-  // Detección y control de orientación de pantalla
+  // Detección y control de pantalla completa + orientación (para tablets)
   const getIsLandscape = () => {
     if (typeof window === 'undefined') return false;
     if (window.screen?.orientation?.type) {
@@ -324,17 +305,19 @@ export default function Sidebar({ items, activeId, onSelect, testIdPrefix = 'nav
   const [isLandscape, setIsLandscape] = useState(getIsLandscape);
 
   useEffect(() => {
-    const handleOrientationChange = () => {
-      setIsLandscape(getIsLandscape());
-    };
+    const handleOrientationChange = () => setIsLandscape(getIsLandscape());
+    const handleFullscreenChange = () => setIsFullscreen(Boolean(document.fullscreenElement));
+
     window.addEventListener('resize', handleOrientationChange);
     window.addEventListener('orientationchange', handleOrientationChange);
+    document.addEventListener('fullscreenchange', handleFullscreenChange);
     if (window.screen?.orientation?.addEventListener) {
       window.screen.orientation.addEventListener('change', handleOrientationChange);
     }
     return () => {
       window.removeEventListener('resize', handleOrientationChange);
       window.removeEventListener('orientationchange', handleOrientationChange);
+      document.removeEventListener('fullscreenchange', handleFullscreenChange);
       if (window.screen?.orientation?.removeEventListener) {
         window.screen.orientation.removeEventListener('change', handleOrientationChange);
       }
@@ -346,13 +329,11 @@ export default function Sidebar({ items, activeId, onSelect, testIdPrefix = 'nav
       const nextLandscape = !isLandscape;
       let locked = false;
 
-      // 1. Intentar bloquear orientación por Screen Orientation API
       if (window.screen?.orientation && typeof window.screen.orientation.lock === 'function') {
         try {
           await window.screen.orientation.lock(nextLandscape ? 'landscape' : 'portrait');
           locked = true;
-        } catch (err) {
-          // Chrome en Android exige pantalla completa para permitir lock()
+        } catch {
           if (!document.fullscreenElement && document.documentElement.requestFullscreen) {
             try {
               await document.documentElement.requestFullscreen();
@@ -365,8 +346,10 @@ export default function Sidebar({ items, activeId, onSelect, testIdPrefix = 'nav
         }
       }
 
-      if (!nextLandscape && typeof window.screen.orientation.unlock === 'function') {
-        try { window.screen.orientation.unlock(); } catch (e) {}
+      if (!nextLandscape && typeof window.screen.orientation?.unlock === 'function') {
+        try {
+          window.screen.orientation.unlock();
+        } catch { /* ignore */ }
       }
 
       if (locked) {
@@ -375,236 +358,174 @@ export default function Sidebar({ items, activeId, onSelect, testIdPrefix = 'nav
         return;
       }
 
-      // 2. Si no se puede bloquear por API directa (ej. Safari iPad o PWA instalada):
+      if (document.fullscreenElement && document.exitFullscreen) {
+        try {
+          await document.exitFullscreen();
+          toast.info('Pantalla completa desactivada');
+          return;
+        } catch { /* ignore */ }
+      }
+
       if (!document.fullscreenElement && document.documentElement.requestFullscreen) {
         try {
           await document.documentElement.requestFullscreen();
           toast.info(
-            nextLandscape 
-              ? 'Pantalla completa activada. Gira tu tablet a horizontal' 
-              : 'Gira tu tablet a vertical',
+            nextLandscape
+              ? 'Pantalla completa activada. Gira tu tablet a horizontal'
+              : 'Pantalla completa activada',
             { duration: 4000 }
           );
           return;
-        } catch (e) {}
+        } catch { /* ignore */ }
       }
 
       toast.info(
-        nextLandscape 
-          ? 'Para usar en horizontal, rota tu tablet o activa el "Giro automático" en los ajustes de tu dispositivo' 
+        nextLandscape
+          ? 'Para usar en horizontal, rota tu tablet o activa el "Giro automático" en los ajustes de tu dispositivo'
           : 'Para usar en vertical, rota tu tablet o activa el "Giro automático"',
         { duration: 5000 }
       );
     } catch (error) {
       console.error('Error al cambiar orientación:', error);
-      toast.error('No se pudo forzar el giro automático');
+      toast.error('No se pudo activar pantalla completa o girar');
     }
   };
 
   return (
     <aside
-      className={`hidden md:flex flex-col shrink-0 fixed left-0 top-0 h-screen z-40 bg-white border-r border-[#501122]/10 shadow-[0_8px_30px_rgba(80,17,34,0.03)] transition-[width] duration-200 ease-out ${collapsed ? 'w-16 p-2 gap-2 items-center' : 'w-56 p-3 gap-2.5'}`}
+      className="hidden md:flex flex-col items-center shrink-0 fixed left-0 top-0 h-screen w-16 py-3 px-1.5 z-40 bg-white border-r border-[#501122]/10 shadow-[0_8px_30px_rgba(80,17,34,0.03)] select-none"
       data-testid={`${testIdPrefix}-sidebar`}
-      data-collapsed={collapsed ? '1' : '0'}
+      data-collapsed="1"
     >
-      {/* Collapse toggle — kept ON the sidebar edge without being clipped */}
-      <button
-        type="button"
-        onClick={toggleCollapsed}
-        title={collapsed ? 'Expandir' : 'Colapsar'}
-        className="absolute -right-3 top-6 z-[60] h-6 w-6 rounded-full bg-white border border-[#501122]/15 shadow-md flex items-center justify-center text-[#501122] hover:bg-[#F3EBE0]"
-        data-testid="sidebar-collapse-toggle"
-      >
-        {collapsed ? <ChevronsRight className="h-3.5 w-3.5" /> : <ChevronsLeft className="h-3.5 w-3.5" />}
-      </button>
-
-      {/* Scrollable inner container */}
-      <div className={`flex-1 flex flex-col ${collapsed ? 'items-center gap-2' : 'gap-2.5'} min-h-0 overflow-y-auto -mx-1 px-1 w-full`}>
-        {/* Logo + user header */}
-        <div className="flex flex-col items-center gap-2 pb-2.5 border-b border-[#501122]/10 w-full">
-          {!collapsed ? (
-            <div className="flex items-center justify-between w-full px-0.5">
-              <img src="/logo.svg" alt="Lubo's" className="h-7 max-h-7 w-auto object-contain" data-testid="sidebar-logo" />
-              <span className="text-[9px] font-extrabold uppercase tracking-wider bg-[#501122]/10 text-[#501122] px-2 py-0.5 rounded-full" data-testid="sidebar-user-role">
-                {roleLabels[user?.role] || user?.role}
-              </span>
-            </div>
-          ) : (
-            <div className="flex items-center justify-center py-0.5">
-              <img
-                src="/isotipo-collapsed.svg"
-                alt="Lubo's"
-                className="w-8 h-8 object-contain rounded-xl shadow-2xs shrink-0"
-                title="Lubo's Tiramisú"
-                data-testid="sidebar-logo-collapsed"
-              />
-            </div>
-          )}
-
-          <div className={`flex ${collapsed ? 'flex-col items-center gap-1' : 'items-center gap-2.5 w-full bg-[#501122]/5 p-2 rounded-2xl border border-[#501122]/10'}`}>
-            <Avatar src={user?.photo_data_url} name={user?.name} size={collapsed ? 36 : 40} testId="sidebar-user-avatar" />
-            {!collapsed && (
-              <div className="min-w-0 flex-1">
-                <p className="font-heading text-xs font-bold text-[#501122] truncate leading-tight" data-testid="sidebar-user-name">{user?.name}</p>
-                <p className="text-[10px] text-[#78686C] font-mono truncate">@{user?.username}</p>
-              </div>
-            )}
-          </div>
+      {/* 1. Logo arriba */}
+      <div className="flex flex-col items-center shrink-0 pb-2.5 w-full">
+        <div
+          className="w-10 h-10 rounded-2xl bg-[#501122] flex items-center justify-center shadow-sm overflow-hidden"
+          title="Lubo's Tiramisú"
+          data-testid="sidebar-logo-collapsed"
+        >
+          <img
+            src="/isotipo-collapsed.svg"
+            alt="Lubo's"
+            className="w-8 h-8 object-contain"
+          />
         </div>
-
-        {/* Nav */}
-        <nav className={`flex flex-col gap-1 ${collapsed ? 'w-full items-center' : 'w-full'}`}>
-          {items.map(n => (
-            <button key={n.id} onClick={() => onSelect(n.id)} data-testid={`${testIdPrefix}-${n.id}`}
-              title={collapsed ? n.label : undefined}
-              className={`flex items-center ${collapsed ? 'justify-center w-10 h-10' : 'gap-2.5 px-3 py-2.5'} rounded-xl text-xs font-bold transition-all duration-200 text-left
-                ${activeId === n.id
-                  ? 'bg-[#501122] text-white shadow-sm scale-[1.02]'
-                  : 'text-[#78686C] hover:bg-[#F3EBE0] hover:text-[#501122]'}`}>
-              <n.icon className="h-4 w-4 shrink-0" />
-              {!collapsed && <span className="truncate">{n.label}</span>}
-            </button>
-          ))}
-
-          {/* Botón Pago Móvil - Abajo de Config y arriba de Records (Sólo Admin y Vendedor/Operador) */}
-          {isPaymentRole && (() => {
-            const statusTooltip = unverifiedCount > 0
-              ? 'Pago Móvil · Hay pagos pendientes por verificar'
-              : 'Pago Móvil';
-
-            return (
-              <button
-                ref={pagoMovilBtnRef}
-                onClick={() => setPagoMovilOpen(prev => !prev)}
-                data-testid="sidebar-pagomovil-btn"
-                title={statusTooltip}
-                className={`relative flex items-center ${
-                  collapsed ? 'justify-center w-10 h-10' : 'gap-2.5 px-3 py-2.5'
-                } rounded-xl text-xs font-bold transition-all duration-200 text-left text-[#501122] bg-[#F3EBE0]/80 hover:bg-[#F3EBE0] border border-[#501122]/15 hover:border-[#501122]/30 active:scale-[0.98] mt-1`}
-              >
-                <div className="relative shrink-0 flex items-center justify-center">
-                  <Smartphone className="h-4 w-4 text-[#501122]" />
-                  {unverifiedCount > 0 && collapsed && (
-                    <span
-                      className="absolute -top-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-[#E53935] ring-2 ring-white shadow-xs"
-                      aria-label="Hay pagos móviles pendientes por verificar"
-                      data-testid="sidebar-pagomovil-dot"
-                    />
-                  )}
-                </div>
-                {!collapsed && (
-                  <div className="flex items-center justify-between flex-1 min-w-0">
-                    <span className="truncate">Pago Móvil</span>
-                    {unverifiedCount > 0 && (
-                      <span
-                        className="w-2.5 h-2.5 rounded-full bg-[#E53935] shrink-0 shadow-xs"
-                        aria-label="Hay pagos móviles pendientes por verificar"
-                        data-testid="sidebar-pagomovil-dot"
-                      />
-                    )}
-                  </div>
-                )}
-              </button>
-            );
-          })()}
-        </nav>
-
-        {/* Records bar (solo admin) - Justified to bottom */}
-        {showRecords && (
-          <div className={`mt-auto pt-2 border-t border-[#501122]/10 ${collapsed ? 'w-full' : 'w-full'}`}>
-            <RecordsBar collapsed={collapsed} />
-          </div>
-        )}
-
-        {/* Footer: orientación + BCV + sound + logout */}
-        <div className={`pt-2 border-t border-[#501122]/10 space-y-2 ${collapsed ? 'w-full flex flex-col items-center' : 'w-full'}`}>
-          {/* Botón de Orientación (Horizontal / Vertical) */}
-          {collapsed ? (
-            <button
-              type="button"
-              onClick={toggleOrientation}
-              className="w-9 h-9 flex flex-col items-center justify-center bg-[#501122]/5 hover:bg-[#501122]/10 border border-[#501122]/15 rounded-xl text-[#501122] transition-all active:scale-90"
-              title={isLandscape ? 'Cambiar a Vertical' : 'Cambiar a Horizontal'}
-              data-testid="sidebar-orientation-toggle"
-            >
-              <RotateCw className="h-3.5 w-3.5" />
-              <span className="text-[7px] font-bold leading-none uppercase mt-0.5">
-                {isLandscape ? 'HOR' : 'VER'}
-              </span>
-            </button>
-          ) : (
-            <button
-              type="button"
-              onClick={toggleOrientation}
-              className="w-full flex items-center justify-between gap-1.5 bg-[#501122]/5 hover:bg-[#501122]/10 border border-[#501122]/15 rounded-full px-3 py-1.5 transition-all active:scale-95 text-[#501122] group"
-              title="Cambiar orientación de pantalla (Horizontal / Vertical)"
-              data-testid="sidebar-orientation-toggle"
-            >
-              <div className="flex items-center gap-1.5 min-w-0">
-                <RotateCw className="h-3.5 w-3.5 text-[#501122] group-hover:rotate-90 transition-transform duration-300 shrink-0" />
-                <span className="text-[11px] font-semibold text-[#501122] truncate">Orientación</span>
-              </div>
-              <span className="text-[9px] font-bold px-1.5 py-0.5 rounded-md bg-[#501122]/10 uppercase tracking-wider text-[#501122] shrink-0">
-                {isLandscape ? 'Horizontal' : 'Vertical'}
-              </span>
-            </button>
-          )}
-
-          {showBcv && rate !== null && (
-            collapsed ? (
-              <button
-                onClick={refreshRate}
-                disabled={refreshing}
-                className="w-9 h-9 flex flex-col items-center justify-center bg-[#3F634A]/10 hover:bg-[#3F634A]/20 border border-[#3F634A]/20 rounded-xl text-[#3F634A] transition-all active:scale-90 disabled:opacity-60"
-                title={`Tasa BCV: ${rate.toFixed(2)} Bs (Haz clic para actualizar)`}
-                data-testid="sidebar-bcv-rate"
-              >
-                {refreshing ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : (
-                  <>
-                    <span className="text-[8px] font-black leading-none uppercase">BCV</span>
-                    <span className="text-[9px] font-extrabold leading-none mt-0.5">{Math.round(rate)}</span>
-                  </>
-                )}
-              </button>
-            ) : (
-              <button
-                onClick={refreshRate}
-                disabled={refreshing}
-                className="w-full flex items-center justify-between gap-1.5 bg-[#3F634A]/10 hover:bg-[#3F634A]/15 border border-[#3F634A]/20 rounded-full px-3 py-1.5 transition-all active:scale-95 disabled:opacity-60 group"
-                data-testid="sidebar-bcv-rate"
-              >
-                <span className="text-[10px] font-bold uppercase tracking-wider text-[#3F634A]">BCV</span>
-                <span className="text-xs font-bold text-[#501122] tabular-nums">
-                  {rate.toFixed(2)} <span className="text-[9px] font-semibold text-[#78686C]">Bs</span>
-                </span>
-                {refreshing ? <Loader2 className="h-3 w-3 text-[#3F634A] animate-spin" /> : <RefreshCw className="h-3 w-3 text-[#3F634A] opacity-40 group-hover:opacity-100" />}
-              </button>
-            )
-          )}
-          <div className={`flex gap-2 ${collapsed ? 'flex-col items-center' : 'w-full'}`}>
-            <button
-              onClick={toggleSound}
-              className={`flex-1 flex items-center justify-center h-9 ${collapsed ? 'w-9' : ''} rounded-full transition-all active:scale-90 ${soundEnabled ? 'bg-[#3F634A]/10 text-[#3F634A] border border-[#3F634A]/20' : 'bg-[#78686C]/10 text-[#78686C] border border-[#78686C]/20'}`}
-              title={soundEnabled ? 'Silenciar' : 'Activar sonido'}
-              data-testid="sidebar-sound-toggle"
-            >
-              {soundEnabled ? <Volume2 className="h-[16px] w-[16px]" /> : <VolumeX className="h-[16px] w-[16px]" />}
-            </button>
-            <button
-              onClick={handleLogout}
-              className={`flex-1 flex items-center justify-center h-9 ${collapsed ? 'w-9' : ''} rounded-full bg-[#501122]/5 hover:bg-[#501122]/10 text-[#501122] transition-all active:scale-90`}
-              title="Cerrar sesión"
-              data-testid="sidebar-logout"
-            >
-              <LogOut className="h-[16px] w-[16px]" />
-            </button>
-          </div>
-        </div>
+        <div className="w-7 h-px bg-[#501122]/12 mt-3" />
       </div>
 
-      {/* Modal/Popover de Notificaciones Pago Móvil - sólo para admin y vendedor/operador */}
+      {/* 2. Íconos de navegación + Pago Móvil */}
+      <nav className="flex-1 min-h-0 overflow-y-auto w-full flex flex-col items-center gap-1.5 py-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+        {items.map((n) => (
+          <button
+            key={n.id}
+            type="button"
+            onClick={() => onSelect(n.id)}
+            data-testid={`${testIdPrefix}-${n.id}`}
+            title={n.label}
+            aria-label={n.label}
+            className={`flex items-center justify-center w-10 h-10 rounded-xl transition-all duration-200 shrink-0
+              ${activeId === n.id
+                ? 'bg-[#501122] text-white shadow-sm'
+                : 'text-[#78686C] hover:bg-[#F3EBE0] hover:text-[#501122]'}`}
+          >
+            <n.icon className="h-[18px] w-[18px] shrink-0" />
+          </button>
+        ))}
+
+        {isPaymentRole && (
+          <>
+            <div className="w-7 h-px bg-[#501122]/12 my-1 shrink-0" />
+            <button
+              ref={pagoMovilBtnRef}
+              type="button"
+              onClick={() => setPagoMovilOpen((prev) => !prev)}
+              data-testid="sidebar-pagomovil-btn"
+              title={unverifiedCount > 0 ? 'Pago Móvil · Hay pagos pendientes por verificar' : 'Pago Móvil'}
+              className="relative flex flex-col items-center justify-center w-full py-1.5 px-0.5 rounded-xl text-[#501122] hover:bg-[#F3EBE0] transition-all duration-200 active:scale-95 shrink-0"
+            >
+              <div className="relative flex items-center justify-center">
+                <Smartphone className="h-[18px] w-[18px] text-[#501122]" />
+                {unverifiedCount > 0 && (
+                  <span
+                    className="absolute -top-0.5 -right-1 w-2.5 h-2.5 rounded-full bg-[#E53935] ring-2 ring-white"
+                    aria-label="Hay pagos móviles pendientes por verificar"
+                    data-testid="sidebar-pagomovil-dot"
+                  />
+                )}
+              </div>
+              <span className="text-[8.5px] font-bold leading-tight text-[#501122]/80 mt-0.5 text-center whitespace-nowrap">
+                Pago Móvil
+              </span>
+            </button>
+          </>
+        )}
+      </nav>
+
+      {/* 3. Bloque inferior fijo: Pantalla completa -> Tasa BCV -> Foto de perfil -> Salir */}
+      <div className="mt-auto pt-2.5 border-t border-[#501122]/10 w-full flex flex-col items-center gap-2 shrink-0">
+        {/* Pantalla completa / voltear pantalla en tablets */}
+        <button
+          type="button"
+          onClick={toggleOrientation}
+          className="w-10 h-10 flex items-center justify-center rounded-xl text-[#78686C] hover:text-[#501122] hover:bg-[#F3EBE0] transition-all active:scale-90"
+          title={isFullscreen ? 'Salir de pantalla completa / Girar pantalla' : 'Pantalla completa / Girar pantalla (tablets)'}
+          aria-label="Pantalla completa y girar pantalla"
+          data-testid="sidebar-orientation-toggle"
+        >
+          {isFullscreen ? (
+            <Minimize2 className="h-[17px] w-[17px]" />
+          ) : (
+            <Maximize2 className="h-[17px] w-[17px]" />
+          )}
+        </button>
+
+        {/* Tasa BCV */}
+        {showBcv && rate !== null && (
+          <button
+            type="button"
+            onClick={refreshRate}
+            disabled={refreshing}
+            className="w-full py-1.5 px-1 flex flex-col items-center justify-center bg-[#501122]/[0.04] hover:bg-[#501122]/10 border border-[#501122]/15 rounded-2xl transition-all active:scale-95 disabled:opacity-60"
+            title={`Tasa BCV: ${rate.toFixed(2)} Bs (Haz clic para actualizar)`}
+            data-testid="sidebar-bcv-rate"
+          >
+            {refreshing ? (
+              <Loader2 className="h-3.5 w-3.5 text-[#501122] animate-spin my-1" />
+            ) : (
+              <>
+                <span className="text-[8px] font-bold uppercase tracking-wider text-[#78686C] leading-none">
+                  BCV
+                </span>
+                <span className="text-[10.5px] font-extrabold text-[#501122] tabular-nums leading-tight mt-0.5">
+                  {Number(rate).toFixed(2)}
+                </span>
+              </>
+            )}
+          </button>
+        )}
+
+        {/* Foto del perfil */}
+        <div
+          className="rounded-full ring-2 ring-[#501122]/15 p-0.5 shrink-0"
+          title={`${user?.name || 'Usuario'} · ${roleLabels[user?.role] || user?.role || ''}`}
+        >
+          <Avatar src={user?.photo_data_url} name={user?.name} size={34} testId="sidebar-user-avatar" />
+        </div>
+
+        {/* Botón de salir */}
+        <button
+          type="button"
+          onClick={handleLogout}
+          className="w-10 h-10 flex items-center justify-center rounded-xl text-[#78686C] hover:text-[#501122] hover:bg-[#501122]/8 transition-all active:scale-90"
+          title="Cerrar sesión"
+          aria-label="Cerrar sesión"
+          data-testid="sidebar-logout"
+        >
+          <LogOut className="h-[18px] w-[18px]" />
+        </button>
+      </div>
+
+      {/* Modal/Popover de Notificaciones Pago Móvil */}
       {isPaymentRole && (
         <PagoMovilModal
           isOpen={pagoMovilOpen}

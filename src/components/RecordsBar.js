@@ -1,30 +1,100 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
-import { Trophy } from 'lucide-react';
 import confetti from 'canvas-confetti';
 import api, { formatUSD } from '@/lib/api';
 import { getLocalCache, setLocalCache } from '@/lib/cache';
 import { useAuth } from '@/contexts/AuthContext';
 
-const fireConfetti = (color) => {
+const fireConfetti = () => {
   const end = Date.now() + 2000;
-  const colors = color === 'blue'
-    ? ['#3b82f6', '#60a5fa', '#1d4ed8', '#bfdbfe']
-    : ['#a855f7', '#c084fc', '#7e22ce', '#e9d5ff'];
+  const colors = ['#16a34a', '#22c55e', '#4ade80', '#bbf7d0'];
   (function frame() {
-    confetti({ particleCount: 5, angle: 60, spread: 70, origin: { x: 0, y: 0.7 }, colors });
-    confetti({ particleCount: 5, angle: 120, spread: 70, origin: { x: 1, y: 0.7 }, colors });
+    confetti({ particleCount: 5, angle: 60, spread: 70, origin: { x: 0, y: 0.92 }, colors });
+    confetti({ particleCount: 5, angle: 120, spread: 70, origin: { x: 1, y: 0.92 }, colors });
     if (Date.now() < end) requestAnimationFrame(frame);
   })();
 };
 
-export default function RecordsBar({ collapsed = false }) {
+function getStageStyles(pct, broken) {
+  if (broken || pct > 75) {
+    return {
+      barClass: 'bg-gradient-to-r from-[#15803D] to-[#22C55E]',
+      pinBg: '#16A34A',
+      recordTextClass: broken ? 'text-[#15803D] font-extrabold' : 'text-[#501122]/85',
+    };
+  }
+  if (pct > 50) {
+    return {
+      barClass: 'bg-gradient-to-r from-[#1D4ED8] to-[#3B82F6]',
+      pinBg: '#2563EB',
+      recordTextClass: 'text-[#501122]/85',
+    };
+  }
+  return {
+    barClass: 'bg-gradient-to-r from-[#501122] to-[#7A1D35]',
+    pinBg: '#501122',
+    recordTextClass: 'text-[#501122]/85',
+  };
+}
+
+function LocationPinMarker({ pct, revenue, pinBg, broken, elevated = false, stemToLowerBar = false, title }) {
+  const clampedPct = Math.min(100, Math.max(0, Number.isFinite(pct) ? pct : 0));
+  const extraLiftPx = elevated ? 25 : 0;
+
+  return (
+    <div
+      className="pointer-events-none absolute bottom-[17.5px] -translate-x-1/2 z-30 flex flex-col items-center transition-[left] duration-700 ease-out"
+      style={{ left: `clamp(22px, ${clampedPct}%, calc(100% - 22px))` }}
+      title={title}
+    >
+      {/* Burbuja centrada exactamente encima del puntero */}
+      <div
+        className={`flex flex-col items-center ${broken ? 'animate-record-pulse' : ''}`}
+      >
+        <div
+          className="px-2 py-[2.5px] rounded-full text-[10px] font-extrabold tabular-nums text-white leading-none whitespace-nowrap shadow-[0_2px_6px_rgba(0,0,0,0.22)] ring-1 ring-white/85 transition-colors duration-500"
+          style={{ backgroundColor: pinBg }}
+        >
+          {formatUSD(revenue)}
+        </div>
+
+        {/* Puntero triangular centrado exactamente debajo de la burbuja y justo sobre el borde de la barra */}
+        <span
+          aria-hidden="true"
+          className="w-0 h-0 -mt-[0.5px] border-l-[4.5px] border-r-[4.5px] border-t-[6px] border-l-transparent border-r-transparent transition-[border-top-color] duration-500"
+          style={{ borderTopColor: pinBg }}
+        />
+
+        {/* Tallo vertical fino solo si se eleva para no tapar el otro pin */}
+        {extraLiftPx > 0 && (
+          <span
+            aria-hidden="true"
+            className="w-[1.5px] rounded-full opacity-90 transition-colors duration-500"
+            style={{ height: `${extraLiftPx}px`, backgroundColor: pinBg }}
+          />
+        )}
+      </div>
+
+      {/* Línea guía sutil hacia la barra inferior cuando corresponde al récord mensual */}
+      {stemToLowerBar && (
+        <span
+          aria-hidden="true"
+          className="absolute top-full left-1/2 -translate-x-1/2 w-[1.5px] h-[9.5px] opacity-80 pointer-events-none"
+          style={{ backgroundColor: pinBg }}
+        />
+      )}
+    </div>
+  );
+}
+
+export default function RecordsBar() {
   const { user } = useAuth();
   const isAdmin = user?.role === 'admin';
-  const [data, setData] = useState(null);
-  // Track previous broken state so we trigger the confetti ONLY on the transition.
+  const [data, setData] = useState(() => (isAdmin ? getLocalCache('dashboard_records') : null));
+
   const lastDailyBrokenRef = useRef(false);
   const lastMonthlyBrokenRef = useRef(false);
   const initializedRef = useRef(false);
+  const debounceRef = useRef(null);
 
   const applyRecordsData = useCallback((d) => {
     if (d && typeof d === 'object' && d.today && d.month) {
@@ -34,8 +104,8 @@ export default function RecordsBar({ collapsed = false }) {
         lastMonthlyBrokenRef.current = Boolean(d.month?.broken);
         initializedRef.current = true;
       } else {
-        if (d.today?.broken && !lastDailyBrokenRef.current) fireConfetti('blue');
-        if (d.month?.broken && !lastMonthlyBrokenRef.current) fireConfetti('purple');
+        if (d.today?.broken && !lastDailyBrokenRef.current) fireConfetti();
+        if (d.month?.broken && !lastMonthlyBrokenRef.current) fireConfetti();
         lastDailyBrokenRef.current = Boolean(d.today?.broken);
         lastMonthlyBrokenRef.current = Boolean(d.month?.broken);
       }
@@ -45,55 +115,69 @@ export default function RecordsBar({ collapsed = false }) {
 
   const load = useCallback(async () => {
     if (!isAdmin) return;
-    const cRec = getLocalCache('dashboard_records');
-    if (cRec && typeof cRec === 'object' && cRec.today && cRec.month) {
-      setData((prev) => prev || cRec);
-    }
-
     try {
       const r = await api.get('/dashboard/records');
       applyRecordsData(r.data);
-    } catch { /* keep last data */ }
+    } catch { /* conservar último dato */ }
   }, [applyRecordsData, isAdmin]);
 
+  // Hidratación por caché + bootstrap + SSE (sin polling)
   useEffect(() => {
     if (!isAdmin) return;
     const cRec = getLocalCache('dashboard_records');
     if (cRec && typeof cRec === 'object' && cRec.today && cRec.month) {
-      setData(cRec);
+      applyRecordsData(cRec);
     }
+
+    let bootstrapReceived = false;
     const onBootstrap = (e) => {
       if (e.detail?.records) {
+        bootstrapReceived = true;
         applyRecordsData(e.detail.records);
       }
     };
+
+    const onOrdersChanged = (e) => {
+      const detail = e?.detail || {};
+      const action = detail.action;
+      const affectsRevenue =
+        action === 'create' ||
+        action === 'convert_quote' ||
+        action === 'delete' ||
+        action === 'update' ||
+        action === 'edit' ||
+        (action === 'status_change' &&
+          (detail.status === 'cancelado' ||
+            detail.previous_status === 'sin_pagar' ||
+            detail.previous_status === 'cancelado'));
+
+      if (!affectsRevenue) return;
+
+      if (debounceRef.current) clearTimeout(debounceRef.current);
+      debounceRef.current = setTimeout(() => {
+        load();
+      }, 1500);
+    };
+
     window.addEventListener('lubos:bootstrap-ready', onBootstrap);
-    return () => window.removeEventListener('lubos:bootstrap-ready', onBootstrap);
-  }, [applyRecordsData, isAdmin]);
+    window.addEventListener('lubos:orders-changed', onOrdersChanged);
 
-  // When expanding sidebar via arrow toggle button or prop change
-  const prevCollapsedRef = useRef(collapsed);
-  useEffect(() => {
-    if (prevCollapsedRef.current === true && collapsed === false) {
-      load();
-    }
-    prevCollapsedRef.current = collapsed;
-  }, [collapsed, load]);
-
-  useEffect(() => {
-    // Trigger update specifically when the user clicks the sidebar arrow to expand
-    const onToggle = (e) => {
-      if (e.detail === false) {
+    const fallbackTimer = setTimeout(() => {
+      if (!bootstrapReceived && !getLocalCache('dashboard_records')) {
         load();
       }
-    };
-    window.addEventListener('lubos:sidebar-toggle', onToggle);
+    }, 1200);
+
     return () => {
-      window.removeEventListener('lubos:sidebar-toggle', onToggle);
+      window.removeEventListener('lubos:bootstrap-ready', onBootstrap);
+      window.removeEventListener('lubos:orders-changed', onOrdersChanged);
+      clearTimeout(fallbackTimer);
+      if (debounceRef.current) clearTimeout(debounceRef.current);
     };
-  }, [load]);
+  }, [applyRecordsData, isAdmin, load]);
 
   if (!isAdmin || !data || !data.today || !data.month) return null;
+
   const today = data.today || { record: 0, revenue: 0, broken: false };
   const month = data.month || { record: 0, revenue: 0, broken: false, is_first_month: true };
 
@@ -102,117 +186,112 @@ export default function RecordsBar({ collapsed = false }) {
   const monthRecord = Number(month.record) || 0;
   const monthRevenue = Number(month.revenue) || 0;
 
-  const dailyPct = todayRecord > 0 ? Math.min(100, (todayRevenue / todayRecord) * 100) : 100;
-  const monthlyPct = month.is_first_month ? 100 : (monthRecord > 0 ? Math.min(100, (monthRevenue / monthRecord) * 100) : 100);
+  const dailyPct = todayRecord > 0 ? Math.min(100, (todayRevenue / todayRecord) * 100) : (todayRevenue > 0 ? 100 : 0);
+  const monthlyPct = month.is_first_month
+    ? 100
+    : monthRecord > 0
+      ? Math.min(100, (monthRevenue / monthRecord) * 100)
+      : (monthRevenue > 0 ? 100 : 0);
   const dailyBroken = Boolean(today.broken);
   const monthlyBroken = Boolean(month.broken);
 
-  const todayTooltip = `Hoy: ${formatUSD(todayRevenue)} / ${todayRecord > 0 ? formatUSD(todayRecord) : '--'} (${Math.round(dailyPct)}%)`;
-  const monthTooltip = `Mes: ${formatUSD(monthRevenue)} / ${month.is_first_month ? 'definiendo' : formatUSD(monthRecord)} (${Math.round(monthlyPct)}%)`;
+  const dailyStyles = getStageStyles(dailyPct, dailyBroken);
+  const monthlyStyles = getStageStyles(monthlyPct, monthlyBroken);
 
-  // Collapsed Sidebar View: Sleek Vertical Bars
-  if (collapsed) {
-    return (
-      <div
-        className="w-full flex flex-col items-center gap-1 py-2 px-1 bg-[#501122]/[0.03] hover:bg-[#501122]/[0.07] rounded-2xl border border-[#501122]/15 shadow-2xs transition-all cursor-default"
-        data-testid="records-bar-collapsed"
-        title={`${todayTooltip}\n${monthTooltip}`}
-      >
-        <div className="flex items-center justify-center text-[#501122]">
-          <Trophy className="h-3.5 w-3.5 text-[#C27A29] shrink-0" />
-        </div>
+  const dailyRecordLabel = todayRecord > 0 ? formatUSD(todayRecord) : '--';
+  const monthlyRecordLabel = month.is_first_month ? '---' : monthRecord > 0 ? formatUSD(monthRecord) : '--';
 
-        {/* Taller Vertical Progress Bars Side-by-Side */}
-        <div className="flex items-end justify-center gap-1.5 h-32 my-0.5">
-          {/* Hoy Vertical Bar */}
-          <div className="flex flex-col items-center gap-1 h-full w-3" title={todayTooltip}>
-            <div className="relative w-2.5 flex-1 bg-amber-100/80 rounded-full overflow-hidden flex flex-col justify-end p-0.5 border border-amber-200/60 shadow-inner">
-              <div
-                className={`w-full rounded-full transition-[height] duration-500 ${
-                  dailyBroken
-                    ? 'bg-gradient-to-t from-amber-500 to-amber-300 animate-pulse shadow-[0_0_8px_rgba(217,138,50,0.9)]'
-                    : 'bg-gradient-to-t from-[#C27A29] to-amber-400'
-                }`}
-                style={{ height: `${dailyPct}%` }}
-              />
-            </div>
-            <span className="text-[9px] font-black text-[#C27A29] leading-none uppercase">H</span>
-          </div>
+  const dailyTooltip = `Récord diario: ${formatUSD(todayRevenue)} / ${dailyRecordLabel} (${Math.round(dailyPct)}%)`;
+  const monthlyTooltip = `Récord mensual: ${formatUSD(monthRevenue)} / ${monthlyRecordLabel} (${Math.round(monthlyPct)}%)`;
 
-          {/* Mes Vertical Bar */}
-          <div className="flex flex-col items-center gap-1 h-full w-3" title={monthTooltip}>
-            <div className="relative w-2.5 flex-1 bg-[#501122]/10 rounded-full overflow-hidden flex flex-col justify-end p-0.5 border border-[#501122]/20 shadow-inner">
-              <div
-                className={`w-full rounded-full transition-[height] duration-500 ${
-                  monthlyBroken
-                    ? 'bg-gradient-to-t from-[#501122] to-[#902244] animate-pulse shadow-[0_0_8px_rgba(80,17,34,0.9)]'
-                    : 'bg-gradient-to-t from-[#501122] to-[#701C33]'
-                }`}
-                style={{ height: `${monthlyPct}%` }}
-              />
-            </div>
-            <span className="text-[9px] font-black text-[#501122] leading-none uppercase">M</span>
-          </div>
-        </div>
-      </div>
-    );
-  }
+  // Si ambos marcadores están cerca horizontalmente, eleva el diario para evitar superposición
+  const pinsAreClose = Math.abs(dailyPct - monthlyPct) < 11;
 
-  // Expanded Sidebar View: Clean, minimal & compact card for Sales Records
   return (
-    <div className="w-full flex flex-col gap-2 p-2.5 rounded-2xl bg-[#501122]/[0.03] border border-[#501122]/10" data-testid="records-bar">
-      <div className="flex items-center justify-between text-xs font-bold text-[#501122]">
-        <span className="flex items-center gap-1.5">
-          <Trophy className="h-3.5 w-3.5 text-[#C27A29]" />
-          Récords de Ventas
-        </span>
-      </div>
-
-      {/* Hoy */}
-      <div className="space-y-1" data-testid="record-daily">
-        <div className="flex items-center justify-between text-[11px]">
-          <span className="font-semibold text-[#501122] flex items-center gap-1">
-            Hoy
-            {dailyBroken && (
-              <span className="text-[9px] font-bold text-amber-600">🏆</span>
-            )}
-          </span>
-          <span className="font-bold text-[#1F1517] tabular-nums">
-            {formatUSD(todayRevenue)}
-            <span className="text-[10px] text-[#78686C] font-normal"> / {todayRecord > 0 ? formatUSD(todayRecord) : '--'}</span>
-          </span>
-        </div>
-        <div className="w-full h-1.5 bg-[#501122]/10 rounded-full overflow-hidden">
-          <div
-            className={`h-full rounded-full transition-all duration-500 ${
-              dailyBroken ? 'bg-amber-500 animate-pulse' : 'bg-[#C27A29]'
-            }`}
-            style={{ width: `${dailyPct}%` }}
+    <div
+      className="fixed bottom-0 left-0 md:left-16 right-0 z-30 pointer-events-none select-none"
+      data-testid="records-bar"
+    >
+      <div className="flex items-end w-full">
+        {/* Bloque de las 2 barras pegadas abajo + pines de ubicación exactamente encima del borde de avance */}
+        <div className="relative flex-1 min-w-0">
+          {/* Pin Diario (exactamente sobre el borde superior donde va la barra diaria) */}
+          <LocationPinMarker
+            pct={dailyPct}
+            revenue={todayRevenue}
+            pinBg={dailyStyles.pinBg}
+            broken={dailyBroken}
+            elevated={pinsAreClose}
+            stemToLowerBar={false}
+            title={dailyTooltip}
           />
-        </div>
-      </div>
-
-      {/* Mes */}
-      <div className="space-y-1" data-testid="record-monthly">
-        <div className="flex items-center justify-between text-[11px]">
-          <span className="font-semibold text-[#501122] flex items-center gap-1">
-            Mes
-            {monthlyBroken && (
-              <span className="text-[9px] font-bold text-purple-600">🏆</span>
-            )}
-          </span>
-          <span className="font-bold text-[#1F1517] tabular-nums">
-            {formatUSD(monthRevenue)}
-            <span className="text-[10px] text-[#78686C] font-normal"> / {month.is_first_month ? '---' : formatUSD(monthRecord)}</span>
-          </span>
-        </div>
-        <div className="w-full h-1.5 bg-[#501122]/10 rounded-full overflow-hidden">
-          <div
-            className={`h-full rounded-full transition-all duration-500 ${
-              monthlyBroken ? 'bg-[#501122] animate-pulse' : 'bg-[#501122]/80'
-            }`}
-            style={{ width: `${monthlyPct}%` }}
+          {/* Pin Mensual (exactamente sobre el borde de avance con guía fina hacia la barra mensual) */}
+          <LocationPinMarker
+            pct={monthlyPct}
+            revenue={monthRevenue}
+            pinBg={monthlyStyles.pinBg}
+            broken={monthlyBroken}
+            elevated={false}
+            stemToLowerBar={true}
+            title={monthlyTooltip}
           />
+
+          {/* Dos barras un poco más gruesas (8px c/u) pegadas juntas al borde inferior */}
+          <div className="pointer-events-auto flex flex-col gap-[1.5px] w-full bg-white/90 shadow-[0_-1px_8px_rgba(80,17,34,0.08)]">
+            {/* Barra superior: Récord diario */}
+            <div
+              className="relative w-full h-[8px] bg-[#501122]/12 overflow-hidden"
+              data-testid="record-daily"
+              title={dailyTooltip}
+            >
+              <div
+                className={`h-full transition-[width,background-color] duration-700 ease-out ${dailyStyles.barClass} ${
+                  dailyBroken ? 'animate-record-pulse' : ''
+                }`}
+                style={{ width: `${dailyPct}%` }}
+              />
+              <span aria-hidden="true" className="pointer-events-none absolute top-0 bottom-0 left-[25%] w-[1.5px] -translate-x-1/2 bg-white/90 z-10" />
+              <span aria-hidden="true" className="pointer-events-none absolute top-0 bottom-0 left-[50%] w-[1.5px] -translate-x-1/2 bg-white/90 z-10" />
+              <span aria-hidden="true" className="pointer-events-none absolute top-0 bottom-0 left-[75%] w-[1.5px] -translate-x-1/2 bg-white/90 z-10" />
+            </div>
+
+            {/* Barra inferior: Récord mensual */}
+            <div
+              className="relative w-full h-[8px] bg-[#501122]/12 overflow-hidden"
+              data-testid="record-monthly"
+              title={monthlyTooltip}
+            >
+              <div
+                className={`h-full transition-[width,background-color] duration-700 ease-out ${monthlyStyles.barClass} ${
+                  monthlyBroken ? 'animate-record-pulse' : ''
+                }`}
+                style={{ width: `${monthlyPct}%` }}
+              />
+              <span aria-hidden="true" className="pointer-events-none absolute top-0 bottom-0 left-[25%] w-[1.5px] -translate-x-1/2 bg-white/90 z-10" />
+              <span aria-hidden="true" className="pointer-events-none absolute top-0 bottom-0 left-[50%] w-[1.5px] -translate-x-1/2 bg-white/90 z-10" />
+              <span aria-hidden="true" className="pointer-events-none absolute top-0 bottom-0 left-[75%] w-[1.5px] -translate-x-1/2 bg-white/90 z-10" />
+            </div>
+          </div>
+        </div>
+
+        {/* Al final a la derecha: montos limpios de los récords actuales alineados con cada barra */}
+        <div className="pointer-events-auto shrink-0 flex flex-col justify-center items-end gap-[1.5px] bg-[#FBF7F0]/92 backdrop-blur-xs pl-2 pr-2.5 h-[17.5px]">
+          <span
+            className={`text-[9.5px] font-bold tabular-nums leading-[8px] whitespace-nowrap transition-colors duration-500 ${dailyStyles.recordTextClass} ${
+              dailyBroken ? 'animate-record-pulse' : ''
+            }`}
+            title={dailyTooltip}
+          >
+            {dailyRecordLabel}
+          </span>
+          <span
+            className={`text-[9.5px] font-bold tabular-nums leading-[8px] whitespace-nowrap transition-colors duration-500 ${monthlyStyles.recordTextClass} ${
+              monthlyBroken ? 'animate-record-pulse' : ''
+            }`}
+            title={monthlyTooltip}
+          >
+            {monthlyRecordLabel}
+          </span>
         </div>
       </div>
     </div>

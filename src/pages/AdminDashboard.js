@@ -2231,7 +2231,7 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
   };
 
   return (
-    <div className={`pb-24 md:pb-6 transition-[padding] duration-200 ${sidebarCollapsed ? 'md:pl-[4.5rem]' : 'md:pl-[15rem]'}`}>
+    <div className="pb-20 md:pb-6 md:pl-[4.5rem]">
       <Sidebar items={navItems} activeId={activeSection} onSelect={setActiveSection} testIdPrefix="admin-tab" />
       <div className="min-w-0 space-y-5">
 
@@ -5126,7 +5126,7 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
           </div>{/* /pedidos left */}
 
           {/* RIGHT: mapa fijo a la derecha viewport-height, con handle izq para redimensionar horizontal */}
-          <aside className="order-1 xl:order-2 xl:sticky xl:top-4 h-[380px] sm:h-[440px] md:h-[480px] xl:h-[calc(100vh-2rem)] relative" data-testid="admin-pedidos-map-aside">
+          <aside className={`order-1 xl:order-2 xl:sticky xl:top-4 h-[380px] sm:h-[440px] md:h-[480px] ${isAdmin ? 'xl:h-[calc(100vh-3.25rem)]' : 'xl:h-[calc(100vh-2rem)]'} relative`} data-testid="admin-pedidos-map-aside">
             {/* Left-edge drag handle for horizontal resize (hidden on mobile) */}
             <div
               className="hidden xl:flex absolute -left-1 top-0 bottom-0 w-3 items-center justify-center cursor-ew-resize z-20 group"
@@ -6482,7 +6482,7 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
       </div>{/* /content col */}
 
       {/* Mobile Bottom Nav - kept here to remain on screen when scrolling, sidebar covers desktop */}
-      <div className="fixed bottom-4 left-4 right-4 md:hidden bg-white/90 backdrop-blur-xl border border-[#501122]/10 shadow-xl rounded-[2rem] flex justify-around p-2 z-50">
+      <div className={`fixed ${isAdmin ? 'bottom-8' : 'bottom-4'} left-4 right-4 md:hidden bg-white/90 backdrop-blur-xl border border-[#501122]/10 shadow-xl rounded-[2rem] flex justify-around p-2 z-40`}>
         {navItems.map(n => (
           <button key={n.id} onClick={() => setActiveSection(n.id)} data-testid={`admin-mobile-tab-${n.id}`}
             className={`flex flex-col items-center gap-0.5 py-1.5 px-2 rounded-2xl transition-all duration-300 ${activeSection === n.id ? 'text-[#501122] bg-[#501122]/5' : 'text-[#78686C]'}`}>
