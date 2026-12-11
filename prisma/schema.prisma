@@ -1,3 +1,14 @@
+// ============================================================================
+// BASE DE DATOS COMPARTIDA EN SUPABASE (PostgreSQL vía Session Pooler IPv4)
+// Esta BD es compartida con "Lubos Chats" (tablas externas: users, contacts,
+// conversations, messages, contact_notes, app_config).
+//
+// ⚠️ NUNCA ejecutar `npx prisma db push` ni `npx prisma migrate reset` aquí,
+//    porque Prisma intentaría eliminar tablas externas que no están en este archivo.
+// ✅ Para crear/actualizar tablas de Gestión de forma 100% aditiva y segura,
+//    usa siempre: `npm run prisma:migrate` (ejecuta prisma/safe-sync.ts).
+// ============================================================================
+
 generator client {
   provider = "prisma-client-js"
 }

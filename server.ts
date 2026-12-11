@@ -21,6 +21,9 @@ import {
   recordOrderEnCaminoTimestamp,
   clearOrderEnCaminoTimestamp,
   extractEnCaminoAtMs,
+  GESTION_TABLES,
+  EXTERNAL_LUBOS_CHATS_TABLES,
+  inspectDatabaseConnectionConfig,
   type User,
   type Customer,
   type Flavor,
@@ -12837,33 +12840,9 @@ app.get('/api/admin/backup-full', async (req: Request, res: Response) => {
       // ignore URL parse error
     }
 
-    // Preferred table order to respect foreign key dependencies on restore
-    const preferredOrder = [
-      'User',
-      'Customer',
-      'Flavor',
-      'StockMovement',
-      'Order',
-      'OrderItem',
-      'Notification',
-      'DeliveryZone',
-      'AppSettings',
-      'WidgetSettings',
-      'PushSubscription',
-      'FinancialAccount',
-      'FinancialSupplier',
-      'FinancialMovement',
-      'InventoryItem',
-      'InventoryDeductionRule',
-      'InventoryMovement',
-      'Recipe',
-      'RecipeIngredient',
-      'ProductionFormula',
-      'PagoMovilNotification',
-      'DailyProduction',
-      'DailySalesClose',
-    ];
-
+    // Whitelist estricta: solo las 23 tablas propias de Lubos Gestión.
+    // Las tablas externas de Lubos Chats (users, contacts, conversations, messages,
+    // contact_notes, app_config) se ignoran y respetan por completo.
     const tableRowsResult: Array<{ table_name: string }> = await prisma.$queryRawUnsafe(`
       SELECT table_name
       FROM information_schema.tables
@@ -12874,10 +12853,10 @@ app.get('/api/admin/backup-full', async (req: Request, res: Response) => {
     `);
 
     const discoveredTables = tableRowsResult.map((r) => r.table_name);
-    const orderedTables = [
-      ...preferredOrder.filter((t) => discoveredTables.includes(t)),
-      ...discoveredTables.filter((t) => !preferredOrder.includes(t)),
-    ];
+    const orderedTables: string[] = GESTION_TABLES.filter((t) => discoveredTables.includes(t));
+    const externalChatsDetected = EXTERNAL_LUBOS_CHATS_TABLES.filter((t) =>
+      discoveredTables.includes(t)
+    );
 
     if (metaOnly) {
       const counts: Record<string, number> = {};
@@ -12888,20 +12867,28 @@ app.get('/api/admin/backup-full', async (req: Request, res: Response) => {
         counts[tbl] = cntRes[0]?.cnt ?? 0;
       }
       res.json({
-        db_location: dbLocationInfo,
+        db_location: {
+          ...dbLocationInfo,
+          pooler: inspectDatabaseConnectionConfig(),
+        },
         tables: orderedTables,
+        ignored_external_tables: externalChatsDetected,
         row_counts: counts,
       });
       return;
     }
 
-    // Fetch column data types so SQL generator casts JSON/JSONB columns properly
+    // Fetch column data types ONLY for Lubos Gestión tables (parameterized)
     const colTypesResult: Array<{ table_name: string; column_name: string; data_type: string }> =
-      await prisma.$queryRawUnsafe(`
-        SELECT table_name, column_name, data_type
-        FROM information_schema.columns
-        WHERE table_schema = 'public';
-      `);
+      orderedTables.length > 0
+        ? await prisma.$queryRawUnsafe(
+            `SELECT table_name, column_name, data_type
+             FROM information_schema.columns
+             WHERE table_schema = 'public'
+               AND table_name = ANY($1::text[]);`,
+            orderedTables
+          )
+        : [];
     const colTypeMap = new Map<string, string>();
     for (const c of colTypesResult) {
       colTypeMap.set(`${c.table_name}.${c.column_name}`, c.data_type);
@@ -12931,9 +12918,9 @@ app.get('/api/admin/backup-full', async (req: Request, res: Response) => {
       const sqlLines: string[] = [];
       sqlLines.push(`-- ============================================================================`);
       sqlLines.push(`-- LUBOS TIRAMISU - RESPALDO COMPLETO POSTGRESQL (${new Date().toISOString()})`);
-      sqlLines.push(`-- Tablas incluidas: ${orderedTables.join(', ')}`);
-      sqlLines.push(`-- Instrucción de restauración:`);
-      sqlLines.push(`--   1. En el nuevo servidor ejecuta: npx prisma db push`);
+      sqlLines.push(`-- Tablas incluidas (solo Lubos Gestión): ${orderedTables.join(', ')}`);
+      sqlLines.push(`-- Instrucción de restauración (100% aditiva, sin tocar Lubos Chats):`);
+      sqlLines.push(`--   1. En el nuevo servidor ejecuta: npm run prisma:migrate`);
       sqlLines.push(`--   2. Luego importa este archivo: psql "$DATABASE_URL" -f lubos-backup-full-${dateStamp}.sql`);
       sqlLines.push(`-- ============================================================================`);
       sqlLines.push(`BEGIN;`);
@@ -13133,6 +13120,45 @@ app.post('/api/admin/migrate-images-to-supabase', requireRoles('admin'), async (
   }
 });
 
+// Verificación de solo lectura de conexión PostgreSQL / Supabase Pooler y aislamiento de tablas
+app.get('/api/admin/db-health', requireRoles('admin'), async (_req: Request, res: Response) => {
+  try {
+    const startMs = Date.now();
+    await prisma.$queryRawUnsafe('SELECT 1 AS ok');
+    const latencyMs = Date.now() - startMs;
+
+    const rows: Array<{ table_name: string }> = await prisma.$queryRawUnsafe(`
+      SELECT table_name
+      FROM information_schema.tables
+      WHERE table_schema = 'public' AND table_type = 'BASE TABLE'
+      ORDER BY table_name;
+    `);
+    const existing = new Set(rows.map((r) => r.table_name));
+
+    res.json({
+      connected: true,
+      latency_ms: latencyMs,
+      connection: inspectDatabaseConnectionConfig(),
+      gestion_tables: {
+        expected: GESTION_TABLES.length,
+        present: GESTION_TABLES.filter((t) => existing.has(t)),
+        missing: GESTION_TABLES.filter((t) => !existing.has(t)),
+      },
+      external_lubos_chats_tables: {
+        protected_and_ignored: EXTERNAL_LUBOS_CHATS_TABLES,
+        detected_untouched: EXTERNAL_LUBOS_CHATS_TABLES.filter((t) => existing.has(t)),
+      },
+    });
+  } catch (err: any) {
+    console.error('Error checking DB health:', err);
+    res.status(500).json({
+      connected: false,
+      connection: inspectDatabaseConnectionConfig(),
+      detail: 'No se pudo verificar la conexión a PostgreSQL',
+    });
+  }
+});
+
 async function startServer() {
   app.use('/sw.js', (_req, res, next) => {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
@@ -13217,6 +13243,24 @@ async function startServer() {
 
     // Run database initialization and schedule checks asynchronously in background after port 3000 is open
     (async () => {
+      try {
+        const dbConn = inspectDatabaseConnectionConfig();
+        const tblRows: Array<{ table_name: string }> = await prisma.$queryRawUnsafe(`
+          SELECT table_name
+          FROM information_schema.tables
+          WHERE table_schema = 'public' AND table_type = 'BASE TABLE'
+          ORDER BY table_name
+        `);
+        const existingSet = new Set(tblRows.map((r) => r.table_name));
+        const gestionCount = GESTION_TABLES.filter((t) => existingSet.has(t)).length;
+        const chatsDetected = EXTERNAL_LUBOS_CHATS_TABLES.filter((t) => existingSet.has(t));
+        console.log(
+          `✅ PostgreSQL (${dbConn.pooler_mode}, ${dbConn.host}:${dbConn.port}) · Gestión: ${gestionCount}/${GESTION_TABLES.length} tablas · Lubos Chats ignoradas: ${chatsDetected.length}`
+        );
+      } catch (err) {
+        console.warn('No se pudo verificar tablas en arranque PostgreSQL:', err);
+      }
+
       try {
         await Promise.all([
           ensureUserWhatsappAccessColumn(),

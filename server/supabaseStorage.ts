@@ -25,9 +25,13 @@ export function resolveSupabaseUrl(): string {
     return explicitUrl.replace(/\/+$/, '');
   }
   const dbUrl = (process.env.DATABASE_URL || '').trim();
-  const match = dbUrl.match(/db\.([a-z0-9-]+)\.supabase\.co/i);
-  if (match && match[1]) {
-    return `https://${match[1]}.supabase.co`;
+  const directMatch = dbUrl.match(/db\.([a-z0-9-]+)\.supabase\.co/i);
+  if (directMatch && directMatch[1]) {
+    return `https://${directMatch[1]}.supabase.co`;
+  }
+  const poolerMatch = dbUrl.match(/\/\/postgres\.([a-z0-9-]+):[^@]*@[^/]*\.pooler\.supabase\.com/i);
+  if (poolerMatch && poolerMatch[1]) {
+    return `https://${poolerMatch[1]}.supabase.co`;
   }
   return '';
 }

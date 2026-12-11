@@ -10,7 +10,8 @@
     "lint": "tsc --noEmit",
     "postinstall": "prisma generate",
     "prisma:generate": "prisma generate",
-    "prisma:migrate": "prisma db push",
+    "prisma:migrate": "tsx prisma/safe-sync.ts",
+    "prisma:check": "tsx prisma/safe-sync.ts --check",
     "prisma:seed": "tsx prisma/seed.ts"
   },
   "prisma": {

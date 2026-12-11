@@ -6,6 +6,134 @@ if (!process.env.DATABASE_URL) {
   process.env.DATABASE_URL = 'postgresql://postgres:password@localhost:5432/postgres';
 }
 
+/**
+ * Tablas propias de Lubos Gestión (PascalCase en esquema public).
+ * Toda sincronización, respaldo o inspección de esta app se limita estrictamente a estas 23 tablas.
+ */
+export const GESTION_TABLES = Object.freeze([
+  'User',
+  'Customer',
+  'Flavor',
+  'StockMovement',
+  'Order',
+  'OrderItem',
+  'Notification',
+  'DeliveryZone',
+  'AppSettings',
+  'WidgetSettings',
+  'PushSubscription',
+  'FinancialAccount',
+  'FinancialSupplier',
+  'FinancialMovement',
+  'InventoryItem',
+  'InventoryDeductionRule',
+  'InventoryMovement',
+  'Recipe',
+  'RecipeIngredient',
+  'ProductionFormula',
+  'PagoMovilNotification',
+  'DailyProduction',
+  'DailySalesClose',
+] as const);
+
+/**
+ * Tablas externas pertenecientes a Lubos Chats en la misma base de datos Supabase.
+ * NUNCA deben ser modificadas, borradas, truncadas ni exportadas por esta aplicación.
+ */
+export const EXTERNAL_LUBOS_CHATS_TABLES = Object.freeze([
+  'users',
+  'contacts',
+  'conversations',
+  'messages',
+  'contact_notes',
+  'app_config',
+] as const);
+
+/**
+ * Normaliza DATABASE_URL para operar limpio con Supabase Session Pooler IPv4 (*.pooler.supabase.com:5432)
+ * o Transaction Pooler (:6543) sin agotar conexiones compartidas con Lubos Chats.
+ */
+export function normalizeDatabaseUrlForPooler(rawUrl: string): string {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed) return trimmed;
+  try {
+    const parsed = new URL(trimmed);
+    const host = (parsed.hostname || '').toLowerCase();
+    const isSupabasePooler = host.endsWith('.pooler.supabase.com');
+    const isSupabaseDirect = host.endsWith('.supabase.co');
+
+    if (isSupabasePooler || isSupabaseDirect) {
+      if (!parsed.searchParams.has('sslmode')) {
+        parsed.searchParams.set('sslmode', 'require');
+      }
+    }
+
+    if (isSupabasePooler) {
+      // Puerto 6543 = Transaction Pooler (requiere pgbouncer=true para evitar choque de prepared statements)
+      // Puerto 5432 = Session Pooler IPv4 (soporta sesiones completas y prepared statements nativos)
+      if (parsed.port === '6543' && !parsed.searchParams.has('pgbouncer')) {
+        parsed.searchParams.set('pgbouncer', 'true');
+      }
+      // Limitar pool de Prisma por defecto a 5 conexiones para convivir sin saturar el pool compartido con Lubos Chats
+      if (!parsed.searchParams.has('connection_limit')) {
+        parsed.searchParams.set('connection_limit', '5');
+      }
+      if (!parsed.searchParams.has('pool_timeout')) {
+        parsed.searchParams.set('pool_timeout', '20');
+      }
+    }
+
+    return parsed.toString();
+  } catch {
+    return trimmed;
+  }
+}
+
+export function inspectDatabaseConnectionConfig(rawUrl: string = process.env.DATABASE_URL || '') {
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname || parsed.searchParams.get('host') || 'localhost';
+    const port = parsed.port || '5432';
+    const lowerHost = host.toLowerCase();
+    const isSupabasePooler = lowerHost.endsWith('.pooler.supabase.com');
+    const isSupabaseDirect = lowerHost.endsWith('.supabase.co');
+    const poolerMode = isSupabasePooler
+      ? port === '6543'
+        ? 'supabase_transaction_pooler_ipv4'
+        : 'supabase_session_pooler_ipv4'
+      : isSupabaseDirect
+      ? 'supabase_direct'
+      : 'postgres_standard';
+
+    return {
+      host,
+      port,
+      database: (parsed.pathname || '').replace(/^\//, '') || 'postgres',
+      is_supabase_pooler: isSupabasePooler,
+      pooler_mode: poolerMode,
+      sslmode: parsed.searchParams.get('sslmode') || (isSupabasePooler || isSupabaseDirect ? 'require' : 'default'),
+      pgbouncer: parsed.searchParams.get('pgbouncer') === 'true',
+      connection_limit: parsed.searchParams.get('connection_limit') || 'default',
+    };
+  } catch {
+    return {
+      host: 'unknown',
+      port: '5432',
+      database: 'unknown',
+      is_supabase_pooler: false,
+      pooler_mode: 'unknown',
+      sslmode: 'unknown',
+      pgbouncer: false,
+      connection_limit: 'default',
+    };
+  }
+}
+
+const normalizedDbUrl = normalizeDatabaseUrlForPooler(process.env.DATABASE_URL);
+if (normalizedDbUrl && normalizedDbUrl !== process.env.DATABASE_URL) {
+  process.env.DATABASE_URL = normalizedDbUrl;
+}
+
 const seedHashCache = new Map<string, string>();
 function hashPassword(password: string): string {
   const cached = seedHashCache.get(password);
@@ -15,7 +143,13 @@ function hashPassword(password: string): string {
   return h;
 }
 
-const rawPrisma = new PrismaClient();
+const rawPrisma = new PrismaClient({
+  datasources: {
+    db: {
+      url: process.env.DATABASE_URL,
+    },
+  },
+});
 
 // In-Memory Fallback Data Store (active if PostgreSQL is offline)
 const memoryStore: {
