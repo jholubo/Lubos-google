@@ -24,6 +24,7 @@ import {
   GESTION_TABLES,
   EXTERNAL_LUBOS_CHATS_TABLES,
   inspectDatabaseConnectionConfig,
+  shutdownDatabasePool,
   type User,
   type Customer,
   type Flavor,
@@ -13287,7 +13288,7 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`Server running on http://0.0.0.0:${PORT}`);
 
     // Run database initialization and schedule checks asynchronously in background after port 3000 is open
@@ -13304,7 +13305,7 @@ async function startServer() {
         const gestionCount = GESTION_TABLES.filter((t) => existingSet.has(t)).length;
         const chatsDetected = EXTERNAL_LUBOS_CHATS_TABLES.filter((t) => existingSet.has(t));
         console.log(
-          `✅ PostgreSQL (${dbConn.pooler_mode}, ${dbConn.host}:${dbConn.port}) · Gestión: ${gestionCount}/${GESTION_TABLES.length} tablas · Lubos Chats ignoradas: ${chatsDetected.length}`
+          `✅ PostgreSQL (${dbConn.pooler_mode}, ${dbConn.host}:${dbConn.port}, max=${dbConn.max_connections}, ssl=${dbConn.sslmode}) · Gestión: ${gestionCount}/${GESTION_TABLES.length} tablas · Lubos Chats ignoradas: ${chatsDetected.length}`
         );
       } catch (err) {
         console.warn('No se pudo verificar tablas en arranque PostgreSQL:', err);
@@ -13380,6 +13381,28 @@ async function startServer() {
         console.warn('Error en migración automática de imágenes a Supabase Storage:', err);
       }
     })();
+  });
+
+  let shuttingDown = false;
+  const handleShutdown = async (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[Shutdown] Recibido ${signal}, cerrando servidor y liberando pool PostgreSQL...`);
+    server.close(async () => {
+      await shutdownDatabasePool();
+      process.exit(0);
+    });
+    setTimeout(async () => {
+      await shutdownDatabasePool();
+      process.exit(0);
+    }, 5000).unref();
+  };
+
+  process.on('SIGTERM', () => {
+    void handleShutdown('SIGTERM');
+  });
+  process.on('SIGINT', () => {
+    void handleShutdown('SIGINT');
   });
 }
 

@@ -50,20 +50,37 @@ export const EXTERNAL_LUBOS_CHATS_TABLES = Object.freeze([
 ] as const);
 
 /**
+ * Límite máximo de conexiones activas hacia PostgreSQL y timeouts para liberación rápida
+ * de conexiones inactivas (convivencia segura con Lubos Chats en Supabase Session Pooler IPv4).
+ */
+export const MAX_PG_POOL_CONNECTIONS = 3;
+export const PG_POOL_TIMEOUT_SEC = 10;
+export const PG_CONNECT_TIMEOUT_SEC = 10;
+export const PG_SOCKET_TIMEOUT_SEC = 30;
+export const PG_IDLE_RELEASE_MS = 15000;
+
+/**
  * Normaliza DATABASE_URL para operar limpio con Supabase Session Pooler IPv4 (*.pooler.supabase.com:5432)
- * o Transaction Pooler (:6543) sin agotar conexiones compartidas con Lubos Chats.
+ * o Transaction Pooler (:6543) con sslmode=require, máximo 3 conexiones activas (connection_limit=3)
+ * y timeouts cortos para evitar conexiones colgadas o saturar el pool compartido con Lubos Chats.
  */
 export function normalizeDatabaseUrlForPooler(rawUrl: string): string {
   const trimmed = String(rawUrl || '').trim();
   if (!trimmed) return trimmed;
   try {
     const parsed = new URL(trimmed);
+    const protocol = (parsed.protocol || '').toLowerCase();
+    if (protocol !== 'postgres:' && protocol !== 'postgresql:') {
+      return trimmed;
+    }
+
     const host = (parsed.hostname || '').toLowerCase();
     const isSupabasePooler = host.endsWith('.pooler.supabase.com');
     const isSupabaseDirect = host.endsWith('.supabase.co');
 
     if (isSupabasePooler || isSupabaseDirect) {
-      if (!parsed.searchParams.has('sslmode')) {
+      const currentSslMode = (parsed.searchParams.get('sslmode') || '').toLowerCase();
+      if (!currentSslMode || currentSslMode === 'disable' || currentSslMode === 'allow' || currentSslMode === 'prefer') {
         parsed.searchParams.set('sslmode', 'require');
       }
     }
@@ -74,13 +91,26 @@ export function normalizeDatabaseUrlForPooler(rawUrl: string): string {
       if (parsed.port === '6543' && !parsed.searchParams.has('pgbouncer')) {
         parsed.searchParams.set('pgbouncer', 'true');
       }
-      // Limitar pool de Prisma por defecto a 5 conexiones para convivir sin saturar el pool compartido con Lubos Chats
-      if (!parsed.searchParams.has('connection_limit')) {
-        parsed.searchParams.set('connection_limit', '5');
-      }
-      if (!parsed.searchParams.has('pool_timeout')) {
-        parsed.searchParams.set('pool_timeout', '20');
-      }
+    }
+
+    // Limitar estrictamente a máximo 3 conexiones activas por instancia (connection_limit=3 / max: 3)
+    const rawLimit = Number(parsed.searchParams.get('connection_limit'));
+    if (!Number.isFinite(rawLimit) || rawLimit <= 0 || rawLimit > MAX_PG_POOL_CONNECTIONS) {
+      parsed.searchParams.set('connection_limit', String(MAX_PG_POOL_CONNECTIONS));
+    }
+
+    const rawPoolTimeout = Number(parsed.searchParams.get('pool_timeout'));
+    if (!Number.isFinite(rawPoolTimeout) || rawPoolTimeout <= 0 || rawPoolTimeout > 15) {
+      parsed.searchParams.set('pool_timeout', String(PG_POOL_TIMEOUT_SEC));
+    }
+
+    const rawConnectTimeout = Number(parsed.searchParams.get('connect_timeout'));
+    if (!Number.isFinite(rawConnectTimeout) || rawConnectTimeout <= 0 || rawConnectTimeout > 15) {
+      parsed.searchParams.set('connect_timeout', String(PG_CONNECT_TIMEOUT_SEC));
+    }
+
+    if (!parsed.searchParams.has('socket_timeout')) {
+      parsed.searchParams.set('socket_timeout', String(PG_SOCKET_TIMEOUT_SEC));
     }
 
     return parsed.toString();
@@ -105,6 +135,12 @@ export function inspectDatabaseConnectionConfig(rawUrl: string = process.env.DAT
       ? 'supabase_direct'
       : 'postgres_standard';
 
+    const parsedLimit = Number(parsed.searchParams.get('connection_limit'));
+    const maxConnections =
+      Number.isFinite(parsedLimit) && parsedLimit > 0
+        ? Math.min(MAX_PG_POOL_CONNECTIONS, parsedLimit)
+        : MAX_PG_POOL_CONNECTIONS;
+
     return {
       host,
       port,
@@ -113,7 +149,11 @@ export function inspectDatabaseConnectionConfig(rawUrl: string = process.env.DAT
       pooler_mode: poolerMode,
       sslmode: parsed.searchParams.get('sslmode') || (isSupabasePooler || isSupabaseDirect ? 'require' : 'default'),
       pgbouncer: parsed.searchParams.get('pgbouncer') === 'true',
-      connection_limit: parsed.searchParams.get('connection_limit') || 'default',
+      connection_limit: parsed.searchParams.get('connection_limit') || String(MAX_PG_POOL_CONNECTIONS),
+      max_connections: maxConnections,
+      pool_timeout_sec: Number(parsed.searchParams.get('pool_timeout')) || PG_POOL_TIMEOUT_SEC,
+      connect_timeout_sec: Number(parsed.searchParams.get('connect_timeout')) || PG_CONNECT_TIMEOUT_SEC,
+      idle_release_ms: PG_IDLE_RELEASE_MS,
     };
   } catch {
     return {
@@ -124,7 +164,11 @@ export function inspectDatabaseConnectionConfig(rawUrl: string = process.env.DAT
       pooler_mode: 'unknown',
       sslmode: 'unknown',
       pgbouncer: false,
-      connection_limit: 'default',
+      connection_limit: String(MAX_PG_POOL_CONNECTIONS),
+      max_connections: MAX_PG_POOL_CONNECTIONS,
+      pool_timeout_sec: PG_POOL_TIMEOUT_SEC,
+      connect_timeout_sec: PG_CONNECT_TIMEOUT_SEC,
+      idle_release_ms: PG_IDLE_RELEASE_MS,
     };
   }
 }
@@ -150,6 +194,72 @@ const rawPrisma = new PrismaClient({
     },
   },
 });
+
+// Control de actividad y liberación rápida de conexiones inactivas
+let activeDbQueries = 0;
+let hasOpenEnginePool = false;
+let idleReleaseTimer: ReturnType<typeof setTimeout> | null = null;
+let disconnectInFlight: Promise<void> | null = null;
+
+function clearIdleReleaseTimer() {
+  if (idleReleaseTimer) {
+    clearTimeout(idleReleaseTimer);
+    idleReleaseTimer = null;
+  }
+}
+
+async function releaseEnginePoolIfIdle() {
+  if (activeDbQueries > 0 || !hasOpenEnginePool || disconnectInFlight) {
+    return;
+  }
+  disconnectInFlight = rawPrisma
+    .$disconnect()
+    .catch(() => {})
+    .finally(() => {
+      hasOpenEnginePool = false;
+      disconnectInFlight = null;
+    });
+  await disconnectInFlight;
+}
+
+function scheduleIdleRelease() {
+  clearIdleReleaseTimer();
+  if (activeDbQueries > 0 || !hasOpenEnginePool) return;
+  idleReleaseTimer = setTimeout(() => {
+    idleReleaseTimer = null;
+    void releaseEnginePoolIfIdle();
+  }, PG_IDLE_RELEASE_MS);
+  if (typeof (idleReleaseTimer as any).unref === 'function') {
+    (idleReleaseTimer as any).unref();
+  }
+}
+
+async function runTrackedDbCall<T>(fn: () => Promise<T>): Promise<T> {
+  if (disconnectInFlight) {
+    await disconnectInFlight.catch(() => {});
+  }
+  clearIdleReleaseTimer();
+  activeDbQueries += 1;
+  hasOpenEnginePool = true;
+  try {
+    return await fn();
+  } finally {
+    activeDbQueries = Math.max(0, activeDbQueries - 1);
+    if (activeDbQueries === 0) {
+      scheduleIdleRelease();
+    }
+  }
+}
+
+export async function shutdownDatabasePool(): Promise<void> {
+  clearIdleReleaseTimer();
+  if (disconnectInFlight) {
+    await disconnectInFlight.catch(() => {});
+    return;
+  }
+  hasOpenEnginePool = false;
+  await rawPrisma.$disconnect().catch(() => {});
+}
 
 // In-Memory Fallback Data Store (active if PostgreSQL is offline)
 const memoryStore: {
@@ -770,11 +880,16 @@ function matchesWhere(item: any, where: any): boolean {
   return true;
 }
 
-// Transparent Prisma Proxy that attempts DB queries and falls back seamlessly if DB is offline
+// Transparent Prisma Proxy that attempts DB queries, releases idle connections fast, and falls back seamlessly if DB is offline
 export const prisma: any = new Proxy(rawPrisma, {
   get(target, modelName: string | symbol) {
-    if (modelName === '$connect' || modelName === '$disconnect') {
+    if (modelName === '$connect') {
       return async () => {};
+    }
+    if (modelName === '$disconnect') {
+      return async () => {
+        await shutdownDatabasePool();
+      };
     }
     const modelObj = (target as any)[modelName];
     if (
@@ -782,7 +897,20 @@ export const prisma: any = new Proxy(rawPrisma, {
       String(modelName).startsWith('$') ||
       String(modelName).startsWith('_')
     ) {
-      return typeof modelObj === 'function' ? modelObj.bind(target) : modelObj;
+      if (typeof modelObj === 'function') {
+        const key = String(modelName);
+        if (
+          key === '$queryRaw' ||
+          key === '$queryRawUnsafe' ||
+          key === '$executeRaw' ||
+          key === '$executeRawUnsafe' ||
+          key === '$transaction'
+        ) {
+          return (...args: any[]) => runTrackedDbCall(() => modelObj.apply(target, args));
+        }
+        return modelObj.bind(target);
+      }
+      return modelObj;
     }
     if (modelObj === null || (typeof modelObj !== 'object' && typeof modelObj !== 'function')) {
       return modelObj;
@@ -792,7 +920,7 @@ export const prisma: any = new Proxy(rawPrisma, {
         return async (...args: any[]) => {
           try {
             if (typeof mTarget[methodName] === 'function') {
-              return await mTarget[methodName](...args);
+              return await runTrackedDbCall(() => mTarget[methodName](...args));
             }
           } catch (err: any) {
             console.warn(`[Prisma DB Offline/Fallback] ${String(modelName)}.${methodName}:`, err?.message || err);
