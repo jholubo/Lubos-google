@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { PrismaClient } from '@prisma/client';
 import bcrypt from 'bcryptjs';
 
@@ -195,11 +196,89 @@ const rawPrisma = new PrismaClient({
   },
 });
 
-// Control de actividad y liberación rápida de conexiones inactivas
+// Control de concurrencia ordenada, prioridad, reintentos transitorios y liberación rápida
+export type DbPriority = 'high' | 'normal' | 'low';
+
+export class DbPoolError extends Error {
+  code: string;
+  statusCode: number;
+  constructor(message: string, code: string = 'POOL_BUSY', statusCode: number = 503) {
+    super(message);
+    this.name = 'DbPoolError';
+    this.code = code;
+    this.statusCode = statusCode;
+  }
+}
+
+const dbPriorityStorage = new AsyncLocalStorage<DbPriority>();
+
+export function runWithDbPriority<T>(priority: DbPriority, fn: () => T): T {
+  return dbPriorityStorage.run(priority, fn);
+}
+
+export function getCurrentDbPriority(): DbPriority {
+  return dbPriorityStorage.getStore() || 'normal';
+}
+
+// Reserva 1 de las 3 conexiones para operaciones críticas ('high') cuando hay lecturas/GPS en curso
+const MAX_NON_HIGH_CONCURRENCY = Math.max(1, MAX_PG_POOL_CONNECTIONS - 1);
+const MAX_LOW_CONCURRENCY = 1;
+const MAX_HIGH_QUEUE_SIZE = 80;
+const MAX_NORMAL_QUEUE_SIZE = 60;
+const MAX_LOW_QUEUE_SIZE = 25;
+
+const QUEUE_WAIT_TIMEOUT_MS: Record<DbPriority, number> = {
+  high: 10000,
+  normal: 7000,
+  low: 2500,
+};
+
+const EXECUTION_TIMEOUT_MS: Record<DbPriority, number> = {
+  high: 14000,
+  normal: 11000,
+  low: 7000,
+};
+
+const OVERALL_BUDGET_MS: Record<DbPriority, number> = {
+  high: 16000,
+  normal: 10000,
+  low: 4000,
+};
+
+interface DbQueueWaiter {
+  priority: DbPriority;
+  resolve: (release: () => void) => void;
+  reject: (err: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+  settled: boolean;
+}
+
+const highQueue: DbQueueWaiter[] = [];
+const normalQueue: DbQueueWaiter[] = [];
+const lowQueue: DbQueueWaiter[] = [];
+
 let activeDbQueries = 0;
+let activeNonHighQueries = 0;
+let activeLowQueries = 0;
 let hasOpenEnginePool = false;
 let idleReleaseTimer: ReturnType<typeof setTimeout> | null = null;
 let disconnectInFlight: Promise<void> | null = null;
+
+function hasQueuedDbWork(): boolean {
+  return highQueue.length > 0 || normalQueue.length > 0 || lowQueue.length > 0;
+}
+
+export function getDbPoolQueueStats() {
+  return {
+    max_connections: MAX_PG_POOL_CONNECTIONS,
+    active_queries: activeDbQueries,
+    active_non_high: activeNonHighQueries,
+    active_low: activeLowQueries,
+    queued_high: highQueue.length,
+    queued_normal: normalQueue.length,
+    queued_low: lowQueue.length,
+  };
+}
 
 function clearIdleReleaseTimer() {
   if (idleReleaseTimer) {
@@ -209,7 +288,7 @@ function clearIdleReleaseTimer() {
 }
 
 async function releaseEnginePoolIfIdle() {
-  if (activeDbQueries > 0 || !hasOpenEnginePool || disconnectInFlight) {
+  if (activeDbQueries > 0 || hasQueuedDbWork() || !hasOpenEnginePool || disconnectInFlight) {
     return;
   }
   disconnectInFlight = rawPrisma
@@ -224,7 +303,7 @@ async function releaseEnginePoolIfIdle() {
 
 function scheduleIdleRelease() {
   clearIdleReleaseTimer();
-  if (activeDbQueries > 0 || !hasOpenEnginePool) return;
+  if (activeDbQueries > 0 || hasQueuedDbWork() || !hasOpenEnginePool) return;
   idleReleaseTimer = setTimeout(() => {
     idleReleaseTimer = null;
     void releaseEnginePoolIfIdle();
@@ -234,25 +313,289 @@ function scheduleIdleRelease() {
   }
 }
 
-async function runTrackedDbCall<T>(fn: () => Promise<T>): Promise<T> {
+function canDispatchPriority(priority: DbPriority): boolean {
+  if (activeDbQueries >= MAX_PG_POOL_CONNECTIONS) return false;
+  if (priority === 'high') return true;
+  if (highQueue.length > 0) return false;
+  if (activeNonHighQueries >= MAX_NON_HIGH_CONCURRENCY) return false;
+  if (priority === 'normal') return true;
+  // priority === 'low'
+  if (normalQueue.length > 0) return false;
+  return activeLowQueries < MAX_LOW_CONCURRENCY;
+}
+
+function createSlotReleaser(priority: DbPriority): () => void {
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    activeDbQueries = Math.max(0, activeDbQueries - 1);
+    if (priority !== 'high') {
+      activeNonHighQueries = Math.max(0, activeNonHighQueries - 1);
+    }
+    if (priority === 'low') {
+      activeLowQueries = Math.max(0, activeLowQueries - 1);
+    }
+    drainDbQueues();
+    if (activeDbQueries === 0 && !hasQueuedDbWork()) {
+      scheduleIdleRelease();
+    }
+  };
+}
+
+function markSlotAcquired(priority: DbPriority): () => void {
+  clearIdleReleaseTimer();
+  activeDbQueries += 1;
+  if (priority !== 'high') {
+    activeNonHighQueries += 1;
+  }
+  if (priority === 'low') {
+    activeLowQueries += 1;
+  }
+  hasOpenEnginePool = true;
+  return createSlotReleaser(priority);
+}
+
+function shiftValidWaiter(queue: DbQueueWaiter[]): DbQueueWaiter | null {
+  while (queue.length > 0) {
+    const next = queue.shift()!;
+    if (!next.settled) return next;
+  }
+  return null;
+}
+
+function drainDbQueues() {
+  while (highQueue.length > 0 && canDispatchPriority('high')) {
+    const waiter = shiftValidWaiter(highQueue);
+    if (!waiter) break;
+    waiter.settled = true;
+    clearTimeout(waiter.timer);
+    waiter.resolve(markSlotAcquired('high'));
+  }
+
+  while (normalQueue.length > 0 && canDispatchPriority('normal')) {
+    const waiter = shiftValidWaiter(normalQueue);
+    if (!waiter) break;
+    waiter.settled = true;
+    clearTimeout(waiter.timer);
+    waiter.resolve(markSlotAcquired('normal'));
+  }
+
+  while (lowQueue.length > 0 && canDispatchPriority('low')) {
+    const waiter = shiftValidWaiter(lowQueue);
+    if (!waiter) break;
+    waiter.settled = true;
+    clearTimeout(waiter.timer);
+    waiter.resolve(markSlotAcquired('low'));
+  }
+}
+
+async function acquireDbSlot(priority: DbPriority, deadlineMs: number): Promise<() => void> {
   if (disconnectInFlight) {
     await disconnectInFlight.catch(() => {});
   }
   clearIdleReleaseTimer();
-  activeDbQueries += 1;
-  hasOpenEnginePool = true;
+
+  if (canDispatchPriority(priority)) {
+    return markSlotAcquired(priority);
+  }
+
+  const remainingMs = deadlineMs - Date.now();
+  if (remainingMs <= 30) {
+    throw new DbPoolError(
+      'La base de datos está ocupada en este momento; intenta nuevamente en unos segundos.',
+      'POOL_QUEUE_TIMEOUT',
+      503
+    );
+  }
+
+  const targetQueue =
+    priority === 'high' ? highQueue : priority === 'normal' ? normalQueue : lowQueue;
+  const maxQueueSize =
+    priority === 'high'
+      ? MAX_HIGH_QUEUE_SIZE
+      : priority === 'normal'
+      ? MAX_NORMAL_QUEUE_SIZE
+      : MAX_LOW_QUEUE_SIZE;
+
+  if (targetQueue.length >= maxQueueSize) {
+    throw new DbPoolError(
+      priority === 'low'
+        ? 'Cola secundaria saturada; operación diferida para proteger operaciones críticas.'
+        : 'Demasiadas operaciones simultáneas esperando conexión a PostgreSQL.',
+      'POOL_BACKPRESSURE',
+      503
+    );
+  }
+
+  const waitMs = Math.min(QUEUE_WAIT_TIMEOUT_MS[priority], remainingMs);
+
+  return new Promise<() => void>((resolve, reject) => {
+    const waiter: DbQueueWaiter = {
+      priority,
+      resolve,
+      reject,
+      settled: false,
+      timer: setTimeout(() => {
+        if (waiter.settled) return;
+        waiter.settled = true;
+        const idx = targetQueue.indexOf(waiter);
+        if (idx !== -1) targetQueue.splice(idx, 1);
+        reject(
+          new DbPoolError(
+            `Tiempo de espera agotado en cola de PostgreSQL (${waitMs}ms).`,
+            'POOL_QUEUE_TIMEOUT',
+            503
+          )
+        );
+      }, waitMs),
+    };
+    if (typeof (waiter.timer as any).unref === 'function') {
+      (waiter.timer as any).unref();
+    }
+    targetQueue.push(waiter);
+  });
+}
+
+function isTransientDbError(err: any): boolean {
+  if (!err) return false;
+  const code = String(err.code || err.errorCode || '').toUpperCase();
+  if (
+    code === 'P2024' || // Prisma pool timeout
+    code === 'P1001' || // Can't reach DB
+    code === 'P1002' || // DB server timed out
+    code === 'P1008' || // Operations timed out
+    code === 'P1017' || // Server closed the connection
+    code === 'P2034' || // Transaction write conflict / deadlock
+    code === 'POOL_QUEUE_TIMEOUT' ||
+    code === 'EXECUTION_TIMEOUT' ||
+    code === 'ECONNRESET' ||
+    code === 'ETIMEDOUT' ||
+    code === 'EPIPE' ||
+    code === '57P01' ||
+    code === '57P03' ||
+    code === '53300' ||
+    code === '40001' ||
+    code === '40P01' ||
+    code === '08001' ||
+    code === '08003' ||
+    code === '08006'
+  ) {
+    return true;
+  }
+  const msg = String(err.message || err || '');
+  return /timed out fetching a new connection|connection pool|server has closed the connection|connection terminated unexpectedly|can't reach database server|too many connections|deadlock detected|socket hang up|econnreset|etimedout/i.test(
+    msg
+  );
+}
+
+function isOfflineLocalPlaceholderDb(): boolean {
   try {
-    return await fn();
-  } finally {
-    activeDbQueries = Math.max(0, activeDbQueries - 1);
-    if (activeDbQueries === 0) {
-      scheduleIdleRelease();
+    const parsed = new URL(process.env.DATABASE_URL || '');
+    const host = (parsed.hostname || '').toLowerCase();
+    return host === 'localhost' || host === '127.0.0.1' || host === '::1';
+  } catch {
+    return true;
+  }
+}
+
+function isLocalConnectionUnreachableError(err: any): boolean {
+  const code = String(err?.code || '').toUpperCase();
+  const msg = String(err?.message || err || '');
+  return (
+    code === 'ECONNREFUSED' ||
+    code === 'P1001' ||
+    /econnrefused|can't reach database server/i.test(msg)
+  );
+}
+
+function delayMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function runTrackedDbCall<T>(fn: () => Promise<T>, priorityOverride?: DbPriority): Promise<T> {
+  const priority = priorityOverride || getCurrentDbPriority();
+  const maxAttempts = priority === 'high' ? 3 : priority === 'normal' ? 2 : 1;
+  const deadlineMs = Date.now() + OVERALL_BUDGET_MS[priority];
+
+  let lastErr: any;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    let releaseSlot: (() => void) | null = null;
+    let execTimer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      releaseSlot = await acquireDbSlot(priority, deadlineMs);
+      const safeRelease = releaseSlot;
+
+      const remainingForExec = Math.max(500, deadlineMs - Date.now());
+      const execLimitMs = Math.min(EXECUTION_TIMEOUT_MS[priority], remainingForExec);
+
+      const rawPromise = Promise.resolve().then(fn);
+      rawPromise.then(safeRelease, safeRelease);
+
+      const result = await Promise.race([
+        rawPromise,
+        new Promise<T>((_, reject) => {
+          execTimer = setTimeout(() => {
+            reject(
+              new DbPoolError(
+                `Operación PostgreSQL excedió el tiempo límite (${execLimitMs}ms).`,
+                'EXECUTION_TIMEOUT',
+                503
+              )
+            );
+          }, execLimitMs);
+          if (typeof (execTimer as any).unref === 'function') {
+            (execTimer as any).unref();
+          }
+        }),
+      ]);
+
+      return result;
+    } catch (err: any) {
+      lastErr = err;
+      if (!releaseSlot) {
+        // Error ocurrió en acquireDbSlot antes de tomar slot
+      }
+      const canRetry =
+        attempt < maxAttempts &&
+        isTransientDbError(err) &&
+        err?.code !== 'POOL_BACKPRESSURE' &&
+        Date.now() + 260 < deadlineMs;
+
+      if (!canRetry) {
+        throw err;
+      }
+
+      const backoffMs =
+        attempt === 1
+          ? Math.round(140 + Math.random() * 110)
+          : Math.round(300 + Math.random() * 180);
+      console.warn(
+        `[Prisma Retry ${attempt}/${maxAttempts - 1} · ${priority}] Reintentando tras fallo transitorio (${err?.code || err?.message || err}) en ${backoffMs}ms`
+      );
+      await delayMs(Math.min(backoffMs, Math.max(50, deadlineMs - Date.now() - 100)));
+    } finally {
+      if (execTimer) {
+        clearTimeout(execTimer);
+      }
     }
   }
+
+  throw lastErr;
 }
 
 export async function shutdownDatabasePool(): Promise<void> {
   clearIdleReleaseTimer();
+  for (const q of [highQueue, normalQueue, lowQueue]) {
+    while (q.length > 0) {
+      const w = q.shift()!;
+      if (!w.settled) {
+        w.settled = true;
+        clearTimeout(w.timer);
+        w.reject(new DbPoolError('Servidor cerrándose; pool PostgreSQL detenido.', 'POOL_SHUTDOWN', 503));
+      }
+    }
+  }
   if (disconnectInFlight) {
     await disconnectInFlight.catch(() => {});
     return;
@@ -880,7 +1223,7 @@ function matchesWhere(item: any, where: any): boolean {
   return true;
 }
 
-// Transparent Prisma Proxy that attempts DB queries, releases idle connections fast, and falls back seamlessly if DB is offline
+// Transparent Prisma Proxy that enforces ordered queuing, brief transient retries, fast idle release, and offline dev fallback only when localhost DB is unreachable
 export const prisma: any = new Proxy(rawPrisma, {
   get(target, modelName: string | symbol) {
     if (modelName === '$connect') {
@@ -923,8 +1266,11 @@ export const prisma: any = new Proxy(rawPrisma, {
               return await runTrackedDbCall(() => mTarget[methodName](...args));
             }
           } catch (err: any) {
-            console.warn(`[Prisma DB Offline/Fallback] ${String(modelName)}.${methodName}:`, err?.message || err);
-            return executeMemoryMethod(String(modelName), methodName, args[0]);
+            if (isOfflineLocalPlaceholderDb() && isLocalConnectionUnreachableError(err)) {
+              console.warn(`[Prisma Local Offline Fallback] ${String(modelName)}.${methodName}:`, err?.message || err);
+              return executeMemoryMethod(String(modelName), methodName, args[0]);
+            }
+            throw err;
           }
           return executeMemoryMethod(String(modelName), methodName, args[0]);
         };

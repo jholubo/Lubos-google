@@ -24,7 +24,10 @@ import {
   GESTION_TABLES,
   EXTERNAL_LUBOS_CHATS_TABLES,
   inspectDatabaseConnectionConfig,
+  getDbPoolQueueStats,
+  runWithDbPriority,
   shutdownDatabasePool,
+  type DbPriority,
   type User,
   type Customer,
   type Flavor,
@@ -405,7 +408,7 @@ function msUntilNextCaracasTime(targetHour: number, targetMinute: number = 0): n
 function scheduleNextBcvUpdate() {
   const delayMs = msUntilNextCaracasTime(6, 0);
   setTimeout(async () => {
-    await runBcvUpdateScheduler(false);
+    await runWithDbPriority('low', () => runBcvUpdateScheduler(false));
     scheduleNextBcvUpdate();
   }, delayMs);
 }
@@ -419,7 +422,47 @@ app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ extended: true, limit: '50mb' }));
 app.use(express.text({ type: 'text/plain' }));
 
-// Request logger and Security headers
+function resolveRequestDbPriority(req: Request): DbPriority {
+  const method = (req.method || 'GET').toUpperCase();
+  const pathStr = req.path || '';
+
+  // 1. GPS / trackeo y polling secundario -> prioridad baja (nunca saturan operaciones de gestión)
+  if (
+    pathStr.startsWith('/api/traccar') ||
+    pathStr.startsWith('/traccar') ||
+    pathStr === '/api/gps' ||
+    pathStr === '/gps' ||
+    pathStr === '/api/location/ping' ||
+    pathStr.startsWith('/api/delivery/location') ||
+    pathStr === '/api/delivery-room/data' ||
+    pathStr === '/api/public/web-event'
+  ) {
+    return 'low';
+  }
+
+  // 2. Operaciones críticas de gestión (stock, pedidos, pagos, inventario, finanzas, clientes) -> prioridad alta
+  if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
+    if (
+      pathStr.startsWith('/api/flavors') ||
+      pathStr.startsWith('/api/inventory') ||
+      pathStr.startsWith('/api/production') ||
+      pathStr.startsWith('/api/orders') ||
+      pathStr.startsWith('/api/public/orders') ||
+      pathStr.startsWith('/api/quotes') ||
+      pathStr.startsWith('/api/pagomovil') ||
+      pathStr.startsWith('/api/finance') ||
+      pathStr.startsWith('/api/customers') ||
+      pathStr.startsWith('/api/auth') ||
+      pathStr.startsWith('/api/settings')
+    ) {
+      return 'high';
+    }
+  }
+
+  return 'normal';
+}
+
+// Request logger, DB priority isolation, and Security headers
 app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-XSS-Protection', '1; mode=block');
@@ -437,10 +480,10 @@ app.use((req, res, next) => {
     if (!cachedTrackingEnabled) {
       return res.status(200).send('OK');
     }
-    return handleTraccarPing(req, res);
+    return runWithDbPriority('low', () => handleTraccarPing(req, res));
   }
 
-  next();
+  return runWithDbPriority(resolveRequestDbPriority(req), () => next());
 });
 
 app.get('/api/health', (req: Request, res: Response) => {
@@ -451,8 +494,11 @@ app.get('/api/health', (req: Request, res: Response) => {
 const sseClients = new Set<Response>();
 let publicStoreInfoCache: { data: any; expiresAt: number } | null = null;
 let recordsCache: { data: any; expiresAt: number } | null = null;
+let lastKnownRecordsSnapshot: any = null;
+let recordsInFlightPromise: Promise<any> | null = null;
 let bankLogosMemCache: { logos: Record<string, any>; expiresAt: number } | null = null;
 let lightAppSettingsMemCache: { data: any; expiresAt: number } | null = null;
+let lightAppSettingsInFlight: Promise<any> | null = null;
 
 const LIGHT_APP_SETTINGS_SELECT = {
   key: true,
@@ -482,18 +528,26 @@ async function getLightAppSettings(): Promise<any> {
   if (lightAppSettingsMemCache && lightAppSettingsMemCache.expiresAt > now) {
     return lightAppSettingsMemCache.data;
   }
-  try {
-    const s = await prisma.appSettings.findUnique({
-      where: { key: 'app_settings' },
-      select: LIGHT_APP_SETTINGS_SELECT,
-    });
-    if (s) {
-      lightAppSettingsMemCache = { data: s, expiresAt: now + 60000 };
-    }
-    return s;
-  } catch {
-    return lightAppSettingsMemCache?.data || null;
+  if (lightAppSettingsInFlight) {
+    return lightAppSettingsInFlight;
   }
+  lightAppSettingsInFlight = (async () => {
+    try {
+      const s = await prisma.appSettings.findUnique({
+        where: { key: 'app_settings' },
+        select: LIGHT_APP_SETTINGS_SELECT,
+      });
+      if (s) {
+        lightAppSettingsMemCache = { data: s, expiresAt: Date.now() + 60000 };
+      }
+      return s;
+    } catch {
+      return lightAppSettingsMemCache?.data || null;
+    } finally {
+      lightAppSettingsInFlight = null;
+    }
+  })();
+  return lightAppSettingsInFlight;
 }
 
 async function getBankLogosMap(): Promise<Record<string, any>> {
@@ -1686,7 +1740,7 @@ app.post('/api/flavors', requireRoles('admin'), async (req: Request, res: Respon
     res.json(formatFlavor(newFlavor));
   } catch (err: any) {
     console.error('Error creating flavor:', err);
-    res.status(500).json({ detail: 'Error al crear sabor' });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ detail: err?.statusCode === 503 ? err.message : 'Error al crear sabor' });
   }
 });
 
@@ -1742,7 +1796,7 @@ app.put('/api/flavors/:flavor_id', requireRoles('admin'), async (req: Request, r
     res.json(formatFlavor(updated));
   } catch (err: any) {
     console.error('Error updating flavor:', err);
-    res.status(500).json({ detail: 'Error al actualizar sabor' });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ detail: err?.statusCode === 503 ? err.message : 'Error al actualizar sabor' });
   }
 });
 
@@ -1812,7 +1866,7 @@ app.post('/api/flavors/:flavor_id/stock-movement', requireRoles('admin'), async 
     });
   } catch (err: any) {
     console.error('Error in stock movement:', err);
-    res.status(500).json({ detail: 'Error al registrar movimiento de stock' });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ detail: err?.statusCode === 503 ? err.message : 'Error al registrar movimiento de stock' });
   }
 });
 
@@ -3295,10 +3349,10 @@ export async function runTrackingScheduleCheck(forceCheck: boolean = false) {
 let trackingScheduleTimer: NodeJS.Timeout | null = null;
 async function scheduleNextTrackingBoundary() {
   if (trackingScheduleTimer) clearTimeout(trackingScheduleTimer);
-  await runTrackingScheduleCheck(false);
+  await runWithDbPriority('low', () => runTrackingScheduleCheck(false));
   let startH = 10, startM = 0, endH = 19, endM = 15;
   try {
-    const s = await getLightAppSettings();
+    const s = await runWithDbPriority('low', () => getLightAppSettings());
     if (s?.tracking_auto_start) {
       const [sh, sm] = s.tracking_auto_start.split(':').map((n: string) => parseInt(n, 10));
       if (!isNaN(sh)) startH = sh;
@@ -3374,7 +3428,8 @@ app.post('/api/delivery/location', requireRoles('delivery', 'admin'), async (req
           shouldWriteToDb = false;
         }
       } else if (!isCurrentlyInStore) {
-        if (distMoved < 6 && speed < 1.5 && timeSinceDb < 15000) {
+        // En ruta: evita saturar PG en horas pico (la posición en vivo sigue al instante por memoria/SSE)
+        if ((timeSinceDb < 15000 && distMoved < 120) || (distMoved < 15 && timeSinceDb < 45000)) {
           shouldWriteToDb = false;
         }
       }
@@ -3382,14 +3437,16 @@ app.post('/api/delivery/location', requireRoles('delivery', 'admin'), async (req
 
     if (shouldWriteToDb) {
       try {
-        await prisma.user.update({
-          where: { id: user.user_id },
-          data: {
-            location_lat: lat,
-            location_lng: lng,
-            location_updated_at: now,
-          },
-        });
+        await runWithDbPriority('low', () =>
+          prisma.user.update({
+            where: { id: user.user_id },
+            data: {
+              location_lat: lat,
+              location_lng: lng,
+              location_updated_at: now,
+            },
+          })
+        );
       } catch (e) {}
 
       driverGpsThrottleMap.set(user.user_id, {
@@ -3912,7 +3969,7 @@ app.post('/api/orders', requireRoles('admin', 'vendedor'), async (req: AuthReque
     res.json(formattedOrder);
   } catch (err: any) {
     console.error('Error creating order:', err);
-    res.status(500).json({ detail: 'Error al crear pedido' });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ detail: err?.statusCode === 503 ? err.message : 'Error al crear pedido' });
   }
 });
 
@@ -5290,15 +5347,17 @@ function schedulePageVisitsFlush() {
       fs.writeFileSync(PAGE_VISITS_FILE, JSON.stringify(snapshot, null, 2), 'utf-8');
     } catch {}
     try {
-      await prisma.appSettings.upsert({
-        where: { key: 'page_visits' },
-        update: { sales_web_config: snapshot },
-        create: { key: 'page_visits', sales_web_config: snapshot },
-      });
+      await runWithDbPriority('low', () =>
+        prisma.appSettings.upsert({
+          where: { key: 'page_visits' },
+          update: { sales_web_config: snapshot },
+          create: { key: 'page_visits', sales_web_config: snapshot },
+        })
+      );
     } catch (err) {
       console.warn('[PageVisits] Error flushing to DB:', err);
     }
-  }, 4000);
+  }, 15000);
 }
 
 async function recordCustomerPageVisit(pageType: 'sales' | 'tracking') {
@@ -5875,50 +5934,52 @@ async function migrateCacaoDensoToChocolateDensoInDb() {
 }
 
 async function syncHistoricalOrderItemFlavorNames() {
-  try {
-    await migrateCacaoDensoToChocolateDensoInDb();
+  return runWithDbPriority('low', async () => {
+    try {
+      await migrateCacaoDensoToChocolateDensoInDb();
 
-    const [flavors, salesWebConfig] = await Promise.all([
-      prisma.flavor.findMany({ select: { id: true, name: true } }),
-      getPersistedSalesWebConfig(),
-    ]);
-    refreshFlavorCanonicalCache(flavors, salesWebConfig);
+      const [flavors, salesWebConfig] = await Promise.all([
+        prisma.flavor.findMany({ select: { id: true, name: true } }),
+        getPersistedSalesWebConfig(),
+      ]);
+      refreshFlavorCanonicalCache(flavors, salesWebConfig);
 
-    // 1. Update any OrderItem linked by flavor_id whose flavor_name differs from the official internal flavor.name
-    for (const f of flavors) {
-      const internalName = (f.name || '').trim();
-      if (!f.id || !internalName) continue;
-      await prisma.orderItem.updateMany({
-        where: {
-          flavor_id: f.id,
-          NOT: { flavor_name: internalName },
-        },
-        data: { flavor_name: internalName },
-      });
-    }
-
-    // 2. Also check distinct flavor_name values in OrderItem that might use web_title or "Tiramisú ..." prefix
-    const allItems = await prisma.orderItem.findMany({
-      select: { flavor_id: true, flavor_name: true },
-    });
-    const distinctRawNames = new Set<string>();
-    for (const it of allItems) {
-      if (it.flavor_name) distinctRawNames.add(it.flavor_name);
-    }
-    for (const rName of distinctRawNames) {
-      const canonical = resolveInternalFlavorName(null, rName, flavors, salesWebConfig);
-      if (canonical && canonical !== 'Sin sabor' && canonical !== rName) {
+      // 1. Update any OrderItem linked by flavor_id whose flavor_name differs from the official internal flavor.name
+      for (const f of flavors) {
+        const internalName = (f.name || '').trim();
+        if (!f.id || !internalName) continue;
         await prisma.orderItem.updateMany({
-          where: { flavor_name: rName },
-          data: { flavor_name: canonical },
+          where: {
+            flavor_id: f.id,
+            NOT: { flavor_name: internalName },
+          },
+          data: { flavor_name: internalName },
         });
       }
+
+      // 2. Also check distinct flavor_name values in OrderItem that might use web_title or "Tiramisú ..." prefix
+      const allItems = await prisma.orderItem.findMany({
+        select: { flavor_id: true, flavor_name: true },
+      });
+      const distinctRawNames = new Set<string>();
+      for (const it of allItems) {
+        if (it.flavor_name) distinctRawNames.add(it.flavor_name);
+      }
+      for (const rName of distinctRawNames) {
+        const canonical = resolveInternalFlavorName(null, rName, flavors, salesWebConfig);
+        if (canonical && canonical !== 'Sin sabor' && canonical !== rName) {
+          await prisma.orderItem.updateMany({
+            where: { flavor_name: rName },
+            data: { flavor_name: canonical },
+          });
+        }
+      }
+      publicStoreInfoCache = null;
+      recordsCache = null;
+    } catch (err) {
+      console.warn('[FlavorCanonicalSync] Non-fatal error syncing order item flavor names:', err);
     }
-    publicStoreInfoCache = null;
-    recordsCache = null;
-  } catch (err) {
-    console.warn('[FlavorCanonicalSync] Non-fatal error syncing order item flavor names:', err);
-  }
+  });
 }
 
 app.get('/api/sales-web/config', async (_req: Request, res: Response) => {
@@ -8721,84 +8782,94 @@ async function computeDashboardRecords() {
   if (recordsCache && recordsCache.expiresAt > now) {
     return recordsCache.data;
   }
+  if (recordsInFlightPromise) {
+    return recordsInFlightPromise;
+  }
 
-  const orders = await prisma.order.findMany({
-    where: {
-      is_quote: false,
-      status: { notIn: ['cancelado', 'cotizacion', 'sin_pagar'] },
-    },
-    select: { created_at: true, paid_at: true, total_usd: true },
+  recordsInFlightPromise = (async () => {
+    const orders = await prisma.order.findMany({
+      where: {
+        is_quote: false,
+        status: { notIn: ['cancelado', 'cotizacion', 'sin_pagar'] },
+      },
+      select: { created_at: true, paid_at: true, total_usd: true },
+    });
+
+    const daysMap: Record<string, number> = {};
+    const monthsMap: Record<string, number> = {};
+
+    orders.forEach((o: any) => {
+      const dt = o.paid_at || o.created_at;
+      const dStr = getVeDateStr(dt);
+      const mStr = dStr.substring(0, 7);
+
+      daysMap[dStr] = (daysMap[dStr] || 0) + (o.total_usd || 0);
+      monthsMap[mStr] = (monthsMap[mStr] || 0) + (o.total_usd || 0);
+    });
+
+    const todayStr = getVeTodayStr();
+    const currentMonthStr = todayStr.substring(0, 7);
+
+    const todayRev = Math.round((daysMap[todayStr] || 0) * 100) / 100;
+    const currentMonthRev = Math.round((monthsMap[currentMonthStr] || 0) * 100) / 100;
+
+    const pastDaysList = Object.entries(daysMap)
+      .filter(([d]) => d !== todayStr)
+      .map(([date, total]) => ({ date, total: Math.round(total * 100) / 100 }))
+      .sort((a, b) => b.total - a.total);
+
+    const top_days = pastDaysList.slice(0, 5);
+
+    const pastMaxDayRecord = pastDaysList.length > 0 ? pastDaysList[0].total : todayRev;
+    const pastMaxDayRecordDate = pastDaysList.length > 0 ? pastDaysList[0].date : todayStr;
+    const dailyBroken = pastDaysList.length > 0 ? todayRev > pastMaxDayRecord : false;
+
+    const pastMonthsList = Object.entries(monthsMap)
+      .filter(([m]) => m !== currentMonthStr)
+      .map(([month, total]) => ({ month, total: Math.round(total * 100) / 100 }))
+      .sort((a, b) => b.total - a.total);
+
+    const monthNamesES = [
+      'Enero', 'Febrero', 'Marzo', 'Abril', 'Mayo', 'Junio',
+      'Julio', 'Agosto', 'Septiembre', 'Octubre', 'Noviembre', 'Diciembre',
+    ];
+
+    const formatMonthName = (mStr: string) => {
+      if (!mStr) return '';
+      const [y, m] = mStr.split('-').map(Number);
+      return `${monthNamesES[(m || 1) - 1]} ${y}`;
+    };
+
+    const isFirstMonth = pastMonthsList.length === 0;
+    const pastMaxMonthRecord = !isFirstMonth ? pastMonthsList[0].total : currentMonthRev;
+    const pastMaxMonthRecordName = !isFirstMonth ? formatMonthName(pastMonthsList[0].month) : formatMonthName(currentMonthStr);
+    const monthlyBroken = !isFirstMonth ? currentMonthRev > pastMaxMonthRecord : false;
+
+    const result = {
+      today: {
+        revenue: todayRev,
+        record: pastMaxDayRecord,
+        record_date: pastMaxDayRecordDate,
+        broken: dailyBroken,
+      },
+      month: {
+        revenue: currentMonthRev,
+        record: pastMaxMonthRecord,
+        record_month: pastMaxMonthRecordName,
+        broken: monthlyBroken,
+        is_first_month: isFirstMonth,
+      },
+      top_days,
+    };
+
+    recordsCache = { data: result, expiresAt: Date.now() + 300000 };
+    lastKnownRecordsSnapshot = result;
+    return result;
+  })().finally(() => {
+    recordsInFlightPromise = null;
   });
 
-  const daysMap: Record<string, number> = {};
-  const monthsMap: Record<string, number> = {};
-
-  orders.forEach((o) => {
-    const dt = o.paid_at || o.created_at;
-    const dStr = getVeDateStr(dt);
-    const mStr = dStr.substring(0, 7);
-
-    daysMap[dStr] = (daysMap[dStr] || 0) + (o.total_usd || 0);
-    monthsMap[mStr] = (monthsMap[mStr] || 0) + (o.total_usd || 0);
-  });
-
-  const todayStr = getVeTodayStr();
-  const currentMonthStr = todayStr.substring(0, 7);
-
-  const todayRev = Math.round((daysMap[todayStr] || 0) * 100) / 100;
-  const currentMonthRev = Math.round((monthsMap[currentMonthStr] || 0) * 100) / 100;
-
-  const pastDaysList = Object.entries(daysMap)
-    .filter(([d]) => d !== todayStr)
-    .map(([date, total]) => ({ date, total: Math.round(total * 100) / 100 }))
-    .sort((a, b) => b.total - a.total);
-
-  const top_days = pastDaysList.slice(0, 5);
-
-  const pastMaxDayRecord = pastDaysList.length > 0 ? pastDaysList[0].total : todayRev;
-  const pastMaxDayRecordDate = pastDaysList.length > 0 ? pastDaysList[0].date : todayStr;
-  const dailyBroken = pastDaysList.length > 0 ? todayRev > pastMaxDayRecord : false;
-
-  const pastMonthsList = Object.entries(monthsMap)
-    .filter(([m]) => m !== currentMonthStr)
-    .map(([month, total]) => ({ month, total: Math.round(total * 100) / 100 }))
-    .sort((a, b) => b.total - a.total);
-
-  const monthNamesES = [
-    'Enero', 'Febrero', 'Marzo', 'Abril', 'Mayo', 'Junio',
-    'Julio', 'Agosto', 'Septiembre', 'Octubre', 'Noviembre', 'Diciembre',
-  ];
-
-  const formatMonthName = (mStr: string) => {
-    if (!mStr) return '';
-    const [y, m] = mStr.split('-').map(Number);
-    return `${monthNamesES[(m || 1) - 1]} ${y}`;
-  };
-
-  const isFirstMonth = pastMonthsList.length === 0;
-  const pastMaxMonthRecord = !isFirstMonth ? pastMonthsList[0].total : currentMonthRev;
-  const pastMaxMonthRecordName = !isFirstMonth ? formatMonthName(pastMonthsList[0].month) : formatMonthName(currentMonthStr);
-  const monthlyBroken = !isFirstMonth ? currentMonthRev > pastMaxMonthRecord : false;
-
-  const result = {
-    today: {
-      revenue: todayRev,
-      record: pastMaxDayRecord,
-      record_date: pastMaxDayRecordDate,
-      broken: dailyBroken,
-    },
-    month: {
-      revenue: currentMonthRev,
-      record: pastMaxMonthRecord,
-      record_month: pastMaxMonthRecordName,
-      broken: monthlyBroken,
-      is_first_month: isFirstMonth,
-    },
-    top_days,
-  };
-
-  recordsCache = { data: result, expiresAt: now + 300000 };
-  return result;
+  return recordsInFlightPromise;
 }
 
 function toRecordsProgressOnly(records: any) {
@@ -10115,17 +10186,41 @@ app.post('/api/dashboard/import-csv', requireRoles('admin', 'vendedor'), async (
 // In-memory cache for user matching to avoid querying DB on every GPS ping
 let cachedUsers: any[] = [];
 let cachedUsersTime = 0;
+let cachedUsersInFlight: Promise<any[]> | null = null;
 async function getCachedUsers() {
   const now = Date.now();
-  if (!cachedUsers.length || now - cachedUsersTime > 45000) {
-    try {
-      cachedUsers = await prisma.user.findMany();
-      cachedUsersTime = now;
-    } catch (e) {
-      // Return previous cache if DB query fails
-    }
+  if (cachedUsers.length > 0 && now - cachedUsersTime <= 60000) {
+    return cachedUsers;
   }
-  return cachedUsers;
+  if (cachedUsersInFlight) {
+    return cachedUsersInFlight;
+  }
+  cachedUsersInFlight = (async () => {
+    try {
+      const users = await runWithDbPriority('low', () =>
+        prisma.user.findMany({
+          select: {
+            id: true,
+            name: true,
+            username: true,
+            phone: true,
+            role: true,
+            color: true,
+          },
+        })
+      );
+      if (Array.isArray(users) && users.length > 0) {
+        cachedUsers = users;
+        cachedUsersTime = Date.now();
+      }
+    } catch {
+      // Return previous cache if DB query fails or backs off
+    } finally {
+      cachedUsersInFlight = null;
+    }
+    return cachedUsers;
+  })();
+  return cachedUsersInFlight;
 }
 
 // ── TRACCAR CLIENT WEBHOOK ENDPOINT (GET, POST, OPTIONS) ──
@@ -10320,8 +10415,9 @@ export const handleTraccarPing = async (req: Request, res: Response) => {
             shouldWriteToDb = false;
           }
         } else if (!isCurrentlyInStore) {
-          // On the road: write every movement >= 2m immediately; only skip if completely stationary (< 2m) within 5s
-          if (distMoved < 2 && speed < 1.0 && timeSinceDb < 5000) {
+          // En ruta: persiste en PG máx cada 15s (o si saltó >=120m), y si está detenido cada 45s.
+          // La posición en vivo en mapa y SSE se transmite al instante en cada ping sin esperar la BD.
+          if ((timeSinceDb < 15000 && distMoved < 120) || (distMoved < 15 && timeSinceDb < 45000)) {
             shouldWriteToDb = false;
           }
         }
@@ -10329,14 +10425,16 @@ export const handleTraccarPing = async (req: Request, res: Response) => {
 
       if (shouldWriteToDb) {
         try {
-          await prisma.user.update({
-            where: { id: driver.id },
-            data: {
-              location_lat: lat,
-              location_lng: lng,
-              location_updated_at: recordTime,
-            },
-          });
+          await runWithDbPriority('low', () =>
+            prisma.user.update({
+              where: { id: driver.id },
+              data: {
+                location_lat: lat,
+                location_lng: lng,
+                location_updated_at: recordTime,
+              },
+            })
+          );
         } catch (e) {}
 
         driverGpsThrottleMap.set(driver.id, {
@@ -10543,7 +10641,7 @@ app.get('/api/delivery-room/data', async (req: Request, res: Response) => {
           _count: { id: true },
           _max: { updated_at: true, created_at: true, delivered_at: true },
         }),
-        computeDashboardRecords().catch(() => null),
+        computeDashboardRecords().catch(() => lastKnownRecordsSnapshot || null),
       ]);
       const ordersSignature = `${orderAggr._count.id}:${orderAggr._max.updated_at?.getTime() || 0}:${orderAggr._max.created_at?.getTime() || 0}:${orderAggr._max.delivered_at?.getTime() || 0}`;
       return res.json({
@@ -12031,7 +12129,7 @@ app.patch('/api/pagomovil/notifications/:id/verify', authMiddleware, async (req:
     res.json({ success: true, notification: updated, unverified_count: unverifiedCount });
   } catch (err: any) {
     console.error('Error toggling pagomovil verification:', err);
-    res.status(500).json({ detail: 'Error al verificar notificación' });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ detail: err?.statusCode === 503 ? err.message : 'Error al verificar notificación' });
   }
 });
 
@@ -13189,6 +13287,7 @@ app.get('/api/admin/db-health', requireRoles('admin'), async (_req: Request, res
       connected: true,
       latency_ms: latencyMs,
       connection: inspectDatabaseConnectionConfig(),
+      queue: getDbPoolQueueStats(),
       gestion_tables: {
         expected: GESTION_TABLES.length,
         present: GESTION_TABLES.filter((t) => existing.has(t)),
@@ -13204,6 +13303,7 @@ app.get('/api/admin/db-health', requireRoles('admin'), async (_req: Request, res
     res.status(500).json({
       connected: false,
       connection: inspectDatabaseConnectionConfig(),
+      queue: getDbPoolQueueStats(),
       detail: 'No se pudo verificar la conexión a PostgreSQL',
     });
   }
@@ -13291,8 +13391,8 @@ async function startServer() {
   const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`Server running on http://0.0.0.0:${PORT}`);
 
-    // Run database initialization and schedule checks asynchronously in background after port 3000 is open
-    (async () => {
+    // Run database initialization and schedule checks asynchronously in background at low priority after port 3000 is open
+    void runWithDbPriority('low', async () => {
       try {
         const dbConn = inspectDatabaseConnectionConfig();
         const tblRows: Array<{ table_name: string }> = await prisma.$queryRawUnsafe(`
@@ -13380,7 +13480,7 @@ async function startServer() {
       } catch (err) {
         console.warn('Error en migración automática de imágenes a Supabase Storage:', err);
       }
-    })();
+    });
   });
 
   let shuttingDown = false;
