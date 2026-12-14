@@ -661,11 +661,13 @@ export function useDriverLiveRoutes({
   fallbackOrigin = null,
   allKnownDrivers = [],
 }) {
-  // Map<key, { shadowPoly, mainPoly, baseRoadPath, origLat, origLng, destLat, destLng, color, isDashed, fetching, lastFetchMs, lastFetchOrigLat, lastFetchOrigLng }>
+  // Map<key, { shadowPoly, mainPoly, mapInstance, baseRoadPath, origLat, origLng, destLat, destLng, color, isDashed, fetching, lastFetchMs, lastFetchOrigLat, lastFetchOrigLng }>
   const routeEntriesRef = useRef(new Map());
   const isMountedRef = useRef(true);
   const activeKeysRef = useRef(new Set());
   const latestTargetsRef = useRef(new Map());
+  const mapInstanceRef = useRef(mapInstance);
+  mapInstanceRef.current = mapInstance;
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -682,6 +684,7 @@ export function useDriverLiveRoutes({
 
   useEffect(() => {
     const entries = routeEntriesRef.current;
+    mapInstanceRef.current = mapInstance;
 
     if (!enabled || !mapInstance || !window.google?.maps?.Polyline) {
       for (const entry of entries.values()) {
@@ -744,11 +747,17 @@ export function useDriverLiveRoutes({
       destLng,
       isDashed
     ) => {
-      if (!isMountedRef.current || !mapInstance || !window.google?.maps?.Polyline) return;
+      const activeMap = mapInstanceRef.current || mapInstance;
+      if (!isMountedRef.current || !activeMap || !window.google?.maps?.Polyline) return;
       if (!Array.isArray(renderedCoords) || renderedCoords.length < 2) return;
 
       const existing = entries.get(key);
       if (existing && existing.shadowPoly && existing.mainPoly) {
+        if (existing.mapInstance !== activeMap) {
+          try { existing.shadowPoly.setMap(activeMap); } catch { /* ignore */ }
+          try { existing.mainPoly.setMap(activeMap); } catch { /* ignore */ }
+          existing.mapInstance = activeMap;
+        }
         existing.shadowPoly.setPath(renderedCoords);
         existing.mainPoly.setPath(renderedCoords);
         if (existing.color !== color || existing.isDashed !== isDashed) {
@@ -784,7 +793,7 @@ export function useDriverLiveRoutes({
           geodesic: true,
           clickable: false,
           zIndex: isDashed ? 10 : 12,
-          map: mapInstance,
+          map: activeMap,
         });
         const mainPoly = new window.google.maps.Polyline({
           path: renderedCoords,
@@ -795,12 +804,13 @@ export function useDriverLiveRoutes({
           geodesic: true,
           clickable: false,
           zIndex: isDashed ? 11 : 13,
-          map: mapInstance,
+          map: activeMap,
         });
         const prevMeta = entries.get(key);
         entries.set(key, {
           shadowPoly,
           mainPoly,
+          mapInstance: activeMap,
           baseRoadPath:
             Array.isArray(baseRoadCoords) && baseRoadCoords.length >= 2
               ? baseRoadCoords

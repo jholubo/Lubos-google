@@ -22,7 +22,7 @@ import { Switch } from '@/components/ui/switch';
 import { Calendar } from '@/components/ui/calendar';
 import { Popover, PopoverContent, PopoverTrigger, PopoverClose } from '@/components/ui/popover';
 import { BarChart, Bar, LineChart, Line, CartesianGrid, XAxis, YAxis, Tooltip, ResponsiveContainer, PieChart, Pie, Cell, LabelList } from 'recharts';
-import { LayoutDashboard, ShoppingBag, Store, IceCream2, Users, Settings, Plus, Pencil, Trash2, CalendarDays, DollarSign, Package, TrendingUp, RefreshCw, Loader2, UserCheck, Phone, MessageCircle, Code2, Check, Download, Clock, Target, Percent, UserPlus, Repeat, Award, MapPin, ExternalLink, Flame, Truck, ImagePlus, X, PlusCircle, FileText, History, Plus as PlusIcon, Minus, Wallet, Hourglass, Undo2, ChevronDown, PackageCheck, ChevronUp, ChevronDown as ChevronDownIcon, ChevronLeft, ChevronRight, Bell, Camera, Cake, Frame, Layers, CalendarClock, UserRound, User, MoreVertical, Upload, Sparkles, Factory, Send, Calculator, Landmark, Globe } from 'lucide-react';
+import { LayoutDashboard, ShoppingBag, Store, IceCream2, Users, Settings, Plus, Pencil, Info, Trash2, CalendarDays, DollarSign, Package, Box, TrendingUp, RefreshCw, Loader2, UserCheck, Phone, MessageCircle, Code2, Check, ThumbsUp, Download, Clock, Target, Percent, UserPlus, Repeat, Award, MapPin, ExternalLink, Flame, Truck, ImagePlus, X, PlusCircle, FileText, History, Plus as PlusIcon, Minus, Wallet, Hourglass, Undo2, ChevronDown, PackageCheck, ChevronUp, ChevronDown as ChevronDownIcon, ChevronLeft, ChevronRight, Bell, Camera, Cake, Frame, Layers, CalendarClock, UserRound, User, MoreVertical, Upload, Sparkles, Factory, Send, Calculator, Landmark, Globe } from 'lucide-react';
 import SalesHeatmap from '@/components/SalesHeatmap';
 import DeliveryMapRules from '@/components/DeliveryMapRules';
 import ErrorBoundary from '@/components/ErrorBoundary';
@@ -190,25 +190,126 @@ function isCoordinateOrUrlGarbage(str) {
   return false;
 }
 
+const ADMIN_HUMAN_REF_REGEX = /\b(?:frente\s+a|frente\s+al|frente\s+[A-ZÁÉÍÓÚÑa-záéíóúñ]|diagonal\s+a|diagonal\s+al|diagonal\s+la|al\s+lado\s+de|entrando\s+por|cerca\s+de|detr[aá]s\s+de|pasando\s+el|pasando\s+la|casa\s+#?[A-Za-z0-9-]+|apto\.?\s+[A-Za-z0-9-]+|apartamento\s+[A-Za-z0-9-]+|piso\s+\d+|port[oó]n\b|reja\b|estacionamiento\b|exactamente\s+en)\b/i;
+
+function cleanLocationAddressText(raw) {
+  if (!raw) return '';
+  const urlRegex = /https?:\/\/[^\s)"'<>]+|(?:maps\.app\.goo\.gl|goo\.gl\/maps|g\.co\/kgs)\/[^\s)"'<>]+/gi;
+  return String(raw)
+    .trim()
+    .replace(urlRegex, '')
+    .replace(/\(\s*\)/g, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
+function isPlaceholderLocationText(text) {
+  return !text || /^(?:Ubicaci[oó]n GPS(?:\s+fijada en mapa)?|Ubicaci[oó]n guardada|Delivery|Pickup(?:\s+en\s+tienda)?|Venta\s+en\s+tienda|Retiro\s+en\s+tienda)$/i.test(text);
+}
+
 function extractDeliveryReference(address, quoteDesc) {
+  if (!address) return '';
+  const cleaned = cleanLocationAddressText(address);
+  if (isPlaceholderLocationText(cleaned) || isCoordinateOrUrlGarbage(cleaned)) {
+    return '';
+  }
+  const hasGeocodedSuffix = /,\s*(?:Maracay(?:\s+\d{4})?|(?:Estado\s+)?Aragua(?:\s+\d{4})?|Parroquia\s+[^,]+|Municipio\s+[^,]+|Venezuela)\.?$/i.test(cleaned);
+  if (!hasGeocodedSuffix && ADMIN_HUMAN_REF_REGEX.test(cleaned)) {
+    return '';
+  }
   if (quoteDesc && String(quoteDesc).includes('DIR_REF:')) {
     const m = String(quoteDesc).match(/DIR_REF:([^|]*)/);
-    if (m && m[1] && m[1].trim()) return m[1].trim();
+    const dirRef = cleanLocationAddressText(m?.[1] || '');
+    if (dirRef && dirRef.toLowerCase() === cleaned.toLowerCase() && !hasGeocodedSuffix) {
+      return '';
+    }
   }
-  if (!address) return '';
-  const raw = String(address).trim();
-  if (!raw || raw === 'Ubicación GPS fijada en mapa' || raw === 'Delivery' || raw === 'Pickup en Tienda') {
+  return cleaned
+    .replace(/^[2-9CFGHJMPQRVWX]{4}(?:\+|\s+)[2-9CFGHJMPQRVWX]{2,3}\s+/i, '')
+    .replace(/\b(?:Urbanizaci[oó]n|Urb\.)\s+/gi, 'Urb ')
+    .replace(/\bUrbanizaci[oó]n\b/gi, 'Urb')
+    .replace(/(?:,\s*(?:Avenida|Av\.?|Calle|C\.|Carrera|Autopista|Carretera)\s+[^,]+)+/gi, '')
+    .replace(/(?:,\s*(?:Parroquia|Municipio)\s+[^,]+)+/gi, '')
+    .replace(/(?:,\s*(?:Maracay(?:\s+\d{4})?|(?:Estado\s+)?Aragua(?:\s+\d{4})?|Venezuela))+\.?$/gi, '')
+    .replace(/\.+$/, '')
+    .trim();
+}
+
+function extractCustomerDeliveryReference(address, quoteDesc, resolvedLocation = '') {
+  let candidate = '';
+  if (quoteDesc && String(quoteDesc).includes('DIR_REF:')) {
+    const m = String(quoteDesc).match(/DIR_REF:([^|]*)/);
+    const cleanedDirRef = cleanLocationAddressText(m?.[1] || '');
+    if (cleanedDirRef && !isPlaceholderLocationText(cleanedDirRef) && !isCoordinateOrUrlGarbage(cleanedDirRef)) {
+      candidate = cleanedDirRef;
+    }
+  }
+  if (!candidate && address) {
+    const cleaned = cleanLocationAddressText(address);
+    const hasGeocodedSuffix = /,\s*(?:Maracay(?:\s+\d{4})?|(?:Estado\s+)?Aragua(?:\s+\d{4})?|Parroquia\s+[^,]+|Municipio\s+[^,]+|Venezuela)\.?$/i.test(cleaned);
+    if (
+      !isPlaceholderLocationText(cleaned) &&
+      !isCoordinateOrUrlGarbage(cleaned) &&
+      !hasGeocodedSuffix &&
+      ADMIN_HUMAN_REF_REGEX.test(cleaned)
+    ) {
+      candidate = cleaned;
+    }
+  }
+  if (
+    candidate &&
+    resolvedLocation &&
+    candidate.trim().toLowerCase() === String(resolvedLocation).trim().toLowerCase()
+  ) {
     return '';
   }
-  const urlRegex = /https?:\/\/[^\s)"'<>]+|(?:maps\.app\.goo\.gl|goo\.gl\/maps|g\.co\/kgs)\/[^\s)"'<>]+/gi;
-  const cleaned = raw.replace(urlRegex, '').replace(/\(\s*\)/g, '').replace(/\s{2,}/g, ' ').trim();
-  if (!cleaned || cleaned === 'Ubicación GPS fijada en mapa' || cleaned === 'Delivery' || cleaned === 'Pickup en Tienda') {
-    return '';
+  return candidate;
+}
+
+function unwrapNoteQuotes(val) {
+  const s = String(val || '').trim();
+  if (s.length >= 2 && s.startsWith('"') && s.endsWith('"') && !s.slice(1, -1).includes('"')) {
+    return s.slice(1, -1).trim();
   }
-  if (isCoordinateOrUrlGarbage(cleaned)) {
-    return '';
+  return s;
+}
+
+function splitOrderNotes(rawText) {
+  const raw = String(rawText || '').trim();
+  if (!raw) return { bagNote: '', importantNote: '' };
+  const bagParts = [];
+  const importantParts = [];
+  const segments = raw.split(/\r?\n|\s*\|\s*/);
+  for (const seg of segments) {
+    const t = seg.trim();
+    if (!t) continue;
+    const mImp = t.match(/^(?:IMPORTANTE|Detalle importante)\s*:\s*(.+)$/i);
+    if (mImp) {
+      const val = unwrapNoteQuotes(mImp[1]);
+      if (val) importantParts.push(val);
+      continue;
+    }
+    const mBag = t.match(/^(?:Nota(?:\s+para\s+la)?\s+bolsa|Nota(?:\s+del)?\s+cliente)\s*:\s*(.+)$/i);
+    if (mBag) {
+      const val = unwrapNoteQuotes(mBag[1]);
+      if (val) bagParts.push(val);
+      continue;
+    }
+    bagParts.push(unwrapNoteQuotes(t));
   }
-  return cleaned;
+  return {
+    bagNote: bagParts.join(' · '),
+    importantNote: importantParts.join(' · '),
+  };
+}
+
+function cleanBankDisplayName(rawBank) {
+  if (!rawBank) return '';
+  let s = String(rawBank).trim();
+  s = s.replace(/\(\s*(?:0\d{3}|9999)\s*\)/g, ' ');
+  s = s.replace(/^\s*(?:0\d{3}|9999)\s*[-–·:/|]?\s*/g, '');
+  s = s.replace(/\s*[-–·:/|]?\s*(?:0\d{3}|9999)\s*$/g, '');
+  return s.replace(/\s{2,}/g, ' ').trim();
 }
 
 function parseWebOrderDetails(order) {
@@ -217,7 +318,9 @@ function parseWebOrderDetails(order) {
       bankName: '',
       ref4: '',
       cleanNotes: '',
+      importantNote: '',
       deliveryReference: '',
+      customerReference: '',
       isExistingCustomer: false,
       prevOrdersCount: 0,
       inputCustomerName: '',
@@ -234,7 +337,14 @@ function parseWebOrderDetails(order) {
   let existingCustomerName = '';
   const qd = String(order.quote_description || '');
   const rawNotes = String(order.notes || '');
-  const deliveryReference = order.delivery_reference || extractDeliveryReference(order.delivery_address, order.quote_description);
+  const deliveryReference =
+    typeof order.delivery_reference === 'string'
+      ? order.delivery_reference
+      : extractDeliveryReference(order.delivery_address, order.quote_description);
+  const customerReference =
+    typeof order.customer_reference === 'string'
+      ? order.customer_reference
+      : extractCustomerDeliveryReference(order.delivery_address, order.quote_description, deliveryReference);
 
   if (qd.includes('BANK:')) {
     const mBank = qd.match(/BANK:([^|]*)/);
@@ -281,7 +391,7 @@ function parseWebOrderDetails(order) {
     }
   }
 
-  let cleanNotes = rawNotes;
+  let filteredNotes = rawNotes;
   if (isWebOrder(order) && rawNotes) {
     const lines = rawNotes.split(/\r?\n/);
     const keptLines = [];
@@ -298,21 +408,22 @@ function parseWebOrderDetails(order) {
       if (/^Método de pago:/i.test(t)) continue;
       if (/^Productos:$/i.test(t)) continue;
       if (/^Total USD:/i.test(t)) continue;
-      const mNotaCliente = t.match(/^Nota(?: del)? cliente:\s*(.+)$/i);
-      if (mNotaCliente) {
-        keptLines.push(mNotaCliente[1].trim());
-        continue;
-      }
       keptLines.push(t);
     }
-    cleanNotes = keptLines.join(' · ');
+    filteredNotes = keptLines.join('\n');
   }
 
+  const { bagNote: cleanNotes, importantNote } = splitOrderNotes(filteredNotes);
+
+  const cleanedBankName = cleanBankDisplayName(bankName);
+
   return {
-    bankName,
+    bankName: cleanedBankName,
     ref4,
     cleanNotes,
+    importantNote,
     deliveryReference,
+    customerReference,
     isExistingCustomer,
     prevOrdersCount,
     inputCustomerName,
@@ -537,6 +648,9 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
   };
   const [typeFilter, setTypeFilter] = useState('all'); // 'all' | 'delivery' | 'pickup'
   const [pedidosLimit, setPedidosLimit] = useState(20);
+  const [openAssignPopoverId, setOpenAssignPopoverId] = useState(null);
+  const [selectingDeliveryTarget, setSelectingDeliveryTarget] = useState(null);
+  const [justAssignedOrderId, setJustAssignedOrderId] = useState(null);
 
   const STATUS_CHIPS = [
     { id: 'all', label: 'Todos', icon: Layers, cls: 'bg-[#501122] text-white' },
@@ -1927,6 +2041,34 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
     }
   };
 
+  const handleSelectDeliveryWithAnim = (orderId, deliveryId) => {
+    if (selectingDeliveryTarget) return;
+    setSelectingDeliveryTarget({ orderId, deliveryId });
+    setTimeout(() => {
+      setOpenAssignPopoverId(null);
+      setSelectingDeliveryTarget(null);
+      assignDelivery(orderId, deliveryId);
+      setJustAssignedOrderId(orderId);
+      setTimeout(() => {
+        setJustAssignedOrderId((prev) => (prev === orderId ? null : prev));
+      }, 650);
+    }, 180);
+  };
+
+  const handleUnassignDeliveryWithAnim = (orderId) => {
+    if (selectingDeliveryTarget) return;
+    setSelectingDeliveryTarget({ orderId, deliveryId: '__unassign__' });
+    setTimeout(() => {
+      setOpenAssignPopoverId(null);
+      setSelectingDeliveryTarget(null);
+      unassignDelivery(orderId);
+      setJustAssignedOrderId(orderId);
+      setTimeout(() => {
+        setJustAssignedOrderId((prev) => (prev === orderId ? null : prev));
+      }, 650);
+    }, 160);
+  };
+
   const formatDate = (iso) => formatCaracasDateTime(iso);
 
   const formatOrderDateTime = (iso) => {
@@ -1934,9 +2076,9 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
     const parts = formatCaracasDateTime(iso, { multiline: true });
     if (!parts) return null;
     return (
-      <div className="text-[9.5px] leading-tight text-[#78686C] mt-0.5">
-        <p className="whitespace-nowrap">{parts.dateStr}</p>
-        <p className="whitespace-nowrap">{parts.timeStr}</p>
+      <div className="leading-tight">
+        <p className="whitespace-nowrap text-[10px] text-[#78686C]">{parts.dateStr}</p>
+        <p className="whitespace-nowrap text-[11.5px] font-semibold text-[#501122] mt-0.5">{parts.timeStr}</p>
       </div>
     );
   };
@@ -1996,6 +2138,35 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
   const unpaidOrders = useMemo(() => safeOrdersList.filter(o => o.status === 'sin_pagar'), [safeOrdersList]);
   const pendingPickups = useMemo(() => safeOrdersList.filter(o => o.order_type === 'pickup' && o.status === 'pendiente'), [safeOrdersList]);
   const availableFlavors = useMemo(() => flavors.filter(f => f.available), [flavors]);
+
+  const flavorLookup = useMemo(() => {
+    const byId = new Map();
+    const byName = new Map();
+    const normalizeKey = (val) =>
+      String(val || '')
+        .trim()
+        .toLowerCase()
+        .replace(/^tiramis[uú]\s+/i, '')
+        .replace(/\s+/g, ' ');
+    for (const f of Array.isArray(flavors) ? flavors : []) {
+      if (!f) continue;
+      if (f.id != null) byId.set(String(f.id), f);
+      if (f.name) byName.set(normalizeKey(f.name), f);
+      if (f.raw_name) byName.set(normalizeKey(f.raw_name), f);
+    }
+    return {
+      getImage: (item) => {
+        if (!item) return null;
+        if (item.flavor?.image) return item.flavor.image;
+        const byIdMatch = item.flavor_id != null ? byId.get(String(item.flavor_id)) : null;
+        if (byIdMatch?.image) return byIdMatch.image;
+        const rawName = item.flavor_name || item.name || item.flavor?.name || '';
+        const key = normalizeKey(rawName);
+        const byNameMatch = key ? byName.get(key) : null;
+        return byNameMatch?.image || null;
+      },
+    };
+  }, [flavors]);
 
   // Orden por prioridades en Pedidos + animación FLIP estilo /mapaentregas
   const ordersForList = useMemo(() => {
@@ -4243,7 +4414,7 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
                     {/* Scheduled date or Wait for notice indicator */}
                     {q.scheduled_for && (
                       <p className="text-[10px] font-semibold text-amber-700 bg-amber-100/70 px-1.5 py-0.5 rounded-md inline-flex items-center gap-1 truncate max-w-full">
-                        <CalendarClock className="h-2.5 w-2.5 shrink-0" />
+                        <Clock className="h-2.5 w-2.5 shrink-0" strokeWidth={2.25} />
                         {formatScheduledDate(q.scheduled_for)}
                       </p>
                     )}
@@ -4377,8 +4548,9 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
                   >
                     {unpaidOrders.map((uo) => {
                       const parsedWeb = parseWebOrderDetails(uo);
-                      const { bankName, ref4, cleanNotes, deliveryReference } = parsedWeb;
-                      const deliveryRef = deliveryReference || uo.delivery_reference || extractDeliveryReference(uo.delivery_address, uo.quote_description);
+                      const { bankName, ref4, cleanNotes, importantNote, deliveryReference, customerReference } = parsedWeb;
+                      const deliveryRef = deliveryReference;
+                      const customerRef = customerReference;
                       const mapsUrl = getGoogleMapsUrl(uo);
 
                       const cleanPhone = String(uo.customer_phone || '').replace(/[^0-9]/g, '');
@@ -4580,18 +4752,28 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
                                   <span className="text-[10px] text-[#501122] bg-[#501122]/10 rounded-md px-1.5 py-0.5 inline-flex items-center gap-1">
                                     <Landmark className="h-3 w-3 shrink-0" />
                                     <span className="font-semibold">
-                                      {bankName || 'Pago Móvil'}{ref4 ? ` · Ref: ${ref4}` : ''}
+                                      {bankName || 'Pago Móvil'}{ref4 ? ` ${ref4}` : ''}
                                     </span>
                                   </span>
                                 )}
                                 {deliveryRef && (
                                   <span
                                     className="text-[10px] text-[#501122] bg-[#F3EBE0]/90 border border-[#501122]/15 rounded-md px-1.5 py-0.5 inline-flex items-center gap-1 font-medium max-w-full"
-                                    title="Punto de referencia de entrega"
+                                    title="Ubicación por zona"
                                     data-testid={`uo-delivery-ref-${uo.id}`}
                                   >
                                     <MapPin className="h-3 w-3 shrink-0 text-[#C27A29]" />
                                     <span className="break-words font-semibold text-[#501122]">{deliveryRef}</span>
+                                  </span>
+                                )}
+                                {customerRef && (
+                                  <span
+                                    className="text-[10px] text-[#501122] bg-[#F3EBE0]/80 border border-[#501122]/10 rounded-md px-1.5 py-0.5 inline-flex items-start gap-1 max-w-full"
+                                    title="Referencia escrita por el cliente"
+                                    data-testid={`uo-customer-ref-${uo.id}`}
+                                  >
+                                    <FileText className="h-3 w-3 mt-0.5 shrink-0 text-[#501122]" />
+                                    <span className="break-words"><strong className="font-semibold">Referencia:</strong> {customerRef}</span>
                                   </span>
                                 )}
                                 {uo.velitas && (
@@ -4600,16 +4782,35 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
                                     <span className="font-semibold">Con velitas</span>
                                   </span>
                                 )}
-                                {uo.receiver_name && (
-                                  <span className="text-[10px] text-[#501122] bg-[#F3EBE0]/80 rounded-md px-1.5 py-0.5 inline-flex items-center gap-1">
+                                {(uo.receiver_name || uo.receiver_phone) && (
+                                  <span
+                                    className="text-[10px] text-[#501122] bg-[#F3EBE0]/80 rounded-md px-1.5 py-0.5 inline-flex items-center gap-1 max-w-full"
+                                    title="Recibe otra persona"
+                                  >
                                     <UserRound className="h-3 w-3 shrink-0" />
-                                    <span className="font-semibold">Recibe: {uo.receiver_name} {uo.receiver_phone ? `(${uo.receiver_phone})` : ''}</span>
+                                    <span className="font-semibold break-words">
+                                      {uo.receiver_name || ''}
+                                      {uo.receiver_name && uo.receiver_phone ? ' · ' : ''}
+                                      {uo.receiver_phone || ''}
+                                    </span>
                                   </span>
                                 )}
                                 {cleanNotes && (
-                                  <span className="text-[10px] text-[#501122] bg-[#F3EBE0]/80 rounded-md px-1.5 py-0.5 inline-flex items-center gap-1">
-                                    <FileText className="h-3 w-3 shrink-0" />
-                                    <span>{cleanNotes}</span>
+                                  <span
+                                    className="text-[10px] text-[#501122] bg-[#F3EBE0]/80 rounded-md px-1.5 py-0.5 inline-flex items-start gap-1 max-w-full"
+                                    title="Nota para la bolsa"
+                                  >
+                                    <Pencil className="h-3 w-3 mt-0.5 shrink-0 text-[#501122]" />
+                                    <span className="break-words">{cleanNotes}</span>
+                                  </span>
+                                )}
+                                {importantNote && (
+                                  <span
+                                    className="text-[10px] text-[#854D0E] bg-[#FEF3C7]/75 border border-[#FDE68A] rounded-md px-1.5 py-0.5 inline-flex items-start gap-1 max-w-full"
+                                    title="Importante"
+                                  >
+                                    <Info className="h-3 w-3 mt-0.5 shrink-0 text-[#C27A29]" />
+                                    <span className="break-words">{importantNote}</span>
                                   </span>
                                 )}
                               </div>
@@ -4795,13 +4996,14 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
                   const highlightMode = orderCardHighlights[String(o.id)] || null;
                   const highlightClass = highlightMode ? 'z-10' : '';
                   const webOrder = isWebOrder(o);
-                  const { bankName: webBank, ref4: webRef, cleanNotes, deliveryReference } = parseWebOrderDetails(o);
-                  const deliveryRef = deliveryReference || o.delivery_reference || extractDeliveryReference(o.delivery_address, o.quote_description);
+                  const { bankName: webBank, ref4: webRef, cleanNotes, importantNote, deliveryReference, customerReference } = parseWebOrderDetails(o);
+                  const deliveryRef = deliveryReference;
+                  const customerRef = customerReference;
                   const typeConfig = {
-                    tienda: { icon: Store, bg: 'bg-emerald-100 text-emerald-800 border-emerald-200', badgeBg: 'bg-emerald-100 text-emerald-800', border: '!border-l-4 !border-l-emerald-600', label: 'Tienda' },
-                    pickup: { icon: ShoppingBag, bg: 'bg-[#C27A29]/15 text-[#C27A29] border-[#C27A29]/30', badgeBg: 'bg-[#C27A29]/15 text-[#C27A29]', border: '!border-l-4 !border-l-amber-400', label: 'Pickup' },
-                    delivery: { icon: Truck, bg: 'bg-blue-100 text-blue-800 border-blue-200', badgeBg: 'bg-blue-50 text-blue-700', border: '!border-l-4 !border-l-blue-500', label: 'Delivery' },
-                  }[o.order_type] || { icon: Truck, bg: 'bg-blue-100 text-blue-800 border-blue-200', badgeBg: 'bg-blue-50 text-blue-700', border: '!border-l-4 !border-l-blue-500', label: 'Delivery' };
+                    tienda: { icon: Store, bg: 'bg-emerald-100 text-emerald-800 border-emerald-200', border: '!border-l-4 !border-l-emerald-600', label: 'Tienda' },
+                    pickup: { icon: ShoppingBag, bg: 'bg-[#C27A29]/15 text-[#C27A29] border-[#C27A29]/30', border: '!border-l-4 !border-l-amber-400', label: 'Pickup' },
+                    delivery: { icon: Truck, bg: 'bg-blue-100 text-blue-800 border-blue-200', border: '!border-l-4 !border-l-blue-500', label: 'Delivery' },
+                  }[o.order_type] || { icon: Truck, bg: 'bg-blue-100 text-blue-800 border-blue-200', border: '!border-l-4 !border-l-blue-500', label: 'Delivery' };
                   const TypeIcon = typeConfig.icon;
 
                   return (
@@ -4821,9 +5023,6 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
                         <div className="flex items-center gap-2 flex-wrap">
                           <span className="font-heading text-[#501122] text-sm font-bold truncate">{o.customer_name}</span>
                           <Badge className={`${statusColors[o.status]} rounded-full px-2 py-0.5 text-[9px] font-bold uppercase tracking-wider border-0 pointer-events-none hover:bg-current/0 shrink-0`}>{statusLabels[o.status]}</Badge>
-                          <Badge className={`${typeConfig.badgeBg} rounded-full px-2 py-0.5 text-[9px] font-bold uppercase tracking-wider border-0 pointer-events-none shrink-0`}>
-                            <TypeIcon className="h-2.5 w-2.5 inline mr-0.5" />{typeConfig.label}
-                          </Badge>
                           {webOrder ? (
                             <span
                               className="text-[10px] text-[#78686C] shrink-0 inline-flex items-center gap-1 bg-[#F3EBE0]/80 border border-[#501122]/10 px-1.5 py-0.5 rounded-md"
@@ -4838,24 +5037,34 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
                           )}
                         </div>
                         <p className="text-xs text-[#78686C] mt-0.5">{o.items?.map(i => `${i.flavor_name} x${i.quantity}`).join(', ')}</p>
-                        {(cleanNotes || deliveryRef || o.scheduled_for || isWaitNoticeDelivery || o.velitas || o.receiver_name || o.receiver_phone || (webOrder && (webBank || webRef))) && (
-                          <div className="mt-1 flex flex-wrap gap-1" data-testid={`order-meta-${o.id}`}>
+                        {(cleanNotes || importantNote || deliveryRef || customerRef || o.scheduled_for || isWaitNoticeDelivery || o.velitas || o.receiver_name || o.receiver_phone || (webOrder && (webBank || webRef))) && (
+                          <div className="mt-1.5 flex flex-wrap items-center justify-start gap-1" data-testid={`order-meta-${o.id}`}>
                             {webOrder && (webBank || webRef) && (
                               <span className="text-[10px] text-[#501122] bg-[#501122]/10 rounded-md px-1.5 py-0.5 inline-flex items-center gap-1" title="Banco y referencia del pago" data-testid={`order-bank-ref-${o.id}`}>
                                 <Landmark className="h-3 w-3 shrink-0" />
                                 <span className="font-semibold">
-                                  {webBank || 'Pago Móvil'}{webRef ? ` · Ref: ${webRef}` : ''}
+                                  {webBank || 'Pago Móvil'}{webRef ? ` ${webRef}` : ''}
                                 </span>
                               </span>
                             )}
                             {deliveryRef && (
                               <span
                                 className="text-[10px] text-[#501122] bg-[#F3EBE0]/90 border border-[#501122]/15 rounded-md px-1.5 py-0.5 inline-flex items-start gap-1 max-w-full"
-                                title="Punto de referencia de entrega"
+                                title="Ubicación por zona"
                                 data-testid={`order-delivery-ref-${o.id}`}
                               >
                                 <MapPin className="h-3 w-3 mt-0.5 shrink-0 text-[#C27A29]" />
                                 <span className="break-words font-semibold text-[#501122]">{deliveryRef}</span>
+                              </span>
+                            )}
+                            {customerRef && (
+                              <span
+                                className="text-[10px] text-[#501122] bg-[#F3EBE0]/80 border border-[#501122]/10 rounded-md px-1.5 py-0.5 inline-flex items-start gap-1 max-w-full"
+                                title="Referencia escrita por el cliente"
+                                data-testid={`order-customer-ref-${o.id}`}
+                              >
+                                <FileText className="h-3 w-3 mt-0.5 shrink-0 text-[#501122]" />
+                                <span className="break-words"><strong className="font-semibold">Referencia:</strong> {customerRef}</span>
                               </span>
                             )}
                             {isWaitNoticeDelivery && (
@@ -4865,8 +5074,8 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
                               </span>
                             )}
                             {o.scheduled_for && (
-                              <span className="text-[10px] text-[#501122] bg-[#F3EBE0]/80 rounded-md px-1.5 py-0.5 inline-flex items-center gap-1 font-medium" title="Pedido programado" data-testid={`order-scheduled-${o.id}`}>
-                                <CalendarClock className="h-3 w-3 shrink-0 text-[#501122]" />
+                              <span className="text-[10px] text-[#501122] bg-[#F3EBE0]/90 border border-[#501122]/15 rounded-md px-1.5 py-0.5 inline-flex items-center gap-1 font-semibold" title="Pedido programado" data-testid={`order-scheduled-${o.id}`}>
+                                <Clock className="h-3 w-3 shrink-0 text-[#C27A29]" strokeWidth={2.25} />
                                 <span>{formatScheduledDate(o.scheduled_for)}</span>
                               </span>
                             )}
@@ -4879,8 +5088,7 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
                             {(o.receiver_name || o.receiver_phone) && (
                               <span className="text-[10px] text-[#501122] bg-[#F3EBE0]/80 rounded-md px-1.5 py-0.5 inline-flex items-center gap-1 max-w-full" title="Recibe otra persona" data-testid={`order-receiver-${o.id}`}>
                                 <UserRound className="h-3 w-3 shrink-0" />
-                                <span className="font-semibold">Recibe:</span>
-                                <span className="break-words">
+                                <span className="font-semibold break-words">
                                   {o.receiver_name || ''}
                                   {o.receiver_name && o.receiver_phone ? ' · ' : ''}
                                   {o.receiver_phone || ''}
@@ -4888,15 +5096,86 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
                               </span>
                             )}
                             {cleanNotes && (
-                              <span className="text-[10px] text-[#501122] bg-[#F3EBE0]/80 rounded-md px-1.5 py-0.5 inline-flex items-start gap-1 max-w-full" data-testid={`order-notes-${o.id}`}>
-                                <FileText className="h-3 w-3 mt-0.5 shrink-0" />
+                              <span
+                                className="text-[10px] text-[#501122] bg-[#F3EBE0]/80 rounded-md px-1.5 py-0.5 inline-flex items-start gap-1 max-w-full"
+                                title="Nota para la bolsa"
+                                data-testid={`order-notes-${o.id}`}
+                              >
+                                <Pencil className="h-3 w-3 mt-0.5 shrink-0 text-[#501122]" />
                                 <span className="break-words">{cleanNotes}</span>
+                              </span>
+                            )}
+                            {importantNote && (
+                              <span
+                                className="text-[10px] text-[#854D0E] bg-[#FEF3C7]/75 border border-[#FDE68A] rounded-md px-1.5 py-0.5 inline-flex items-start gap-1 max-w-full"
+                                title="Importante"
+                                data-testid={`order-important-${o.id}`}
+                              >
+                                <Info className="h-3 w-3 mt-0.5 shrink-0 text-[#C27A29]" />
+                                <span className="break-words">{importantNote}</span>
                               </span>
                             )}
                           </div>
                         )}
                       </div>
                     </div>
+                    {Array.isArray(o.items) && o.items.length > 0 && (
+                      <div
+                        className="flex flex-wrap items-center gap-1.5 pb-2 md:py-1 pl-11 md:pl-0 md:justify-end shrink-0 md:max-w-[240px] lg:max-w-[300px]"
+                        data-testid={`order-items-visual-${o.id}`}
+                      >
+                        {o.items.map((it, itemIdx) => {
+                          const itemLabel = it.flavor_name || it.name || 'Tiramisú';
+                          const itemImage = flavorLookup.getImage(it);
+                          const initials = itemLabel
+                            .split(/\s+/)
+                            .filter(Boolean)
+                            .slice(0, 2)
+                            .map((w) => w[0])
+                            .join('')
+                            .toUpperCase() || 'T';
+                          return (
+                            <div
+                              key={it.id || `${o.id}-item-${itemIdx}`}
+                              className="relative w-9 h-9 sm:w-10 sm:h-10 shrink-0 select-none"
+                              title={`${itemLabel} x${it.quantity}`}
+                              data-testid={`order-item-thumb-${o.id}-${itemIdx}`}
+                            >
+                              <div className="w-full h-full rounded-2xl border border-[#501122]/25 bg-[#FFFEE8] overflow-hidden shadow-2xs flex items-center justify-center">
+                                {itemImage ? (
+                                  <>
+                                    <img
+                                      src={itemImage}
+                                      alt={itemLabel}
+                                      referrerPolicy="no-referrer"
+                                      className="w-full h-full object-cover"
+                                      onError={(e) => {
+                                        e.currentTarget.style.display = 'none';
+                                        const fb = e.currentTarget.nextElementSibling;
+                                        if (fb) fb.style.display = 'flex';
+                                      }}
+                                    />
+                                    <span className="hidden w-full h-full items-center justify-center bg-[#F3EBE0] font-heading text-[10px] font-bold text-[#501122]">
+                                      {initials}
+                                    </span>
+                                  </>
+                                ) : (
+                                  <span className="w-full h-full flex items-center justify-center bg-[#F3EBE0] font-heading text-[10px] font-bold text-[#501122]">
+                                    {initials}
+                                  </span>
+                                )}
+                              </div>
+                              <span
+                                className="absolute -bottom-2 left-1/2 -translate-x-1/2 min-w-[14px] h-[14px] px-[3px] rounded-full bg-[#501122] text-white font-['Outfit',sans-serif] not-italic text-[8.5px] font-bold tabular-nums leading-none flex items-center justify-center ring-1 ring-white shadow-xs"
+                                data-testid={`order-item-qty-${o.id}-${itemIdx}`}
+                              >
+                                {it.quantity}
+                              </span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
                     <div className="flex items-center gap-3 md:gap-4 shrink-0 justify-between md:justify-end border-t md:border-t-0 pt-2 md:pt-0 border-[#501122]/10">
                       <div className="text-right text-[10px] space-y-0 relative shrink-0 min-w-[125px]">
                         <p><span className="text-[#78686C]">Producto:</span> <span className="font-semibold text-[#501122]">{formatUSD(o.items_total || 0)}</span> <span className="text-[#78686C]">/ {formatVES(o.items_total || 0, rate)}</span></p>
@@ -4916,58 +5195,109 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
                       </div>
                       <div className="flex items-center gap-2 shrink-0 justify-end">
                         {o.order_type === 'delivery' && ['pendiente', 'sin_pagar', 'en_camino'].includes(o.status) ? (
-                          <Popover>
+                          <Popover
+                            open={openAssignPopoverId === o.id}
+                            onOpenChange={(isOpen) => {
+                              if (!isOpen) setSelectingDeliveryTarget(null);
+                              setOpenAssignPopoverId(isOpen ? o.id : null);
+                            }}
+                          >
                             <PopoverTrigger asChild>
-                              <button type="button" className="flex items-center gap-2 rounded-full hover:bg-[#F3EBE0]/60 transition-colors px-1 py-1" data-testid={`assign-delivery-btn-${o.id}`} title={o.delivery_id ? 'Cambiar delivery' : 'Asignar delivery'}>
-                                {o.delivery_id ? (
-                                  <Avatar src={o.delivery_photo_url} name={o.delivery_name} size={38} testId={`order-delivery-avatar-${o.id}`} />
-                                ) : (
-                                  <div className="w-9 h-9 rounded-full border-2 border-dashed border-[#501122]/30 flex items-center justify-center text-[#501122]/50">
-                                    <Truck className="h-4 w-4" />
-                                  </div>
-                                )}
-                                <div className="text-right">
-                                  <p className="text-[10px] font-semibold text-[#501122]">{o.delivery_name || 'Asignar'}</p>
+                              <button type="button" className="flex items-center gap-2 rounded-full hover:bg-[#F3EBE0]/60 active:scale-95 transition-all duration-150 px-1 py-1" data-testid={`assign-delivery-btn-${o.id}`} title={o.delivery_id ? `${o.delivery_name || 'Repartidor'} · Cambiar delivery` : 'Asignar delivery'}>
+                                <div className={justAssignedOrderId === o.id ? 'assign-delivery-avatar-pop' : ''}>
+                                  {o.delivery_id ? (
+                                    <Avatar src={o.delivery_photo_url} name={o.delivery_name} size={38} testId={`order-delivery-avatar-${o.id}`} />
+                                  ) : (
+                                    <div className="w-[38px] h-[38px] rounded-full border-2 border-dashed border-[#501122]/30 flex items-center justify-center text-[#501122]/50 shrink-0">
+                                      <Truck className="h-4 w-4" />
+                                    </div>
+                                  )}
+                                </div>
+                                <div className="text-right min-w-[66px]">
                                   {formatOrderDateTime(o.created_at)}
                                 </div>
                               </button>
                             </PopoverTrigger>
-                            <PopoverContent className="w-64 p-2 rounded-2xl border-[#501122]/10" align="end" data-testid={`assign-popover-${o.id}`}>
+                            <PopoverContent className="assign-delivery-popover w-64 p-2 rounded-2xl border-[#501122]/10 shadow-xl" align="end" data-testid={`assign-popover-${o.id}`}>
                               <p className="text-[10px] uppercase tracking-wider text-[#78686C] font-semibold px-2 py-1">Elegir delivery</p>
                               <div className="max-h-64 overflow-y-auto space-y-1">
-                                {users.filter(u => u.role === 'delivery' && u.id !== o.delivery_id).map(u => (
-                                  <PopoverClose key={u.id} asChild>
-                                    <button type="button" onClick={() => assignDelivery(o.id, u.id)} className="w-full flex items-center gap-2 px-2 py-1.5 rounded-xl hover:bg-[#F3EBE0]/70 transition-colors text-left" data-testid={`assign-option-${o.id}-${u.id}`}>
-                                      <Avatar src={u.photo_data_url} name={u.name} size={32} />
-                                      <span className="text-sm text-[#501122] font-medium truncate">{u.name}</span>
+                                {users.filter(u => u.role === 'delivery' && u.id !== o.delivery_id).map((u, idx) => {
+                                  const isSelected = selectingDeliveryTarget?.orderId === o.id && selectingDeliveryTarget?.deliveryId === u.id;
+                                  return (
+                                    <button
+                                      key={u.id}
+                                      type="button"
+                                      onClick={() => handleSelectDeliveryWithAnim(o.id, u.id)}
+                                      style={{ animationDelay: `${Math.min(idx, 6) * 35}ms` }}
+                                      className={`assign-delivery-option w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-xl transition-all duration-150 text-left ${
+                                        isSelected
+                                          ? 'bg-[#3F634A]/15 ring-1 ring-[#3F634A]/40 scale-[0.98]'
+                                          : 'hover:bg-[#F3EBE0]/80 active:scale-[0.97]'
+                                      }`}
+                                      data-testid={`assign-option-${o.id}-${u.id}`}
+                                    >
+                                      <div className="flex items-center gap-2 min-w-0">
+                                        <Avatar src={u.photo_data_url} name={u.name} size={32} />
+                                        <span className={`text-sm font-medium truncate ${isSelected ? 'text-[#3F634A] font-semibold' : 'text-[#501122]'}`}>{u.name}</span>
+                                      </div>
+                                      {isSelected && (
+                                        <span className="assign-delivery-check-pop w-5 h-5 rounded-full bg-[#3F634A] text-white flex items-center justify-center shrink-0">
+                                          <Check className="h-3 w-3" strokeWidth={3} />
+                                        </span>
+                                      )}
                                     </button>
-                                  </PopoverClose>
-                                ))}
+                                  );
+                                })}
                                 {users.filter(u => u.role === 'delivery' && u.id !== o.delivery_id).length === 0 && (
                                   <p className="text-xs text-[#78686C] px-2 py-2">No hay otros deliverys disponibles</p>
                                 )}
-                                {o.delivery_id && (
-                                  <PopoverClose asChild>
-                                    <button type="button" onClick={() => unassignDelivery(o.id)} className="w-full flex items-center gap-2 px-2 py-1.5 rounded-xl hover:bg-red-50 transition-colors text-left text-red-500" data-testid={`unassign-option-${o.id}`}>
-                                      <div className="w-8 h-8 rounded-full bg-red-100 flex items-center justify-center">
-                                        <Undo2 className="h-3.5 w-3.5" />
+                                {o.delivery_id && (() => {
+                                  const isUnassigning = selectingDeliveryTarget?.orderId === o.id && selectingDeliveryTarget?.deliveryId === '__unassign__';
+                                  return (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleUnassignDeliveryWithAnim(o.id)}
+                                      className={`assign-delivery-option w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-xl transition-all duration-150 text-left text-red-500 ${
+                                        isUnassigning
+                                          ? 'bg-red-100 ring-1 ring-red-300 scale-[0.98]'
+                                          : 'hover:bg-red-50 active:scale-[0.97]'
+                                      }`}
+                                      data-testid={`unassign-option-${o.id}`}
+                                    >
+                                      <div className="flex items-center gap-2">
+                                        <div className="w-8 h-8 rounded-full bg-red-100 flex items-center justify-center">
+                                          <Undo2 className="h-3.5 w-3.5" />
+                                        </div>
+                                        <span className="text-sm font-medium">Devolver a Disponibles</span>
                                       </div>
-                                      <span className="text-sm font-medium">Devolver a Disponibles</span>
+                                      {isUnassigning && (
+                                        <span className="assign-delivery-check-pop w-5 h-5 rounded-full bg-red-500 text-white flex items-center justify-center shrink-0">
+                                          <Check className="h-3 w-3" strokeWidth={3} />
+                                        </span>
+                                      )}
                                     </button>
-                                  </PopoverClose>
-                                )}
+                                  );
+                                })()}
                               </div>
                             </PopoverContent>
                           </Popover>
                         ) : (
-                          <div className="flex items-center gap-2">
-                            {o.delivery_id && (
+                          <div className="flex items-center gap-2 px-1 py-1" title={o.delivery_name || (o.order_type === 'pickup' ? 'Pickup en tienda' : o.order_type === 'tienda' ? 'Venta en tienda' : undefined)}>
+                            {o.delivery_id ? (
                               <Avatar src={o.delivery_photo_url} name={o.delivery_name} size={38} testId={`order-delivery-avatar-${o.id}`} />
+                            ) : (
+                              <div
+                                className="w-[38px] h-[38px] rounded-full border-2 border-dashed border-[#501122]/30 flex items-center justify-center shrink-0"
+                                data-testid={`order-lubo-placeholder-${o.id}`}
+                              >
+                                <img
+                                  src="/isotipo.svg"
+                                  alt="Lubo's"
+                                  className="w-[18px] h-[18px] object-contain opacity-45 pointer-events-none select-none"
+                                />
+                              </div>
                             )}
-                            <div className="text-right">
-                              <p className="text-[10px] font-semibold text-[#501122] truncate max-w-[110px]">
-                                {o.delivery_name || (o.order_type === 'tienda' ? 'Venta en tienda' : o.order_type === 'pickup' ? 'Pickup en tienda' : 'Sin delivery')}
-                              </p>
+                            <div className="text-right min-w-[66px]">
                               {formatOrderDateTime(o.created_at)}
                             </div>
                           </div>
@@ -4987,8 +5317,9 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
                       {(o.order_type === 'pickup' || o.order_type === 'tienda') && o.status === 'pendiente' && (
                         <button type="button" onClick={() => updateStatus(o.id, 'entregado')} data-testid={`admin-pickup-deliver-inline-${o.id}`}
                           title="Marcar como Entregado"
-                          className="flex items-center gap-1 h-8 px-3 rounded-full bg-[#3F634A] hover:bg-[#2E4A37] text-white text-[11px] font-bold uppercase tracking-wider shadow-sm shrink-0">
-                          <PackageCheck className="h-3.5 w-3.5" />Entregado
+                          aria-label="Marcar como Entregado"
+                          className="flex items-center justify-center h-8 w-8 rounded-full bg-[#3F634A] hover:bg-[#2E4A37] text-white shadow-sm shrink-0 transition-colors">
+                          <ThumbsUp className="h-4 w-4" strokeWidth={2.2} />
                         </button>
                       )}
                       {['pendiente', 'sin_pagar'].includes(o.status) && (
@@ -4996,7 +5327,7 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
                           title={o.prepared ? `Preparado por ${o.prepared_by_name || '-'}` : 'Marcar como preparado/listo'}
                           className={`flex items-center justify-center h-8 w-8 rounded-full transition-all shrink-0
                             ${o.prepared ? 'bg-[#3F634A] text-white shadow-sm' : 'bg-white border border-[#501122]/15 text-[#78686C] hover:border-[#3F634A]/40 hover:text-[#3F634A]'}`}>
-                          <Check className="h-4 w-4" strokeWidth={3.5} />
+                          <Box className="h-4 w-4" strokeWidth={2.2} />
                         </button>
                       )}
                       <Popover>
@@ -5019,7 +5350,7 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
                                 data-testid={`mark-delivered-order-${o.id}`}
                                 className="w-full text-left px-3 py-2 text-xs font-semibold text-[#3F634A] hover:bg-[#3F634A]/10 rounded-xl flex items-center gap-2 transition-colors cursor-pointer"
                               >
-                                <PackageCheck className="h-3.5 w-3.5 text-[#3F634A]" />
+                                <ThumbsUp className="h-3.5 w-3.5 text-[#3F634A]" strokeWidth={2.2} />
                                 <span>Marcar como entregado</span>
                               </button>
                             </PopoverClose>

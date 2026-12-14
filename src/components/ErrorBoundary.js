@@ -13,6 +13,21 @@ export default class ErrorBoundary extends Component {
 
   componentDidCatch(error, errorInfo) {
     console.error('ErrorBoundary caught:', error, errorInfo);
+    const msg = String(error?.message || error || '');
+    const isChunkErr =
+      msg.includes('Failed to fetch dynamically imported module') ||
+      msg.includes('Importing a module script failed') ||
+      msg.includes('error loading dynamically imported module') ||
+      msg.includes('Loading chunk') ||
+      msg.includes('ChunkLoadError');
+    if (isChunkErr && typeof window !== 'undefined' && window.sessionStorage) {
+      const storageKey = 'lubos:error-boundary-chunk-reload';
+      const lastReload = Number(window.sessionStorage.getItem(storageKey) || '0');
+      if (Date.now() - lastReload > 15000) {
+        window.sessionStorage.setItem(storageKey, String(Date.now()));
+        window.location.reload();
+      }
+    }
   }
 
   render() {

@@ -522,8 +522,15 @@ export default function OrderForm({ onSuccess, initialQuote, onCancelQuote, init
     const hasCompleteWrittenLocs =
       locs.length > 0 &&
       locs.every(l => {
-        const text = String(l?.full_address || l?.formatted_address || l?.label || l?.short_address || '');
-        return text && !/^(Pin\s*\(|-?\d{1,2}\.\d{2,}\s*,\s*-?\d{1,3}\.\d{2,})/i.test(text.trim());
+        const text = String(l?.full_address || l?.formatted_address || l?.label || l?.short_address || '').trim();
+        if (!text) return false;
+        if (/^(Pin\s*\(|Ubicaci[oó]n guardada|-?\d{1,2}\.\d{2,}\s*,\s*-?\d{1,3}\.\d{2,})/i.test(text)) return false;
+        if (/,\s*(?:Maracay|(?:Estado\s+)?Aragua)\.?$/i.test(text) || /\.$/.test(text)) return false;
+        const firstPart = text.split(',')[0]?.trim() || '';
+        if (/^(Av\.?|Avenida|Calle|C\.|Carrera|Vereda|Pasaje|Callej[oó]n|Autopista|Carretera|Barrio|Sector|Parcelamiento|Conjunto|Residencias|Res\.|Condominio|Maracay|Aragua)\b/i.test(firstPart)) {
+          return false;
+        }
+        return true;
       });
     if (hasCompleteWrittenLocs) {
       fetchedSavedLocsRef.current.add(custIdStr);
@@ -1697,7 +1704,9 @@ export default function OrderForm({ onSuccess, initialQuote, onCancelQuote, init
                     const cleanedAddrName = rawAddrName
                       .replace(/\b(?:Urbanizaci[oó]n|Urb\.)\s+/gi, 'Urb ')
                       .replace(/\bUrbanizaci[oó]n\b/gi, 'Urb')
-                      .replace(/,\s*(?:Estado\s+)?Aragua\.?$/i, '.')
+                      .replace(/(?:,\s*(?:Avenida|Av\.?|Calle|C\.|Carrera|Autopista|Carretera)\s+[^,]+)+/gi, '')
+                      .replace(/(?:,\s*(?:Maracay|(?:Estado\s+)?Aragua))+\.?$/gi, '')
+                      .replace(/\.+$/, '')
                       .replace(/^Pin\s*\([^)]+\)$/i, '')
                       .replace(/^-?\d{1,2}\.\d{2,}\s*,\s*-?\d{1,3}\.\d{2,}$/, '')
                       .trim();
@@ -1707,7 +1716,9 @@ export default function OrderForm({ onSuccess, initialQuote, onCancelQuote, init
                         key={loc.id || `${loc.lat}_${loc.lng}_${idx}`}
                         type="button"
                         onClick={() => {
-                          if (cleanedAddrName && loc.lat != null && loc.lng != null) {
+                          const firstPart = cleanedAddrName.split(',')[0]?.trim() || '';
+                          const isStaleStreetOrMicro = /^(Av\.?|Avenida|Calle|C\.|Carrera|Vereda|Pasaje|Callej[oó]n|Autopista|Carretera|Barrio|Sector|Parcelamiento|Conjunto|Residencias|Res\.|Condominio)\b/i.test(firstPart);
+                          if (cleanedAddrName && !isStaleStreetOrMicro && loc.lat != null && loc.lng != null) {
                             selectedPlaceMetaRef.current = {
                               lat: Number(loc.lat),
                               lng: Number(loc.lng),

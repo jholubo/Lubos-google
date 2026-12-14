@@ -37,7 +37,9 @@ function formatPhoneForWhatsApp(phone) {
   return digits;
 }
 
-function TrackingLiveMap({
+function TrackingLiveMapInner({
+  isLoaded,
+  loadError,
   storeCoords,
   deliveryCoords,
   driver,
@@ -127,18 +129,18 @@ function TrackingLiveMap({
     (map) => {
       if (!map || !window.google?.maps) return;
       const pts = [];
-    if (
-      hasStore &&
-      (!hasDriverLive ||
-        getDistanceMeters(
-          Number(storeCoords.lat),
-          Number(storeCoords.lng),
-          Number(effectiveDriverCoords.lat),
-          Number(effectiveDriverCoords.lng)
-        ) < 60)
-    ) {
-      pts.push({ lat: Number(storeCoords.lat), lng: Number(storeCoords.lng) });
-    }
+      if (
+        hasStore &&
+        (!hasDriverLive ||
+          getDistanceMeters(
+            Number(storeCoords.lat),
+            Number(storeCoords.lng),
+            Number(effectiveDriverCoords.lat),
+            Number(effectiveDriverCoords.lng)
+          ) < 60)
+      ) {
+        pts.push({ lat: Number(storeCoords.lat), lng: Number(storeCoords.lng) });
+      }
       if (hasDelivery) pts.push({ lat: Number(deliveryCoords.lat), lng: Number(deliveryCoords.lng) });
       if (hasDriverLive) pts.push({ lat: Number(effectiveDriverCoords.lat), lng: Number(effectiveDriverCoords.lng) });
       for (const stop of validPriorStops) {
@@ -252,37 +254,34 @@ function TrackingLiveMap({
     roadDrivers: liveRouteDrivers,
     orderPoints: liveRouteOrders,
     resolveColor: deliveryColor,
-    enabled: Boolean(isEnCamino && hasDelivery),
+    enabled: Boolean(isLoaded && isEnCamino && hasDelivery),
     fallbackOrigin: hasStore ? storeCoords : null,
   });
 
+  if (loadError) {
+    return (
+      <div className="w-full h-[384px] sm:h-[445px] bg-[#EFE7DD] flex items-center justify-center p-6 text-center">
+        <p className="text-xs font-bold text-[#9F1239]">No se pudo cargar el mapa en este momento.</p>
+      </div>
+    );
+  }
+
+  if (!isLoaded) {
+    return (
+      <div className="w-full h-[384px] sm:h-[445px] bg-[#EFE7DD] flex flex-col items-center justify-center gap-2 p-6">
+        <Loader2 className="h-6 w-6 animate-spin text-[#501122]" />
+        <span className="text-xs font-bold text-[#78686C]">Cargando mapa en tiempo real...</span>
+      </div>
+    );
+  }
+
   return (
-    <SafeMapsLoader>
-      {({ isLoaded, loadError }) => {
-        if (loadError) {
-          return (
-            <div className="w-full h-[384px] sm:h-[445px] bg-[#EFE7DD] flex items-center justify-center p-6 text-center">
-              <p className="text-xs font-bold text-[#9F1239]">No se pudo cargar el mapa en este momento.</p>
-            </div>
-          );
-        }
-
-        if (!isLoaded) {
-          return (
-            <div className="w-full h-[384px] sm:h-[445px] bg-[#EFE7DD] flex flex-col items-center justify-center gap-2 p-6">
-              <Loader2 className="h-6 w-6 animate-spin text-[#501122]" />
-              <span className="text-xs font-bold text-[#78686C]">Cargando mapa en tiempo real...</span>
-            </div>
-          );
-        }
-
-        return (
-          <div className="relative w-full h-[384px] sm:h-[445px] bg-[#EFE7DD] overflow-hidden select-none">
-            <GoogleMap
-              mapContainerStyle={{ width: '100%', height: '100%' }}
-              options={mapOptions}
-              onLoad={handleMapLoad}
-            >
+    <div className="relative w-full h-[384px] sm:h-[445px] bg-[#EFE7DD] overflow-hidden select-none">
+      <GoogleMap
+        mapContainerStyle={{ width: '100%', height: '100%' }}
+        options={mapOptions}
+        onLoad={handleMapLoad}
+      >
               {/* 1. MARCADOR DE LA TIENDA (PIN DE UBICACIÓN CON 'L' DE LUBOS) - Solo cuando no hay paradas previas en ruta para no confundir con la parada previa */}
               {hasStore && validPriorStops.length === 0 && (
                 <OverlayViewF
@@ -415,8 +414,15 @@ function TrackingLiveMap({
               aria-hidden="true"
             />
           </div>
-        );
-      }}
+  );
+}
+
+function TrackingLiveMap(props) {
+  return (
+    <SafeMapsLoader>
+      {({ isLoaded, loadError }) => (
+        <TrackingLiveMapInner isLoaded={isLoaded} loadError={loadError} {...props} />
+      )}
     </SafeMapsLoader>
   );
 }
@@ -427,6 +433,8 @@ export default function OrderTrackingPage() {
 
   const [loading, setLoading] = useState(true);
   const [trackingData, setTrackingData] = useState(null);
+  const trackingDataRef = useRef(null);
+  trackingDataRef.current = trackingData;
   const [liveDriverCoords, setLiveDriverCoords] = useState(null);
 
   // Control de geolocalización obligatoria por seguridad del repartidor
@@ -503,6 +511,7 @@ export default function OrderTrackingPage() {
           navigate(data.redirect_to || '/', { replace: true });
           return;
         }
+        trackingDataRef.current = data;
         setTrackingData(data);
         if (data.driver?.location) {
           setLiveDriverCoords(data.driver.location);
@@ -527,12 +536,24 @@ export default function OrderTrackingPage() {
     if (!orderId) return;
 
     let es = null;
+    let hadSseError = false;
     try {
       es = new EventSource('/api/events');
+      es.onopen = () => {
+        if (hadSseError) {
+          hadSseError = false;
+          fetchTrackingInfo(true);
+        }
+      };
+      es.onerror = () => {
+        hadSseError = true;
+      };
       es.onmessage = (e) => {
         try {
           const data = JSON.parse(e.data);
           if (!data || !data.event) return;
+
+          const current = trackingDataRef.current;
 
           // Si el pedido cambia de estado, preparacion, repartidor asignado o se entrega una parada previa del mismo repartidor -> sincronizar una vez
           if (
@@ -542,23 +563,25 @@ export default function OrderTrackingPage() {
           ) {
             const changedId = data.payload?.order_id || data.payload?.id;
             const changedDeliveryId = data.payload?.order?.delivery_id || data.payload?.delivery_id;
-            if (!changedId || String(changedId) === String(orderId)) {
+            const trackedOrderId = current?.order?.id;
+            if (
+              !changedId ||
+              String(changedId) === String(orderId) ||
+              (trackedOrderId && String(changedId) === String(trackedOrderId))
+            ) {
               fetchTrackingInfo(true);
             } else {
-              setTrackingData((prev) => {
-                const currentDriverId = prev?.driver?.id;
-                const isPriorStop =
-                  Array.isArray(prev?.prior_stops) &&
-                  prev.prior_stops.some((s) => String(s.id) === String(changedId));
-                const isSameDriver =
-                  currentDriverId &&
-                  changedDeliveryId &&
-                  String(changedDeliveryId) === String(currentDriverId);
-                if (isPriorStop || isSameDriver) {
-                  fetchTrackingInfo(true);
-                }
-                return prev;
-              });
+              const currentDriverId = current?.driver?.id;
+              const isPriorStop =
+                Array.isArray(current?.prior_stops) &&
+                current.prior_stops.some((s) => String(s.id) === String(changedId));
+              const isSameDriver =
+                currentDriverId &&
+                changedDeliveryId &&
+                String(changedDeliveryId) === String(currentDriverId);
+              if (isPriorStop || isSameDriver) {
+                fetchTrackingInfo(true);
+              }
             }
           }
 
@@ -566,36 +589,33 @@ export default function OrderTrackingPage() {
           if (data.event === 'location_update' || data.event === 'driver_location_changed') {
             const payload = data.payload;
             if (!payload) return;
-            setTrackingData((prev) => {
-              const currentDriverId = prev?.driver?.id;
-              const currentDriverName = String(prev?.driver?.name || '').trim().toLowerCase();
-              const payloadDriverName = String(payload.name || payload.username || '').trim().toLowerCase();
-              const currentStatus = prev?.order?.status;
-              const matchesId =
-                currentDriverId &&
-                (String(payload.driver_id) === String(currentDriverId) ||
-                  String(payload.delivery_id) === String(currentDriverId));
-              const matchesName =
-                currentDriverName &&
-                payloadDriverName &&
-                currentDriverName === payloadDriverName;
+            const currentDriverId = current?.driver?.id;
+            const currentDriverName = String(current?.driver?.name || '').trim().toLowerCase();
+            const payloadDriverName = String(payload.name || payload.username || '').trim().toLowerCase();
+            const currentStatus = current?.order?.status;
+            const matchesId =
+              currentDriverId &&
+              (String(payload.driver_id) === String(currentDriverId) ||
+                String(payload.delivery_id) === String(currentDriverId));
+            const matchesName =
+              currentDriverName &&
+              payloadDriverName &&
+              currentDriverName === payloadDriverName;
 
-              if (
-                currentStatus === 'en_camino' &&
-                (matchesId || matchesName) &&
-                typeof payload.lat === 'number' &&
-                typeof payload.lng === 'number'
-              ) {
-                setLiveDriverCoords({
-                  lat: payload.lat,
-                  lng: payload.lng,
-                  heading: payload.heading || payload.bearing || 0,
-                  speed: payload.speed || 0,
-                  updated_at: payload.updated_at || new Date().toISOString(),
-                });
-              }
-              return prev;
-            });
+            if (
+              currentStatus === 'en_camino' &&
+              (matchesId || matchesName) &&
+              typeof payload.lat === 'number' &&
+              typeof payload.lng === 'number'
+            ) {
+              setLiveDriverCoords({
+                lat: payload.lat,
+                lng: payload.lng,
+                heading: payload.heading || payload.bearing || 0,
+                speed: payload.speed || 0,
+                updated_at: payload.updated_at || new Date().toISOString(),
+              });
+            }
           }
         } catch {
           // ignore malformed SSE event

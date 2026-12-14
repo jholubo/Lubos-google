@@ -38,11 +38,11 @@ function getStageStyles(pct, broken) {
 
 function LocationPinMarker({ pct, revenue, pinBg, broken, elevated = false, stemToLowerBar = false, title }) {
   const clampedPct = Math.min(100, Math.max(0, Number.isFinite(pct) ? pct : 0));
-  const extraLiftPx = elevated ? 25 : 0;
+  const extraLiftPx = elevated ? 15 : 0;
 
   return (
     <div
-      className="pointer-events-none absolute bottom-[17.5px] -translate-x-1/2 z-30 flex flex-col items-center transition-[left] duration-700 ease-out"
+      className="pointer-events-none absolute bottom-[16px] -translate-x-1/2 z-30 flex flex-col items-center transition-[left] duration-700 ease-out"
       style={{ left: `clamp(22px, ${clampedPct}%, calc(100% - 22px))` }}
       title={title}
     >
@@ -51,7 +51,7 @@ function LocationPinMarker({ pct, revenue, pinBg, broken, elevated = false, stem
         className={`flex flex-col items-center ${broken ? 'animate-record-pulse' : ''}`}
       >
         <div
-          className="px-2 py-[2.5px] rounded-full text-[10px] font-extrabold tabular-nums text-white leading-none whitespace-nowrap shadow-[0_2px_6px_rgba(0,0,0,0.22)] ring-1 ring-white/85 transition-colors duration-500"
+          className="px-2 py-[2px] rounded-full text-[10px] font-extrabold tabular-nums text-white leading-none whitespace-nowrap shadow-[0_2px_6px_rgba(0,0,0,0.22)] ring-1 ring-white/85 transition-colors duration-500"
           style={{ backgroundColor: pinBg }}
         >
           {formatUSD(revenue)}
@@ -60,7 +60,7 @@ function LocationPinMarker({ pct, revenue, pinBg, broken, elevated = false, stem
         {/* Puntero triangular centrado exactamente debajo de la burbuja y justo sobre el borde de la barra */}
         <span
           aria-hidden="true"
-          className="w-0 h-0 -mt-[0.5px] border-l-[4.5px] border-r-[4.5px] border-t-[6px] border-l-transparent border-r-transparent transition-[border-top-color] duration-500"
+          className="w-0 h-0 -mt-[0.5px] border-l-[3.5px] border-r-[3.5px] border-t-[4.5px] border-l-transparent border-r-transparent transition-[border-top-color] duration-500"
           style={{ borderTopColor: pinBg }}
         />
 
@@ -78,7 +78,7 @@ function LocationPinMarker({ pct, revenue, pinBg, broken, elevated = false, stem
       {stemToLowerBar && (
         <span
           aria-hidden="true"
-          className="absolute top-full left-1/2 -translate-x-1/2 w-[1.5px] h-[9.5px] opacity-80 pointer-events-none"
+          className="absolute top-full left-1/2 -translate-x-1/2 w-[1.5px] h-[8.5px] opacity-80 pointer-events-none"
           style={{ backgroundColor: pinBg }}
         />
       )}
@@ -237,10 +237,10 @@ export default function RecordsBar() {
           />
 
           {/* Dos barras un poco más gruesas (8px c/u) pegadas juntas al borde inferior */}
-          <div className="pointer-events-auto flex flex-col gap-[1.5px] w-full bg-white/90 shadow-[0_-1px_8px_rgba(80,17,34,0.08)]">
+          <div className="pointer-events-auto flex flex-col gap-[1.5px] w-full bg-white/95 shadow-[0_-1px_8px_rgba(80,17,34,0.08)]">
             {/* Barra superior: Récord diario */}
             <div
-              className="relative w-full h-[8px] bg-[#501122]/12 overflow-hidden"
+              className="relative w-full h-[8px] bg-[#501122]/28 overflow-hidden"
               data-testid="record-daily"
               title={dailyTooltip}
             >
@@ -250,14 +250,14 @@ export default function RecordsBar() {
                 }`}
                 style={{ width: `${dailyPct}%` }}
               />
-              <span aria-hidden="true" className="pointer-events-none absolute top-0 bottom-0 left-[25%] w-[1.5px] -translate-x-1/2 bg-white/90 z-10" />
-              <span aria-hidden="true" className="pointer-events-none absolute top-0 bottom-0 left-[50%] w-[1.5px] -translate-x-1/2 bg-white/90 z-10" />
-              <span aria-hidden="true" className="pointer-events-none absolute top-0 bottom-0 left-[75%] w-[1.5px] -translate-x-1/2 bg-white/90 z-10" />
+              <span aria-hidden="true" className="pointer-events-none absolute top-0 bottom-0 left-[25%] w-[1.5px] -translate-x-1/2 bg-white z-10" />
+              <span aria-hidden="true" className="pointer-events-none absolute top-0 bottom-0 left-[50%] w-[1.5px] -translate-x-1/2 bg-white z-10" />
+              <span aria-hidden="true" className="pointer-events-none absolute top-0 bottom-0 left-[75%] w-[1.5px] -translate-x-1/2 bg-white z-10" />
             </div>
 
             {/* Barra inferior: Récord mensual */}
             <div
-              className="relative w-full h-[8px] bg-[#501122]/12 overflow-hidden"
+              className="relative w-full h-[8px] bg-[#501122]/28 overflow-hidden"
               data-testid="record-monthly"
               title={monthlyTooltip}
             >
@@ -267,9 +267,9 @@ export default function RecordsBar() {
                 }`}
                 style={{ width: `${monthlyPct}%` }}
               />
-              <span aria-hidden="true" className="pointer-events-none absolute top-0 bottom-0 left-[25%] w-[1.5px] -translate-x-1/2 bg-white/90 z-10" />
-              <span aria-hidden="true" className="pointer-events-none absolute top-0 bottom-0 left-[50%] w-[1.5px] -translate-x-1/2 bg-white/90 z-10" />
-              <span aria-hidden="true" className="pointer-events-none absolute top-0 bottom-0 left-[75%] w-[1.5px] -translate-x-1/2 bg-white/90 z-10" />
+              <span aria-hidden="true" className="pointer-events-none absolute top-0 bottom-0 left-[25%] w-[1.5px] -translate-x-1/2 bg-white z-10" />
+              <span aria-hidden="true" className="pointer-events-none absolute top-0 bottom-0 left-[50%] w-[1.5px] -translate-x-1/2 bg-white z-10" />
+              <span aria-hidden="true" className="pointer-events-none absolute top-0 bottom-0 left-[75%] w-[1.5px] -translate-x-1/2 bg-white z-10" />
             </div>
           </div>
         </div>

@@ -11,14 +11,60 @@ import { initBankLogosSync } from '@/lib/bankLogos';
 import ErrorBoundary from '@/components/ErrorBoundary';
 import '@/App.css';
 
-const LoginPage = lazy(() => import('@/pages/LoginPage'));
-const VendorDashboard = lazy(() => import('@/pages/VendorDashboard'));
-const DeliveryDashboard = lazy(() => import('@/pages/DeliveryDashboard'));
-const AdminDashboard = lazy(() => import('@/pages/AdminDashboard'));
-const MapView = lazy(() => import('@/pages/MapView'));
-const DeliveryRoomScreen = lazy(() => import('@/pages/DeliveryRoomScreen'));
-const OnlineOrderPage = lazy(() => import('@/pages/OnlineOrderPage'));
-const OrderTrackingPage = lazy(() => import('@/pages/OrderTrackingPage'));
+function isDynamicImportFailure(err) {
+  const msg = String(err?.message || err || '');
+  return (
+    msg.includes('Failed to fetch dynamically imported module') ||
+    msg.includes('Importing a module script failed') ||
+    msg.includes('error loading dynamically imported module') ||
+    msg.includes('Loading chunk') ||
+    msg.includes('ChunkLoadError')
+  );
+}
+
+function lazyWithRetry(importer, chunkKey) {
+  return lazy(async () => {
+    const delays = [400, 1000];
+    let lastError;
+    for (let attempt = 0; attempt <= delays.length; attempt++) {
+      try {
+        const mod = await importer();
+        if (typeof window !== 'undefined' && window.sessionStorage) {
+          window.sessionStorage.removeItem(`lubos:chunk-reload:${chunkKey}`);
+        }
+        return mod;
+      } catch (err) {
+        lastError = err;
+        if (!isDynamicImportFailure(err)) {
+          throw err;
+        }
+        if (attempt < delays.length) {
+          await new Promise((r) => setTimeout(r, delays[attempt]));
+        }
+      }
+    }
+
+    if (typeof window !== 'undefined' && window.sessionStorage) {
+      const storageKey = `lubos:chunk-reload:${chunkKey}`;
+      const lastReload = Number(window.sessionStorage.getItem(storageKey) || '0');
+      if (Date.now() - lastReload > 15000) {
+        window.sessionStorage.setItem(storageKey, String(Date.now()));
+        window.location.reload();
+        return new Promise(() => {});
+      }
+    }
+    throw lastError;
+  });
+}
+
+const LoginPage = lazyWithRetry(() => import('@/pages/LoginPage'), 'LoginPage');
+const VendorDashboard = lazyWithRetry(() => import('@/pages/VendorDashboard'), 'VendorDashboard');
+const DeliveryDashboard = lazyWithRetry(() => import('@/pages/DeliveryDashboard'), 'DeliveryDashboard');
+const AdminDashboard = lazyWithRetry(() => import('@/pages/AdminDashboard'), 'AdminDashboard');
+const MapView = lazyWithRetry(() => import('@/pages/MapView'), 'MapView');
+const DeliveryRoomScreen = lazyWithRetry(() => import('@/pages/DeliveryRoomScreen'), 'DeliveryRoomScreen');
+const OnlineOrderPage = lazyWithRetry(() => import('@/pages/OnlineOrderPage'), 'OnlineOrderPage');
+const OrderTrackingPage = lazyWithRetry(() => import('@/pages/OrderTrackingPage'), 'OrderTrackingPage');
 
 const roleRoutes = { admin: '/admin', operador: '/vendor', vendedor: '/vendor', delivery: '/delivery' };
 

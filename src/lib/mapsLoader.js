@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { useJsApiLoader } from '@react-google-maps/api';
 import { getLocalCache, setLocalCache } from '@/lib/cache';
 
@@ -59,6 +59,9 @@ export function SafeMapsLoader({ children }) {
   const [apiKey, setApiKey] = useState(initialKey);
   const [loadingKey, setLoadingKey] = useState(!initialKey);
   const [fetchError, setFetchError] = useState(null);
+  const loadedExternallyRef = useRef(
+    typeof window !== 'undefined' && Boolean(window.google?.maps?.Map)
+  );
 
   useEffect(() => {
     if (window.google?.maps?.Map) {
@@ -78,20 +81,20 @@ export function SafeMapsLoader({ children }) {
       })
       .then(data => {
         if (data && data.key) {
-          setApiKey(data.key);
           setLocalCache('maps_key', data.key);
+          setApiKey((prev) => prev || data.key);
         } else if (!initialKey) {
           setFetchError(new Error('GOOGLE_MAPS_KEY_MISSING'));
         }
         setLoadingKey(false);
       })
-      .catch(err => {
+      .catch(() => {
         if (!initialKey) setFetchError(new Error('GOOGLE_MAPS_KEY_MISSING'));
         setLoadingKey(false);
       });
   }, [initialKey]);
 
-  if (window.google?.maps?.Map) {
+  if (loadedExternallyRef.current) {
     return children({ isLoaded: true, loadError: null });
   }
 

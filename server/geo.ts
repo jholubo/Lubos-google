@@ -425,9 +425,242 @@ export async function fetchRoadRouteCoordinates(
 const reverseGeocodeCache = new Map<string, { formatted_address: string; short_address: string }>();
 const MAX_GEOCODE_CACHE_SIZE = 600;
 
-const CITY_PATTERNS = /^(Maracay|Turmero|Cagua|El Lim[oó]n|Palo Negro|Santa Cruz|Santa Cruz de Aragua|La Victoria|San Mateo|Villa de Cura|Mariara|San Joaqu[ií]n|Guacara|Valencia|Naguanagua|San Diego|Caracas|Los Teques|Charallave|La Encrucijada|Ocumare de la Costa|Colonia Tovar|Municipio\s+.+)$/i;
+const CITY_PATTERNS = /^(Maracay|Turmero|Cagua|El Lim[oó]n|Ca[nñ]a de Az[uú]car|Santa Rita|La Morita|Palo Negro|Santa Cruz|Santa Cruz de Aragua|La Victoria|San Mateo|Villa de Cura|Mariara|San Joaqu[ií]n|Guacara|Valencia|Naguanagua|San Diego|Caracas|Los Teques|Charallave|La Encrucijada|Ocumare de la Costa|Colonia Tovar|Choron[ií]|Municipio\s+.+)$/i;
 const STATE_PATTERNS = /^(Aragua|Estado Aragua|Carabobo|Estado Carabobo|Miranda|Estado Miranda|Distrito Capital|Gu[aá]rico|Estado Gu[aá]rico|La Guaira|Vargas)$/i;
-const STREET_PATTERNS = /^(Av\.?|Avenida|Calle|C\.|Carrera|Vereda|Pasaje|Callej[oó]n|Prolongaci[oó]n|Autopista|Carretera|Transversal|Bulevar|Blvr\.?)\b/i;
+const STREET_PATTERNS = /^(?:Av\.?|Avenida|Calle|C\.|Carrera|Vereda|Pasaje|Callej[oó]n|Prolongaci[oó]n|Autopista|Carretera|Transversal|Bulevar|Blvr\.?|Redoma|Esquina|Distribuidor|Casanova\s+Godoy)(?=\s|$)/i;
+
+const KNOWN_PARISH_TOWNS = /^(El Lim[oó]n|Santa Rita|Ca[nñ]a de Az[uú]car|Las Delicias|Turmero|Cagua|Palo Negro|Santa Cruz|Santa Cruz de Aragua|La Victoria|San Mateo|Villa de Cura|Mariara|San Joaqu[ií]n|Guacara|Choron[ií]|Ocumare de la Costa)$/i;
+
+const WELL_KNOWN_ZONES_REGEX = /^(Terminal(?:\s+Central)?\s+de\s+Maracay|Base Aragua|Calicanto|(?:Urb\.?\s+)?El Casta[nñ]o|La Soledad|San Isidro|La Floresta|El Bosque|Los Olivos|Andr[eé]s Bello|(?:Urb\.?\s+)?Andr[eé]s Bello|San Jacinto|La Placera|Las Delicias|El Toro|Cantarrana|La Arboleda|La Esperanza|La Democracia|La Cooperativa|(?:Urb\.?\s+)?Los Naranjos|La Barraca|San Agust[ií]n|(?:Urb\.?\s+)?El Centro|Centro de Maracay|Fundaci[oó]n Mendoza|Las Acacias|Los Samanes|Campo Alegre|La Romana|23 de Enero|La Coromoto|San Vicente|Brisas del Lago|(?:Urb\.?\s+)?Madre Mar[ií]a(?:\s+de San Jos[eé])?|(?:Urb\.?\s+)?La Mulera|(?:Urb\.?\s+)?Berm[uú]dez|(?:Urb\.?\s+)?San Miguel|Mata Redonda|(?:Urb\.?\s+)?Araguama Country|Paraparal|Monta[nñ]a Fresca|Guasimal|Pi[nñ]onal|Santa Rosa|El Hip[oó]dromo|La Pedrera|El Lim[oó]n|Mata Seca|La Candelaria|Ca[nñ]a de Az[uú]car|Base Sucre|(?:Urb\.?\s+)?Antonio Jos[eé] de Sucre|Santa Rita|La Morita|El M[aá]caro|La Encrucijada|Los Hornos|Corinsa|Turmero|Cagua|Palo Negro|Santa Cruz|Parque Aragua)$/i;
+
+const LANDMARK_PATTERNS = /^(?:Terminal\b|C\.?C\.?(?=\s|$)|Centro Comercial\b|Hospital\b|Cl[ií]nica\b|Universidad\b|Aeropuerto\b|Hotel\b|Estadio\b|Cuartel\b|Ambulatorio\b|Polideportivo\b|Maestranza\b|Obelisco\b|Hyper\s*Jumbo\b|Unicentro\b|Las\s+Am[eé]ricas\b)/i;
+
+const REDUNDANT_LOCAL_PATTERNS = /^(?:Maracay|Aragua|Estado\s+Aragua)$/i;
+
+const OBSCURE_MICRO_ZONE_REGEX = /^(?:Barrio|Sector|Parcelamiento|Callej[oó]n|Vereda|Pasaje|Conjunto(?:\s+Residencial(?:\s+y\s+Comercial)?)?|Residencias|Res\.?|Condominio|Edificio|Bloque|Manzana|Poligonal|Antiguo|Etapa|Zona Industrial|R[ií]o|Quebrada|Ca[nñ]o)(?=\s|$)|\b(?:C\.?\s*A\.?|S\.?\s*A\.?|S\.?\s*R\.?\s*L\.?)$/i;
+
+interface KnownAraguaZone {
+  name: string;
+  city: string;
+  lat: number;
+  lng: number;
+  radiusKm: number;
+  tier: 'urbanizacion' | 'sector' | 'ciudad';
+  box?: { minLat: number; maxLat: number; minLng: number; maxLng: number };
+}
+
+const KNOWN_ARAGUA_ZONES: KnownAraguaZone[] = [
+  // Puntos emblemáticos y urbanizaciones muy reconocidas
+  {
+    name: 'Urb El Castaño',
+    city: 'Maracay',
+    lat: 10.3145,
+    lng: -67.5570,
+    radiusKm: 2.2,
+    tier: 'urbanizacion',
+    box: { minLat: 10.2885, maxLat: 10.3420, minLng: -67.5730, maxLng: -67.5400 },
+  },
+  { name: 'Terminal de Maracay', city: 'Maracay', lat: 10.2434, lng: -67.5898, radiusKm: 0.24, tier: 'urbanizacion' },
+  { name: 'Parque Aragua', city: 'Maracay', lat: 10.2535, lng: -67.5835, radiusKm: 0.44, tier: 'urbanizacion' },
+  { name: 'Base Aragua', city: 'Maracay', lat: 10.2546, lng: -67.5890, radiusKm: 0.65, tier: 'urbanizacion' },
+  { name: 'Los Olivos', city: 'Maracay', lat: 10.2592, lng: -67.5848, radiusKm: 0.42, tier: 'urbanizacion' },
+  { name: 'Calicanto', city: 'Maracay', lat: 10.2563, lng: -67.5992, radiusKm: 0.72, tier: 'urbanizacion' },
+  { name: 'San Isidro', city: 'Maracay', lat: 10.2569, lng: -67.5946, radiusKm: 0.44, tier: 'urbanizacion' },
+  { name: 'El Bosque', city: 'Maracay', lat: 10.2588, lng: -67.5891, radiusKm: 0.42, tier: 'urbanizacion' },
+  { name: 'La Soledad', city: 'Maracay', lat: 10.2625, lng: -67.5914, radiusKm: 0.65, tier: 'urbanizacion' },
+  { name: 'La Arboleda', city: 'Maracay', lat: 10.2683, lng: -67.5919, radiusKm: 0.55, tier: 'urbanizacion' },
+  { name: 'La Floresta', city: 'Maracay', lat: 10.2707, lng: -67.5878, radiusKm: 0.65, tier: 'urbanizacion' },
+  { name: 'Andrés Bello', city: 'Maracay', lat: 10.2655, lng: -67.5820, radiusKm: 0.68, tier: 'urbanizacion' },
+  { name: 'Urb Los Naranjos', city: 'Maracay', lat: 10.2672, lng: -67.5744, radiusKm: 0.62, tier: 'urbanizacion' },
+  { name: 'Cantarrana', city: 'Maracay', lat: 10.2812, lng: -67.5726, radiusKm: 0.70, tier: 'urbanizacion' },
+  { name: 'El Toro', city: 'Maracay', lat: 10.2885, lng: -67.5668, radiusKm: 0.75, tier: 'urbanizacion' },
+  { name: 'La Esperanza', city: 'Maracay', lat: 10.2593, lng: -67.6045, radiusKm: 0.78, tier: 'urbanizacion' },
+  { name: 'La Democracia', city: 'Maracay', lat: 10.2565, lng: -67.6085, radiusKm: 0.65, tier: 'urbanizacion' },
+  { name: 'La Cooperativa', city: 'Maracay', lat: 10.2627, lng: -67.5798, radiusKm: 0.80, tier: 'urbanizacion' },
+  { name: 'La Placera', city: 'Maracay', lat: 10.2430, lng: -67.5720, radiusKm: 0.68, tier: 'urbanizacion' },
+  { name: 'San Jacinto', city: 'Maracay', lat: 10.2415, lng: -67.5605, radiusKm: 1.22, tier: 'urbanizacion' },
+  { name: 'Montaña Fresca', city: 'Maracay', lat: 10.2455, lng: -67.5586, radiusKm: 0.85, tier: 'urbanizacion' },
+  { name: 'La Barraca', city: 'Maracay', lat: 10.2463, lng: -67.5821, radiusKm: 0.75, tier: 'urbanizacion' },
+  { name: 'San Agustín', city: 'Maracay', lat: 10.2457, lng: -67.5866, radiusKm: 0.60, tier: 'urbanizacion' },
+  { name: 'Centro de Maracay', city: 'Maracay', lat: 10.2485, lng: -67.5945, radiusKm: 0.85, tier: 'urbanizacion' },
+  { name: 'Urb Bermúdez', city: 'Maracay', lat: 10.2400, lng: -67.5919, radiusKm: 0.60, tier: 'urbanizacion' },
+  { name: 'Santa Rosa', city: 'Maracay', lat: 10.2415, lng: -67.6045, radiusKm: 0.85, tier: 'urbanizacion' },
+  { name: 'Urb San Miguel', city: 'Maracay', lat: 10.2371, lng: -67.6063, radiusKm: 0.70, tier: 'urbanizacion' },
+  { name: 'Campo Alegre', city: 'Maracay', lat: 10.2285, lng: -67.6055, radiusKm: 0.90, tier: 'urbanizacion' },
+  { name: 'Fundación Mendoza', city: 'Maracay', lat: 10.2334, lng: -67.5896, radiusKm: 0.75, tier: 'urbanizacion' },
+  { name: 'Las Acacias', city: 'Maracay', lat: 10.2335, lng: -67.5838, radiusKm: 0.75, tier: 'urbanizacion' },
+  { name: 'Piñonal', city: 'Maracay', lat: 10.2335, lng: -67.5735, radiusKm: 0.85, tier: 'urbanizacion' },
+  { name: 'Los Samanes', city: 'Maracay', lat: 10.2215, lng: -67.5720, radiusKm: 1.35, tier: 'urbanizacion' },
+  { name: 'Mata Redonda', city: 'Maracay', lat: 10.2185, lng: -67.5840, radiusKm: 0.95, tier: 'urbanizacion' },
+  { name: 'La Romana', city: 'Maracay', lat: 10.2543, lng: -67.6176, radiusKm: 0.85, tier: 'urbanizacion' },
+  { name: '23 de Enero', city: 'Maracay', lat: 10.2474, lng: -67.6201, radiusKm: 0.85, tier: 'urbanizacion' },
+  { name: 'La Coromoto', city: 'Maracay', lat: 10.2610, lng: -67.6223, radiusKm: 0.85, tier: 'urbanizacion' },
+  { name: 'San Vicente', city: 'Maracay', lat: 10.2395, lng: -67.6335, radiusKm: 1.85, tier: 'urbanizacion' },
+  { name: 'Brisas del Lago', city: 'Maracay', lat: 10.2246, lng: -67.6182, radiusKm: 1.15, tier: 'urbanizacion' },
+  { name: 'Urb Madre María', city: 'Maracay', lat: 10.2236, lng: -67.5964, radiusKm: 0.60, tier: 'urbanizacion' },
+  { name: 'La Mulera', city: 'Maracay', lat: 10.2226, lng: -67.5936, radiusKm: 0.60, tier: 'urbanizacion' },
+  { name: 'Urb Araguama Country', city: 'Maracay', lat: 10.2132, lng: -67.5916, radiusKm: 0.65, tier: 'urbanizacion' },
+  { name: 'Paraparal', city: 'Maracay', lat: 10.2021, lng: -67.5854, radiusKm: 1.25, tier: 'urbanizacion' },
+  { name: 'Caña de Azúcar', city: 'El Limón', lat: 10.2755, lng: -67.6305, radiusKm: 1.55, tier: 'urbanizacion' },
+  { name: 'Base Sucre', city: 'Maracay', lat: 10.2583, lng: -67.6528, radiusKm: 1.25, tier: 'urbanizacion' },
+  { name: 'La Morita', city: 'Aragua', lat: 10.2280, lng: -67.5400, radiusKm: 2.15, tier: 'urbanizacion' },
+  { name: 'Corinsa', city: 'Cagua', lat: 10.1668, lng: -67.4598, radiusKm: 1.20, tier: 'urbanizacion' },
+
+  // Corredores / sectores amplios
+  { name: 'Las Delicias', city: 'Maracay', lat: 10.2880, lng: -67.5715, radiusKm: 1.85, tier: 'sector' },
+
+  // Ciudades / localidades satélite del área metropolitana
+  { name: 'El Limón', city: 'Aragua', lat: 10.2960, lng: -67.6340, radiusKm: 2.60, tier: 'ciudad' },
+  { name: 'Santa Rita', city: 'Aragua', lat: 10.2070, lng: -67.5560, radiusKm: 2.50, tier: 'ciudad' },
+  { name: 'Palo Negro', city: 'Aragua', lat: 10.1630, lng: -67.5534, radiusKm: 2.60, tier: 'ciudad' },
+  { name: 'Turmero', city: 'Aragua', lat: 10.2217, lng: -67.4866, radiusKm: 2.80, tier: 'ciudad' },
+  { name: 'Cagua', city: 'Aragua', lat: 10.1797, lng: -67.4607, radiusKm: 2.80, tier: 'ciudad' },
+  { name: 'Santa Cruz', city: 'Aragua', lat: 10.1790, lng: -67.5115, radiusKm: 2.10, tier: 'ciudad' },
+];
+
+function quickKmBetween(lat1: number, lng1: number, lat2: number, lng2: number): number {
+  const dLat = (lat2 - lat1) * 111.32;
+  const dLng = (lng2 - lng1) * 111.32 * Math.cos((lat1 * Math.PI) / 180);
+  return Math.sqrt(dLat * dLat + dLng * dLng);
+}
+
+export function isLandmarkName(name?: string | null): boolean {
+  if (!name || typeof name !== 'string') return false;
+  return LANDMARK_PATTERNS.test(name.trim());
+}
+
+export function isObscureMicroZone(name?: string | null): boolean {
+  if (!name || typeof name !== 'string') return false;
+  const s = name.trim();
+  if (!s) return true;
+  if (WELL_KNOWN_ZONES_REGEX.test(s) || LANDMARK_PATTERNS.test(s)) return false;
+  if (OBSCURE_MICRO_ZONE_REGEX.test(s)) return true;
+  return false;
+}
+
+export function isStreetOrMicroZoneLabel(text?: string | null): boolean {
+  if (!text || typeof text !== 'string') return true;
+  const first = text.split(',')[0]?.replace(/\.+$/, '').trim() || '';
+  if (!first) return true;
+  if (/^(?:Unnamed Road|Carretera sin nombre|Ubicaci[oó]n guardada|Ubicaci[oó]n GPS|Pin\s*\(|-?\d{1,2}\.\d{2,}|Maracay|Aragua|Estado Aragua)$/i.test(first)) {
+    return true;
+  }
+  if (STREET_PATTERNS.test(first)) return true;
+  if (isObscureMicroZone(first)) return true;
+  return false;
+}
+
+export function normalizeKnownZoneLabel(name?: string | null): string {
+  if (!name || typeof name !== 'string') return '';
+  const cleaned = abbreviateAddressTerms(name.trim().replace(/\.+$/, ''));
+  if (!cleaned) return '';
+  if (/^Terminal(?:\s+Central)?\s+de\s+Maracay$/i.test(cleaned)) {
+    return 'Terminal de Maracay';
+  }
+  if (/^(?:Barrio\s+Ojo\s+de\s+Agua|Ojo\s+de\s+Agua|(?:Urb\s+)?El\s+Casta[nñ]o)$/i.test(cleaned)) {
+    return 'Urb El Castaño';
+  }
+  if (/^(?:Urb\s+)?Antonio\s+Jos[eé]\s+de\s+Sucre$/i.test(cleaned)) {
+    return 'Base Sucre';
+  }
+  if (/^(?:Barrio\s+)?La\s+Lagunita$/i.test(cleaned)) {
+    return 'Parque Aragua';
+  }
+  if (/^Urbanizaci[oó]n\s+Centro$|^Urb\s+El\s+Centro$|^El\s+Centro$/i.test(cleaned)) {
+    return 'Centro de Maracay';
+  }
+  if (/^(?:Urb\s+)?Berm[uú]dez$/i.test(cleaned)) {
+    return 'Urb Bermúdez';
+  }
+  if (/^(?:Barrio\s+)?23\s+de\s+Enero$/i.test(cleaned)) {
+    return '23 de Enero';
+  }
+  if (/^(?:Barrio\s+)?Coromoto$/i.test(cleaned)) {
+    return 'La Coromoto';
+  }
+  if (/^(?:Barrio\s+)?San\s+Vicente$/i.test(cleaned)) {
+    return 'San Vicente';
+  }
+  if (/^(?:Barrio\s+)?Santa\s+Rosa$/i.test(cleaned)) {
+    return 'Santa Rosa';
+  }
+  if (/^(?:Urb\s+)?Madre\s+Mar[ií]a(?:\s+de\s+San\s+Jos[eé])?$/i.test(cleaned)) {
+    return 'Urb Madre María';
+  }
+  if (/^(?:Urb\s+)?Andr[eé]s\s+Bello$/i.test(cleaned)) {
+    return 'Andrés Bello';
+  }
+  if (/^(?:Barrio\s+)?Los\s+Olivos(?:\s+(?:Nuevos|Viejos))?$/i.test(cleaned)) {
+    return 'Los Olivos';
+  }
+  if (/^(?:C\.?\s*C\.?|Centro\s+Comercial)\s+Las\s+Am[eé]ricas$/i.test(cleaned)) {
+    return 'CC Las Américas';
+  }
+  if (/^(?:C\.?\s*C\.?|Centro\s+Comercial)\s+Global(?:\s*\([^)]*\))?$/i.test(cleaned)) {
+    return 'CC Global';
+  }
+  if (/^(?:C\.?\s*C\.?|Centro\s+Comercial)\s+Gran\s+Bazar(?:\s+Maracay)?$/i.test(cleaned)) {
+    return 'CC Gran Bazar';
+  }
+  if (/^(?:C\.?\s*C\.?|Centro\s+Comercial)\s+Parque\s+Aragua$/i.test(cleaned)) {
+    return 'Parque Aragua';
+  }
+  return cleaned;
+}
+
+export function resolveKnownZoneForCoords(
+  lat?: number | null,
+  lng?: number | null
+): { name: string; city: string; formatted_address: string; short_address: string } | null {
+  if (lat == null || lng == null || !isValidLatLng(Number(lat), Number(lng))) return null;
+  const nLat = Number(lat);
+  const nLng = Number(lng);
+
+  // First check explicit polygon/bounding boxes (e.g. Urb El Castaño valley)
+  for (const z of KNOWN_ARAGUA_ZONES) {
+    if (z.box) {
+      if (
+        nLat >= z.box.minLat &&
+        nLat <= z.box.maxLat &&
+        nLng >= z.box.minLng &&
+        nLng <= z.box.maxLng
+      ) {
+        return {
+          name: z.name,
+          city: z.city,
+          formatted_address: z.name,
+          short_address: z.name,
+        };
+      }
+    }
+  }
+
+  let best: { zone: KnownAraguaZone; score: number } | null = null;
+  const tierWeight: Record<KnownAraguaZone['tier'], number> = {
+    urbanizacion: 1.0,
+    sector: 1.15,
+    ciudad: 1.3,
+  };
+
+  for (const z of KNOWN_ARAGUA_ZONES) {
+    const d = quickKmBetween(nLat, nLng, z.lat, z.lng);
+    if (d <= z.radiusKm) {
+      const score = (d / z.radiusKm) * tierWeight[z.tier];
+      if (!best || score < best.score) {
+        best = { zone: z, score };
+      }
+    }
+  }
+
+  if (!best) return null;
+  const z = best.zone;
+  return {
+    name: z.name,
+    city: z.city,
+    formatted_address: z.name,
+    short_address: z.name,
+  };
+}
 
 export function abbreviateAddressTerms(text?: string | null): string {
   if (!text || typeof text !== 'string') return '';
@@ -439,7 +672,13 @@ export function abbreviateAddressTerms(text?: string | null): string {
 export function cleanFormattedAddress(raw?: string | null): string {
   if (!raw || typeof raw !== 'string') return '';
   let text = abbreviateAddressTerms(raw.trim().replace(/\.+$/, ''));
-  // Remove leading Plus Codes (e.g. "6CX3+89M, " or "7C22+ABC Maracay, ")
+  // Remove leading Plus Codes (including URL-decoded ones where '+' turned into a space, e.g. "7C38 JHQ San Antonio II, " or "7CPJ+87 ")
+  text = text.replace(/^[2-9CFGHJMPQRVWX]{4}(?:\+|\s+)[2-9CFGHJMPQRVWX]{2,3}\b(?:\s+([^,]+))?\s*,?\s*/i, (_match, afterCode) => {
+    if (afterCode && !CITY_PATTERNS.test(afterCode.trim()) && !STATE_PATTERNS.test(afterCode.trim())) {
+      return `${afterCode.trim()}, `;
+    }
+    return '';
+  });
   text = text.replace(/^[A-Z0-9]{4,8}\+[A-Z0-9]{2,5}\b(?:\s+([^,]+))?\s*,?\s*/i, (_match, afterCode) => {
     if (afterCode && !CITY_PATTERNS.test(afterCode.trim()) && !STATE_PATTERNS.test(afterCode.trim())) {
       return `${afterCode.trim()}, `;
@@ -453,10 +692,21 @@ export function cleanFormattedAddress(raw?: string | null): string {
 
   const parts = text
     .split(',')
-    .map((p) => abbreviateAddressTerms(p.trim().replace(/\.+$/, '')))
+    .map((p) => {
+      let s = abbreviateAddressTerms(p.trim().replace(/\.+$/, ''));
+      // Strip embedded leading Plus Code inside a segment
+      s = s.replace(/^[2-9CFGHJMPQRVWX]{4}(?:\+|\s+)[2-9CFGHJMPQRVWX]{2,3}\s+/i, '').trim();
+      // Convert recognizable "Parroquia El Limón" / "Parroquia Santa Rita" to clean zone names instead of dropping them
+      const mParish = s.match(/^Parroquia\s+(.+)$/i);
+      if (mParish && KNOWN_PARISH_TOWNS.test(mParish[1].trim())) {
+        s = mParish[1].trim();
+      }
+      return normalizeKnownZoneLabel(s);
+    })
     .filter(
       (p) =>
         p &&
+        !/^[2-9CFGHJMPQRVWX]{4}(?:\+|\s+)[2-9CFGHJMPQRVWX]{2,3}$/i.test(p) &&
         !/^[A-Z0-9]{4,8}\+[A-Z0-9]{2,5}\b/i.test(p) &&
         !/^(Unnamed Road|Carretera sin nombre|Venezuela|Parroquia\s+.+|Municipio\s+.+)$/i.test(p)
     );
@@ -468,27 +718,63 @@ export function cleanFormattedAddress(raw?: string | null): string {
     }
   }
 
-  // Reorder hierarchically: [Urbanización / Barrio / Sector] -> [Street (if no sector)] -> [City (e.g. Maracay)] -> [State (e.g. Aragua)]
-  const sectors: string[] = [];
+  const landmarks: string[] = [];
+  const knownSectors: string[] = [];
+  const otherSectors: string[] = [];
   const streets: string[] = [];
-  const cities: string[] = [];
-  const states: string[] = [];
+  const specificCities: string[] = [];
+  const externalStates: string[] = [];
+  let hadMaracay = false;
 
   for (const part of deduped) {
+    if (REDUNDANT_LOCAL_PATTERNS.test(part)) {
+      if (/^Maracay$/i.test(part)) hadMaracay = true;
+      continue;
+    }
     if (STATE_PATTERNS.test(part)) {
-      states.push(part);
-    } else if (CITY_PATTERNS.test(part)) {
-      cities.push(part);
+      externalStates.push(part.replace(/^Estado\s+/i, ''));
     } else if (STREET_PATTERNS.test(part)) {
       streets.push(part);
+    } else if (LANDMARK_PATTERNS.test(part)) {
+      landmarks.push(part);
+    } else if (WELL_KNOWN_ZONES_REGEX.test(part)) {
+      knownSectors.push(part);
+    } else if (CITY_PATTERNS.test(part)) {
+      specificCities.push(part);
     } else {
-      sectors.push(part);
+      otherSectors.push(part);
     }
   }
 
-  const primaryArea = sectors.length > 0 ? sectors : streets;
-  const ordered = [...primaryArea, ...cities].join(', ').trim();
-  return ordered ? `${ordered}.` : '';
+  const cleanOtherSectors = otherSectors.filter((s) => !isObscureMicroZone(s));
+
+  // Priority: Landmark (e.g. "Terminal de Maracay") -> Known Zone ("Base Aragua", "Santa Rita") -> Clean Sector -> Specific Town ("Turmero", "Valencia") -> Fallback
+  if (landmarks.length > 0) {
+    return landmarks[0];
+  }
+  if (knownSectors.length > 0) {
+    return knownSectors[0];
+  }
+  if (cleanOtherSectors.length > 0 && specificCities.length === 0) {
+    return cleanOtherSectors[0];
+  }
+  if (specificCities.length > 0) {
+    // Keep external state only for non-Aragua cities (e.g. "Valencia, Carabobo")
+    if (cleanOtherSectors.length > 0 && externalStates.length > 0) {
+      return `${cleanOtherSectors[0]}, ${specificCities[0]}`;
+    }
+    return specificCities[0];
+  }
+  if (otherSectors.length > 0) {
+    return otherSectors[0];
+  }
+  if (streets.length > 0) {
+    return streets[0];
+  }
+  if (externalStates.length > 0) {
+    return externalStates[0];
+  }
+  return hadMaracay ? 'Maracay' : '';
 }
 
 export function buildShortAddressFromText(formatted?: string | null): string {
@@ -496,21 +782,159 @@ export function buildShortAddressFromText(formatted?: string | null): string {
   if (!clean) return '';
   const parts = clean
     .split(',')
-    .map((p) => abbreviateAddressTerms(p.trim()))
-    .filter(Boolean);
+    .map((p) => normalizeKnownZoneLabel(abbreviateAddressTerms(p.trim())))
+    .filter((p) => p && !REDUNDANT_LOCAL_PATTERNS.test(p));
 
-  if (parts.length === 0) return '';
-  if (parts.length === 1) return parts[0].slice(0, 48);
-
-  // Filter out generic city/state/country labels if we already have more specific street/sector segments
-  const specific = parts.filter((p) => !STATE_PATTERNS.test(p) && !CITY_PATTERNS.test(p));
-  const chosen = (specific.length >= 2
-    ? specific.slice(0, 2)
-    : specific.length === 1
-      ? [specific[0], ...parts.filter((p) => p !== specific[0] && !STATE_PATTERNS.test(p)).slice(0, 1)]
-      : parts.slice(0, 2)
-  ).join(' · ');
+  if (parts.length === 0) return clean.slice(0, 48);
+  const chosen = parts[0];
   return chosen.length > 48 ? `${chosen.slice(0, 45).trim()}...` : chosen;
+}
+
+const URL_IN_ADDRESS_REGEX = /https?:\/\/[^\s)"'<>]+|(?:maps\.app\.goo\.gl|goo\.gl\/maps|g\.co\/kgs)\/[^\s)"'<>]+/gi;
+
+function looksLikeCoordOrUrlFragment(str: string): boolean {
+  const s = (str || '').trim();
+  if (!s) return true;
+  if (/@-?\d+\.\d+/.test(s)) return true;
+  if (/data=!|!\d+m|!\d+d|!3d|!4d|entry=ttu|g_ep=/.test(s)) return true;
+  if (/https?:|\/maps|\.goo\.gl|goo\.gl|g\.co/.test(s)) return true;
+  if (/%22[NSEW]|%C2%B0|[°'"”][NSEW]|[\d.]+[°'"”][\d.]+[NSEW]/i.test(s)) return true;
+  if (/^[-+0-9.,\s@/%()]+$/.test(s)) return true;
+  return false;
+}
+
+const HUMAN_REFERENCE_CUE_REGEX = /\b(?:frente\s+a|frente\s+al|frente\s+[A-ZÁÉÍÓÚÑa-záéíóúñ]|diagonal\s+a|diagonal\s+al|diagonal\s+la|al\s+lado\s+de|entrando\s+por|cerca\s+de|detr[aá]s\s+de|pasando\s+el|pasando\s+la|casa\s+#?[A-Za-z0-9-]+|apto\.?\s+[A-Za-z0-9-]+|apartamento\s+[A-Za-z0-9-]+|piso\s+\d+|port[oó]n\b|reja\b|estacionamiento\b|exactamente\s+en)\b/i;
+
+export function resolveCleanOrderLocation(
+  deliveryAddress?: string | null,
+  quoteDesc?: string | null,
+  lat?: number | null,
+  lng?: number | null
+): {
+  displayRef: string;
+  customerReference: string;
+  normalizedDeliveryAddress: string;
+  isManualRef: boolean;
+  hasDirRefInQuote: boolean;
+} {
+  const rawAddr = String(deliveryAddress || '').trim();
+  const qd = String(quoteDesc || '');
+
+  // 1. Extract explicit customer-written reference from web checkout (DIR_REF:)
+  let dirRefFromQuote = '';
+  const hasDirRefInQuote = qd.includes('DIR_REF:');
+  if (hasDirRefInQuote) {
+    const m = qd.match(/DIR_REF:([^|]*)/);
+    const candidate = (m?.[1] || '')
+      .replace(URL_IN_ADDRESS_REGEX, '')
+      .replace(/\(\s*\)/g, '')
+      .replace(/\s{2,}/g, ' ')
+      .trim();
+    if (
+      candidate &&
+      !/^(?:Ubicaci[oó]n GPS(?:\s+fijada en mapa)?|Ubicaci[oó]n guardada|Delivery|Pickup(?:\s+en\s+tienda)?|Venta\s+en\s+tienda|Retiro\s+en\s+tienda)$/i.test(
+        candidate
+      ) &&
+      !looksLikeCoordOrUrlFragment(candidate)
+    ) {
+      dirRefFromQuote = candidate;
+    }
+  }
+
+  // Resolve coordinates from arguments or embedded URL
+  let nLat = typeof lat === 'number' && isValidLatLng(lat, Number(lng)) ? lat : null;
+  let nLng = typeof lng === 'number' && nLat != null ? lng : null;
+  if ((nLat == null || nLng == null) && rawAddr) {
+    const parsed = parseCoordsFromUrl(rawAddr);
+    if (parsed) {
+      [nLat, nLng] = parsed;
+    }
+  }
+
+  // Strip URLs & empty parens to inspect text portion of delivery_address
+  const strippedText = rawAddr
+    .replace(URL_IN_ADDRESS_REGEX, '')
+    .replace(/\(\s*\)/g, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+
+  const isPlaceholderText =
+    !strippedText ||
+    /^(?:Ubicaci[oó]n GPS(?:\s+fijada en mapa)?|Ubicaci[oó]n guardada|Delivery|Pickup(?:\s+en\s+tienda)?|Venta\s+en\s+tienda|Retiro\s+en\s+tienda)$/i.test(
+      strippedText
+    ) ||
+    looksLikeCoordOrUrlFragment(strippedText);
+
+  const hasGeocodedSuffix = /,\s*(?:Maracay(?:\s+\d{4})?|(?:Estado\s+)?Aragua(?:\s+\d{4})?|Parroquia\s+[^,]+|Municipio\s+[^,]+|Venezuela)\.?$/i.test(
+    strippedText
+  );
+
+  // Detect whether strippedText itself is a customer-written reference (either matching DIR_REF or containing human reference cues)
+  const textIsManualCustomerRef = Boolean(
+    !isPlaceholderText &&
+    !hasGeocodedSuffix &&
+    (
+      (dirRefFromQuote && strippedText.toLowerCase() === dirRefFromQuote.toLowerCase()) ||
+      HUMAN_REFERENCE_CUE_REGEX.test(strippedText)
+    )
+  );
+
+  // 2. Always resolve the clean location name for the coordinates (independent of customer reference)
+  const cleanedText =
+    !isPlaceholderText && !textIsManualCustomerRef ? cleanFormattedAddress(strippedText) : '';
+  const knownZone = nLat != null && nLng != null ? resolveKnownZoneForCoords(nLat, nLng) : null;
+
+  let chosenLabel = cleanedText;
+
+  if (cleanedText && LANDMARK_PATTERNS.test(cleanedText)) {
+    // Explicit landmarks like "Terminal de Maracay", "CC Las Américas", "CC Global", "Hospital Central de Maracay" win
+    chosenLabel = cleanedText;
+  } else if (
+    cleanedText &&
+    WELL_KNOWN_ZONES_REGEX.test(cleanedText) &&
+    knownZone?.name !== 'Urb El Castaño' &&
+    !(cleanedText === 'Las Delicias' && knownZone && knownZone.name !== 'Las Delicias') &&
+    !(cleanedText === 'Base Libertador' && knownZone)
+  ) {
+    chosenLabel = normalizeKnownZoneLabel(cleanedText);
+  } else if (knownZone) {
+    // Coordinates fall inside a recognized zone: prefer clean zone name over streets, plus-codes, obscure micro-barrios, or random shops
+    chosenLabel = knownZone.name;
+  } else if (cleanedText && !/^Maracay$/i.test(cleanedText)) {
+    chosenLabel = cleanedText;
+  } else {
+    chosenLabel = '';
+  }
+
+  // 3. Determine customer-written reference to show as a separate note (suppress only if identical to chosenLabel)
+  let customerReference = dirRefFromQuote || (textIsManualCustomerRef ? strippedText : '');
+  if (
+    customerReference &&
+    chosenLabel &&
+    customerReference.trim().toLowerCase() === chosenLabel.trim().toLowerCase()
+  ) {
+    customerReference = '';
+  }
+
+  // Only treat as legacy unmigrated manual-only address if customer reference lives ONLY in delivery_address (not in DIR_REF:)
+  const isManualRefOnly = Boolean(!hasDirRefInQuote && textIsManualCustomerRef);
+
+  const normalizedAddr =
+    isManualRefOnly
+      ? (nLat != null && nLng != null ? normalizeDeliveryAddressWithCoords(strippedText, [nLat, nLng]) : rawAddr)
+      : nLat != null && nLng != null
+        ? chosenLabel
+          ? `${chosenLabel} (${buildCanonicalMapsUrl(nLat, nLng)})`
+          : buildCanonicalMapsUrl(nLat, nLng)
+        : chosenLabel || rawAddr;
+
+  return {
+    displayRef: chosenLabel,
+    customerReference,
+    normalizedDeliveryAddress: normalizedAddr,
+    isManualRef: isManualRefOnly,
+    hasDirRefInQuote,
+  };
 }
 
 export async function reverseGeocodeCoords(
@@ -528,42 +952,14 @@ export async function reverseGeocodeCoords(
     return cached;
   }
 
-  const saveAndReturnGeocode = (sectorName: string, routeName: string, premiseName: string, localityName: string, rawDisplay?: string) => {
-    let formatted = '';
-    if (sectorName || localityName || routeName || premiseName) {
-      const structuredParts = [
-        sectorName || routeName || premiseName,
-        routeName && sectorName && routeName.toLowerCase() !== sectorName.toLowerCase() ? routeName : '',
-        localityName,
-      ].filter(Boolean);
-      formatted = cleanFormattedAddress(structuredParts.join(', '));
-    }
-    if (!formatted && rawDisplay) {
-      formatted = cleanFormattedAddress(rawDisplay);
-    }
-    if (!formatted) return null;
+  const knownLocalZone = resolveKnownZoneForCoords(nLat, nLng);
 
-    const shortParts: string[] = [];
-    if (sectorName) shortParts.push(sectorName);
-    if (routeName && routeName.toLowerCase() !== sectorName.toLowerCase()) {
-      shortParts.push(routeName);
-    } else if (premiseName && premiseName.toLowerCase() !== sectorName.toLowerCase()) {
-      shortParts.push(premiseName);
-    }
-    if (shortParts.length === 1 && localityName && localityName.toLowerCase() !== shortParts[0].toLowerCase()) {
-      shortParts.push(localityName);
-    }
-
-    let shortAddr = abbreviateAddressTerms(
-      shortParts.length > 0 ? shortParts.slice(0, 2).join(' · ') : buildShortAddressFromText(formatted)
-    );
-    if (shortAddr.length > 48) {
-      shortAddr = `${shortAddr.slice(0, 45).trim()}...`;
-    }
-
+  const storeAndReturn = (formatted: string, shortAddr?: string) => {
+    const cleanFmt = formatted.replace(/\.+$/, '').trim();
+    const cleanShort = (shortAddr || buildShortAddressFromText(cleanFmt)).replace(/\.+$/, '').trim();
     const resultObj = {
-      formatted_address: formatted,
-      short_address: shortAddr || buildShortAddressFromText(formatted),
+      formatted_address: cleanFmt,
+      short_address: cleanShort || cleanFmt,
     };
     if (reverseGeocodeCache.size >= MAX_GEOCODE_CACHE_SIZE) {
       const firstKey = reverseGeocodeCache.keys().next().value;
@@ -571,6 +967,111 @@ export async function reverseGeocodeCoords(
     }
     reverseGeocodeCache.set(cacheKey, resultObj);
     return resultObj;
+  };
+
+  const buildZoneFirstFromOsm = (params: {
+    suburb?: string;
+    quarter?: string;
+    cityDistrict?: string;
+    neighbourhood?: string;
+    residential?: string;
+    hamlet?: string;
+    road?: string;
+    premise?: string;
+    city?: string;
+    parish?: string;
+    rawDisplay?: string;
+  }) => {
+    const cleanPremise = normalizeKnownZoneLabel(abbreviateAddressTerms((params.premise || '').trim()));
+    if (cleanPremise && LANDMARK_PATTERNS.test(cleanPremise)) {
+      return storeAndReturn(cleanPremise, cleanPremise);
+    }
+
+    const rawParishClean = abbreviateAddressTerms(
+      (params.parish || '').replace(/^(?:Parroquia|Municipio)\s+/i, '').trim()
+    );
+    const knownParish = KNOWN_PARISH_TOWNS.test(rawParishClean) ? normalizeKnownZoneLabel(rawParishClean) : '';
+
+    const rawCityStr = (params.city || '').trim();
+    const isAdminParishOrCounty = /^(?:Parroquia|Municipio)\s+/i.test(rawCityStr);
+    const strippedCity = abbreviateAddressTerms(rawCityStr.replace(/^(?:Parroquia|Municipio)\s+/i, '').trim());
+    const validCity =
+      !isAdminParishOrCounty
+        ? strippedCity
+        : (KNOWN_PARISH_TOWNS.test(strippedCity) && !/^Las Delicias$/i.test(strippedCity) ? strippedCity : '');
+    const localityName = normalizeKnownZoneLabel(validCity || knownParish || knownLocalZone?.city || '');
+
+    const candidateFields = [
+      { value: params.suburb, trusted: true },
+      { value: params.quarter, trusted: true },
+      { value: params.cityDistrict, trusted: true },
+      { value: params.neighbourhood, trusted: false },
+      { value: params.residential, trusted: false },
+      { value: params.hamlet, trusted: false },
+    ];
+
+    let osmZone = '';
+    for (const c of candidateFields) {
+      const normalized = normalizeKnownZoneLabel(abbreviateAddressTerms(c.value || ''));
+      if (!normalized) continue;
+      if (WELL_KNOWN_ZONES_REGEX.test(normalized)) {
+        osmZone = normalized;
+        break;
+      }
+      if (c.trusted && !isObscureMicroZone(normalized)) {
+        osmZone = normalized;
+        break;
+      }
+    }
+
+    let chosenZone = osmZone;
+    if (knownLocalZone) {
+      const isSpecificKnownUrb = !/^Las Delicias$/i.test(knownLocalZone.name);
+      if (
+        !chosenZone ||
+        isObscureMicroZone(chosenZone) ||
+        (chosenZone === 'Las Delicias' && isSpecificKnownUrb) ||
+        (chosenZone === 'Andrés Bello' && knownLocalZone.name === 'Base Aragua') ||
+        (chosenZone === 'La Soledad' && knownLocalZone.name === 'Base Aragua') ||
+        (chosenZone === 'La Esperanza' && knownLocalZone.name === 'Calicanto') ||
+        knownLocalZone.name === 'Terminal de Maracay' ||
+        knownLocalZone.name === 'Urb El Castaño' ||
+        (knownLocalZone.name === 'Caña de Azúcar' && /^Ca[nñ]a de Az[uú]car$/i.test(knownParish)) ||
+        (/^Santa Rita$/i.test(localityName) && !WELL_KNOWN_ZONES_REGEX.test(chosenZone)) ||
+        (/^El Lim[oó]n$/i.test(localityName) && isObscureMicroZone(chosenZone))
+      ) {
+        chosenZone = knownLocalZone.name;
+      }
+    }
+
+    const isSatelliteTown = /^(Santa Rita|El Lim[oó]n|Turmero|Cagua|Palo Negro|Santa Cruz|La Morita)$/i.test(localityName);
+    if (!chosenZone && isSatelliteTown) {
+      return storeAndReturn(localityName, localityName);
+    }
+
+    if (chosenZone) {
+      return storeAndReturn(chosenZone, chosenZone);
+    }
+
+    if (knownLocalZone) {
+      return storeAndReturn(knownLocalZone.formatted_address, knownLocalZone.short_address);
+    }
+
+    if (localityName && !REDUNDANT_LOCAL_PATTERNS.test(localityName)) {
+      return storeAndReturn(localityName, localityName);
+    }
+
+    const cleanRoad = abbreviateAddressTerms((params.road || '').trim());
+    const safeRoad = /^(Unnamed Road|Carretera sin nombre)$/i.test(cleanRoad) ? '' : cleanRoad;
+    if (safeRoad) {
+      return storeAndReturn(safeRoad, safeRoad.slice(0, 48));
+    }
+
+    if (params.rawDisplay) {
+      const cleaned = cleanFormattedAddress(params.rawDisplay);
+      if (cleaned) return storeAndReturn(cleaned, buildShortAddressFromText(cleaned));
+    }
+    return null;
   };
 
   // 1. Primary ($0.00): OpenStreetMap Nominatim Reverse Geocoding
@@ -585,27 +1086,19 @@ export async function reverseGeocodeCoords(
     if (res.ok) {
       const data = await res.json();
       const addr = data?.address || {};
-      const sectorName = abbreviateAddressTerms(
-        addr.suburb ||
-          addr.neighbourhood ||
-          addr.residential ||
-          addr.quarter ||
-          addr.city_district ||
-          addr.allotments ||
-          addr.hamlet ||
-          ''
-      ).trim();
-      const rawRoad = abbreviateAddressTerms(addr.road || addr.pedestrian || addr.footway || addr.path || '').trim();
-      const routeName = /^(Unnamed Road|Carretera sin nombre)$/i.test(rawRoad) ? '' : rawRoad;
-      const premiseName = abbreviateAddressTerms(
-        addr.amenity || addr.shop || addr.building || addr.office || addr.commercial || addr.tourism || data?.name || ''
-      ).trim();
-      const rawLocality = abbreviateAddressTerms(
-        addr.city || addr.town || addr.village || addr.municipality || ''
-      ).replace(/^Municipio\s+/i, '').trim();
-      const localityName = rawLocality || 'Maracay';
-
-      const built = saveAndReturnGeocode(sectorName, routeName, premiseName, localityName, data?.display_name || '');
+      const built = buildZoneFirstFromOsm({
+        suburb: addr.suburb,
+        quarter: addr.quarter,
+        cityDistrict: addr.city_district,
+        neighbourhood: addr.neighbourhood,
+        residential: addr.residential,
+        hamlet: addr.hamlet,
+        road: addr.road || addr.pedestrian || addr.footway || addr.path,
+        premise: addr.amenity || addr.tourism || data?.name,
+        city: addr.city || addr.town || addr.village,
+        parish: addr.municipality,
+        rawDisplay: data?.display_name,
+      });
       if (built) return built;
     }
   } catch (err) {
@@ -622,19 +1115,15 @@ export async function reverseGeocodeCoords(
       const data = await res.json();
       const props = data?.features?.[0]?.properties;
       if (props) {
-        const sectorName = abbreviateAddressTerms(props.district || props.locality || '').trim();
-        const routeName = abbreviateAddressTerms(props.street || '').trim();
-        const premiseName = abbreviateAddressTerms(props.name || '').trim();
-        const localityName = abbreviateAddressTerms(props.city || props.county || 'Maracay')
-          .replace(/^Municipio\s+/i, '')
-          .trim();
-        const built = saveAndReturnGeocode(
-          sectorName,
-          routeName,
-          premiseName,
-          localityName,
-          [premiseName, sectorName, routeName, localityName].filter(Boolean).join(', ')
-        );
+        const built = buildZoneFirstFromOsm({
+          suburb: props.district,
+          neighbourhood: props.locality,
+          road: props.street,
+          premise: props.name && props.osm_key !== 'place' && props.osm_key !== 'shop' ? props.name : '',
+          quarter: props.osm_key === 'place' ? props.name : '',
+          city: props.city || props.county,
+          parish: props.city,
+        });
         if (built) return built;
       }
     }
@@ -642,16 +1131,16 @@ export async function reverseGeocodeCoords(
     console.warn('[Photon Reverse Geocode] warning:', err);
   }
 
-  // Fallback to cleaned route destination_address if provided
+  // 3. Curated local Aragua/Maracay zone fallback if OSM providers are offline/rate-limited
+  if (knownLocalZone) {
+    return storeAndReturn(knownLocalZone.formatted_address, knownLocalZone.short_address);
+  }
+
+  // 4. Fallback to cleaned route destination_address if provided
   if (fallbackRouteAddress) {
     const cleaned = cleanFormattedAddress(fallbackRouteAddress);
     if (cleaned) {
-      const resultObj = {
-        formatted_address: cleaned,
-        short_address: buildShortAddressFromText(cleaned),
-      };
-      reverseGeocodeCache.set(cacheKey, resultObj);
-      return resultObj;
+      return storeAndReturn(cleaned, buildShortAddressFromText(cleaned));
     }
   }
 
@@ -693,32 +1182,24 @@ export async function searchPlacesByText(
   const seenCoords = new Set<string>();
 
   const buildDisplayLabel = (rawName: string, rawAddr: string): { name: string; formatted: string; display: string } => {
-    const name = abbreviateAddressTerms(rawName.trim().replace(/\.+$/, ''));
+    const cleanedName = cleanFormattedAddress(rawName) || normalizeKnownZoneLabel(abbreviateAddressTerms(rawName.trim().replace(/\.+$/, '')));
     const formatted = cleanFormattedAddress(rawAddr || rawName);
-    const formattedNoDot = formatted.replace(/\.+$/, '').trim();
-    if (!name) {
+    if (!cleanedName) {
+      const fallback = formatted || 'Ubicación';
       return {
-        name: formattedNoDot || 'Ubicación',
+        name: fallback,
         formatted: formatted || '',
-        display: formatted || '',
+        display: fallback,
       };
     }
-    const lowerFormatted = formattedNoDot.toLowerCase();
-    const lowerName = name.toLowerCase();
-    if (!formattedNoDot) {
-      return { name, formatted: `${name}.`, display: `${name}.` };
-    }
-    if (lowerFormatted.includes(lowerName)) {
-      return { name, formatted, display: formatted };
-    }
-    if (lowerName.includes(lowerFormatted)) {
-      return { name, formatted, display: `${name}.` };
-    }
-    const display = `${name}, ${formattedNoDot}.`;
-    return { name, formatted, display };
+    return {
+      name: cleanedName,
+      formatted: formatted || cleanedName,
+      display: cleanedName,
+    };
   };
 
-  const mentionsExternalCity = /\b(valencia|naguanagua|san diego|guacara|caracas|los teques|charallave|turmero|cagua|el lim[oó]n|palo negro|la victoria)\b/i.test(cleanQuery);
+  const mentionsExternalCity = /\b(valencia|naguanagua|san diego|guacara|caracas|los teques|charallave|turmero|cagua|el lim[oó]n|palo negro|la victoria|santa rita|santa cruz)\b/i.test(cleanQuery);
   const effectiveQuery = mentionsExternalCity ? cleanQuery : `${cleanQuery}, Maracay, Aragua`;
 
   // 1. Primary ($0.00): OpenStreetMap Nominatim Search
@@ -744,11 +1225,13 @@ export async function searchPlacesByText(
           seenCoords.add(coordKey);
 
           const addr = item.address || {};
-          const sector = addr.suburb || addr.neighbourhood || addr.residential || addr.quarter || '';
-          const road = addr.road || addr.pedestrian || '';
-          const city = (addr.city || addr.town || addr.municipality || 'Maracay').replace(/^Municipio\s+/i, '');
-          const rawName = item.name || sector || road || (item.display_name || '').split(',')[0] || cleanQuery;
-          const rawAddr = [sector, road, city].filter(Boolean).join(', ') || item.display_name || '';
+          const knownZone = resolveKnownZoneForCoords(lat, lng);
+          const sector = addr.suburb || addr.quarter || addr.city_district || knownZone?.name || '';
+          const parish = String(addr.municipality || '').replace(/^(?:Parroquia|Municipio)\s+/i, '').trim();
+          const city = (addr.city || addr.town || (KNOWN_PARISH_TOWNS.test(parish) ? parish : '') || '').replace(/^(?:Parroquia|Municipio)\s+/i, '');
+          const rawItemName = item.name && !STREET_PATTERNS.test(item.name) && !REDUNDANT_LOCAL_PATTERNS.test(item.name) ? item.name : '';
+          const rawName = rawItemName || sector || knownZone?.name || (!REDUNDANT_LOCAL_PATTERNS.test(city) ? city : '') || cleanQuery;
+          const rawAddr = [sector, !REDUNDANT_LOCAL_PATTERNS.test(city) ? city : ''].filter(Boolean).join(', ') || item.display_name || '';
 
           const { name, formatted, display } = buildDisplayLabel(rawName, rawAddr);
           const placeItem: PlaceSearchResult = {
@@ -797,9 +1280,12 @@ export async function searchPlacesByText(
           if (seenCoords.has(coordKey)) continue;
           seenCoords.add(coordKey);
 
-          const rawName = props.name || props.district || props.street || cleanQuery;
-          const city = (props.city || props.county || 'Maracay').replace(/^Municipio\s+/i, '');
-          const rawAddr = [props.district || props.locality, props.street, city].filter(Boolean).join(', ');
+          const knownZone = resolveKnownZoneForCoords(lat, lng);
+          const city = (props.city || props.county || '').replace(/^(?:Parroquia|Municipio)\s+/i, '');
+          const sector = props.district || (!isObscureMicroZone(props.locality) ? props.locality : '') || knownZone?.name || '';
+          const rawItemName = props.name && !STREET_PATTERNS.test(props.name) && !REDUNDANT_LOCAL_PATTERNS.test(props.name) ? props.name : '';
+          const rawName = rawItemName || sector || knownZone?.name || (!REDUNDANT_LOCAL_PATTERNS.test(city) ? city : '') || cleanQuery;
+          const rawAddr = [sector, !REDUNDANT_LOCAL_PATTERNS.test(city) ? city : ''].filter(Boolean).join(', ');
           const { name, formatted, display } = buildDisplayLabel(rawName, rawAddr);
 
           const placeItem: PlaceSearchResult = {

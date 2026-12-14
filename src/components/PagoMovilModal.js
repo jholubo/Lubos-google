@@ -59,8 +59,20 @@ export default function PagoMovilModal({
   const [loading, setLoading] = useState(false);
   const [clearing, setClearing] = useState(false);
   const [hasLoaded, setHasLoaded] = useState(false);
+  const [shouldRender, setShouldRender] = useState(isOpen);
   const [position, setPosition] = useState({ top: 120, left: 232 });
   const popoverRef = useRef(null);
+
+  useEffect(() => {
+    if (isOpen) {
+      setShouldRender(true);
+      return undefined;
+    }
+    const timer = setTimeout(() => {
+      setShouldRender(false);
+    }, 180);
+    return () => clearTimeout(timer);
+  }, [isOpen]);
 
   const loadNotifications = async () => {
     setLoading(true);
@@ -283,7 +295,7 @@ export default function PagoMovilModal({
     }
   };
 
-  if (!isOpen) return null;
+  if (!shouldRender) return null;
 
   const verifiedCount = notifications.filter((n) => n.verified).length;
   const visibleUnverifiedCount = hasLoaded
@@ -293,8 +305,9 @@ export default function PagoMovilModal({
   return (
     <div
       ref={popoverRef}
+      data-state={isOpen ? 'open' : 'closed'}
       style={{ top: `${position.top}px`, left: `${position.left}px` }}
-      className="fixed z-50 w-[310px] sm:w-[335px] max-w-[calc(100vw-24px)] bg-white rounded-xl shadow-[0_10px_35px_rgba(80,17,34,0.18)] border border-[#501122]/15 flex flex-col overflow-hidden animate-in fade-in zoom-in-95 duration-150"
+      className="pagomovil-popover fixed z-50 w-[310px] sm:w-[335px] max-w-[calc(100vw-24px)] bg-white rounded-xl shadow-[0_10px_35px_rgba(80,17,34,0.18)] border border-[#501122]/15 flex flex-col overflow-hidden"
     >
       {/* Top minimal bar */}
       <div className="px-3 py-2 bg-[#FAF6F0] border-b border-[#501122]/10 flex items-center justify-between">

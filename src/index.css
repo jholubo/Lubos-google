@@ -446,6 +446,131 @@ a[title*="Notificar un error"],
   }
 }
 
+/* ── ASSIGN DELIVERY POPOVER & SELECTION ANIMATIONS ── */
+@keyframes assignPopoverOpen {
+  0% {
+    opacity: 0;
+    transform: translateY(-8px) scale(0.92);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
 
+@keyframes assignPopoverClose {
+  0% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.95);
+  }
+}
 
+@keyframes assignOptionStagger {
+  0% {
+    opacity: 0;
+    transform: translateX(8px) scale(0.97);
+  }
+  100% {
+    opacity: 1;
+    transform: translateX(0) scale(1);
+  }
+}
+
+@keyframes assignAvatarPop {
+  0% {
+    opacity: 0.45;
+    transform: scale(0.65);
+    box-shadow: 0 0 0 0 rgba(63, 99, 74, 0.45);
+  }
+  55% {
+    opacity: 1;
+    transform: scale(1.12);
+    box-shadow: 0 0 0 8px rgba(63, 99, 74, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+    box-shadow: 0 0 0 0 rgba(63, 99, 74, 0);
+  }
+}
+
+@keyframes assignCheckPop {
+  0% {
+    opacity: 0;
+    transform: scale(0.4) rotate(-20deg);
+  }
+  65% {
+    opacity: 1;
+    transform: scale(1.15) rotate(4deg);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1) rotate(0deg);
+  }
+}
+
+.assign-delivery-popover {
+  transform-origin: var(--radix-popover-content-transform-origin, top right);
+}
+
+.assign-delivery-popover[data-state="open"] {
+  animation: assignPopoverOpen 220ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.assign-delivery-popover[data-state="closed"] {
+  animation: assignPopoverClose 140ms ease-in forwards;
+}
+
+.assign-delivery-option {
+  animation: assignOptionStagger 220ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.assign-delivery-avatar-pop {
+  animation: assignAvatarPop 420ms cubic-bezier(0.34, 1.56, 0.64, 1) forwards;
+  border-radius: 9999px;
+}
+
+.assign-delivery-check-pop {
+  animation: assignCheckPop 200ms cubic-bezier(0.34, 1.56, 0.64, 1) forwards;
+}
+
+/* ── PAGO MOVIL POPOVER OPEN / CLOSE ANIMATION ── */
+@keyframes pagoMovilOpen {
+  0% {
+    opacity: 0;
+    transform: translateX(-10px) scale(0.92);
+  }
+  100% {
+    opacity: 1;
+    transform: translateX(0) scale(1);
+  }
+}
+
+@keyframes pagoMovilClose {
+  0% {
+    opacity: 1;
+    transform: translateX(0) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translateX(-8px) scale(0.94);
+  }
+}
+
+.pagomovil-popover {
+  transform-origin: left top;
+}
+
+.pagomovil-popover[data-state="open"] {
+  animation: pagoMovilOpen 230ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.pagomovil-popover[data-state="closed"] {
+  animation: pagoMovilClose 175ms cubic-bezier(0.4, 0, 1, 1) forwards;
+  pointer-events: none;
+}
 

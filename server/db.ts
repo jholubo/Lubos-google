@@ -2,6 +2,7 @@ import 'dotenv/config';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { PrismaClient } from '@prisma/client';
 import bcrypt from 'bcryptjs';
+import { resolveCleanOrderLocation } from './geo.ts';
 
 if (!process.env.DATABASE_URL) {
   process.env.DATABASE_URL = 'postgresql://postgres:password@localhost:5432/postgres';
@@ -1355,6 +1356,7 @@ export interface Order {
   order_type: 'delivery' | 'pickup' | string;
   delivery_address: string;
   delivery_reference?: string | null;
+  customer_reference?: string | null;
   lat?: number | null;
   lng?: number | null;
   delivery_id?: string | null;
@@ -1534,25 +1536,22 @@ function isCoordinateOrUrlGarbage(str: string): boolean {
   return false;
 }
 
-export function extractDeliveryReference(address?: string | null, quoteDesc?: string | null): string {
-  if (quoteDesc && quoteDesc.includes('DIR_REF:')) {
-    const m = quoteDesc.match(/DIR_REF:([^|]*)/);
-    if (m && m[1] && m[1].trim()) return m[1].trim();
-  }
-  if (!address) return '';
-  const raw = String(address).trim();
-  if (!raw || raw === 'Ubicación GPS fijada en mapa' || raw === 'Delivery' || raw === 'Pickup en Tienda') {
-    return '';
-  }
-  const urlRegex = /https?:\/\/[^\s)"'<>]+|(?:maps\.app\.goo\.gl|goo\.gl\/maps|g\.co\/kgs)\/[^\s)"'<>]+/gi;
-  const cleaned = raw.replace(urlRegex, '').replace(/\(\s*\)/g, '').replace(/\s{2,}/g, ' ').trim();
-  if (!cleaned || cleaned === 'Ubicación GPS fijada en mapa' || cleaned === 'Delivery' || cleaned === 'Pickup en Tienda') {
-    return '';
-  }
-  if (isCoordinateOrUrlGarbage(cleaned)) {
-    return '';
-  }
-  return cleaned;
+export function extractDeliveryReference(
+  address?: string | null,
+  quoteDesc?: string | null,
+  lat?: number | null,
+  lng?: number | null
+): string {
+  return resolveCleanOrderLocation(address, quoteDesc, lat, lng).displayRef;
+}
+
+export function extractCustomerDeliveryReference(
+  address?: string | null,
+  quoteDesc?: string | null,
+  lat?: number | null,
+  lng?: number | null
+): string {
+  return resolveCleanOrderLocation(address, quoteDesc, lat, lng).customerReference;
 }
 
 const orderEnCaminoTimestampMap = new Map<string, number>();
@@ -1626,7 +1625,14 @@ export function formatOrder(o: any): Order {
     })),
     order_type: o.order_type,
     delivery_address: o.delivery_address,
-    delivery_reference: extractDeliveryReference(o.delivery_address, o.quote_description),
+    delivery_reference:
+      o.order_type === 'delivery'
+        ? extractDeliveryReference(o.delivery_address, o.quote_description, o.lat, o.lng)
+        : '',
+    customer_reference:
+      o.order_type === 'delivery'
+        ? extractCustomerDeliveryReference(o.delivery_address, o.quote_description, o.lat, o.lng)
+        : '',
     lat: o.lat,
     lng: o.lng,
     delivery_id: o.delivery_id,

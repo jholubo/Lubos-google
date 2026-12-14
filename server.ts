@@ -59,6 +59,10 @@ import {
   cleanFormattedAddress,
   buildShortAddressFromText,
   abbreviateAddressTerms,
+  resolveKnownZoneForCoords,
+  resolveCleanOrderLocation,
+  isObscureMicroZone,
+  isStreetOrMicroZoneLabel,
   searchPlacesByText,
   fetchDirectionsPolyline,
   fetchRoadRouteCoordinates,
@@ -1117,6 +1121,8 @@ export interface SavedCustomerLocation {
 const CUSTOMER_LOCATIONS_FILE = path.join(process.cwd(), 'customer_locations.json');
 const customerLocationsMap = new Map<string, SavedCustomerLocation[]>();
 const backfilledCustomersSet = new Set<string>();
+const upgradedLocationCoordKeys = new Set<string>();
+let backgroundLocationMigrationStarted = false;
 
 function isCoordOnlyLabel(str?: string | null): boolean {
   if (!str || typeof str !== 'string') return true;
@@ -1125,20 +1131,52 @@ function isCoordOnlyLabel(str?: string | null): boolean {
   return /^(Pin\s*\(|Ubicaci[oó]n\s*\(?|-?\d{1,2}\.\d{2,}\s*,\s*-?\d{1,3}\.\d{2,})/i.test(trimmed);
 }
 
+function hasSavedLocationChanged(rawLoc: any, normalized: SavedCustomerLocation): boolean {
+  if (!rawLoc || typeof rawLoc !== 'object') return true;
+  return (
+    String(rawLoc.label || '') !== String(normalized.label || '') ||
+    String(rawLoc.short_address || '') !== String(normalized.short_address || '') ||
+    String(rawLoc.full_address || '') !== String(normalized.full_address || '') ||
+    String(rawLoc.formatted_address || '') !== String(normalized.formatted_address || '') ||
+    String(rawLoc.url || '') !== String(normalized.url || '') ||
+    String(rawLoc.maps_url || '') !== String(normalized.maps_url || '')
+  );
+}
+
 function normalizeSavedLocationItem(loc: any): SavedCustomerLocation {
   const cleanLat = Math.round(Number(loc.lat) * 1e6) / 1e6;
   const cleanLng = Math.round(Number(loc.lng) * 1e6) / 1e6;
   const canonicalUrl = loc.url || loc.maps_url || buildCanonicalMapsUrl(cleanLat, cleanLng);
   const rawFull = loc.full_address || loc.formatted_address || loc.label || loc.short_address || '';
-  const cleanedFull = !isCoordOnlyLabel(rawFull)
+  let cleanedFull = !isCoordOnlyLabel(rawFull)
     ? cleanFormattedAddress(rawFull) || abbreviateAddressTerms(rawFull)
     : '';
   const rawShort = loc.label || loc.short_address || '';
-  const cleanedShort = !isCoordOnlyLabel(rawShort)
-    ? abbreviateAddressTerms(rawShort)
+  let cleanedShort = !isCoordOnlyLabel(rawShort)
+    ? buildShortAddressFromText(rawShort) || abbreviateAddressTerms(rawShort)
     : cleanedFull
       ? buildShortAddressFromText(cleanedFull)
       : 'Ubicación guardada';
+
+  const knownZone = resolveKnownZoneForCoords(cleanLat, cleanLng);
+  const firstSegment = cleanedFull.split(',')[0]?.replace(/\.+$/, '').trim() || '';
+  const shouldPreferKnownZone = Boolean(
+    knownZone && (
+      !cleanedFull ||
+      /^(?:Maracay|Aragua|Estado Aragua|Ubicaci[oó]n guardada|Tecno Refrigeraci[oó]n\b)/i.test(firstSegment) ||
+      isObscureMicroZone(firstSegment) ||
+      /^(?:Av\.?|Avenida|Calle|C\.|Carrera|Vereda|Pasaje|Callej[oó]n|Prolongaci[oó]n|Autopista|Carretera|Transversal|Bulevar|Blvr\.?|Redoma|Esquina|Distribuidor)(?=\s|$)/i.test(firstSegment) ||
+      (firstSegment === 'Las Delicias' && knownZone.name !== 'Las Delicias') ||
+      knownZone.name === 'Urb El Castaño' ||
+      (knownZone.name === 'Base Aragua' && (firstSegment === 'Andrés Bello' || firstSegment === 'La Soledad')) ||
+      (knownZone.name === 'Calicanto' && firstSegment === 'La Esperanza')
+    )
+  );
+  if (shouldPreferKnownZone && knownZone) {
+    cleanedFull = knownZone.formatted_address;
+    cleanedShort = knownZone.short_address;
+  }
+
   const finalFull = cleanedFull || cleanedShort;
 
   return {
@@ -1170,7 +1208,156 @@ function persistCustomerLocationsToFile() {
   }
 }
 
+async function migrateExistingCustomerLocationsInBackground(initiallyChangedCustomerIds: string[]) {
+  if (backgroundLocationMigrationStarted) return;
+  backgroundLocationMigrationStarted = true;
+
+  const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  await sleep(1500);
+
+  let updatedCustomerCount = 0;
+
+  // Phase 1: Persist synchronous zone/format upgrades to PostgreSQL gently
+  for (const cid of initiallyChangedCustomerIds) {
+    const locs = customerLocationsMap.get(cid);
+    if (!locs || locs.length === 0) continue;
+    try {
+      await runWithDbPriority('low', () =>
+        prisma.$executeRawUnsafe(
+          'UPDATE "Customer" SET "saved_locations" = $1::jsonb WHERE id = $2',
+          JSON.stringify(locs),
+          cid
+        )
+      );
+      updatedCustomerCount++;
+    } catch {
+      // ignore non-critical background write errors
+    }
+    await sleep(55);
+  }
+
+  // Phase 2: Re-geocode any remaining saved locations that still show a street or obscure micro-barrio
+  let geocodedLookups = 0;
+  let fileNeedsSave = false;
+  const maxGeocodeLookupsPerBoot = 80;
+
+  for (const [cid, locs] of [...customerLocationsMap.entries()]) {
+    if (!Array.isArray(locs) || locs.length === 0) continue;
+    let customerChanged = false;
+    const nextLocs = [...locs];
+
+    for (let i = 0; i < nextLocs.length; i++) {
+      const loc = nextLocs[i];
+      if (!loc || typeof loc.lat !== 'number' || typeof loc.lng !== 'number' || isNaN(loc.lat) || isNaN(loc.lng)) {
+        continue;
+      }
+      const currentText = loc.full_address || loc.label || loc.short_address || '';
+      const needsUpgrade =
+        isCoordOnlyLabel(currentText) ||
+        currentText === 'Ubicación guardada' ||
+        isStreetOrMicroZoneLabel(currentText);
+      if (!needsUpgrade) continue;
+
+      const coordKey = `${Number(loc.lat).toFixed(4)},${Number(loc.lng).toFixed(4)}`;
+      if (upgradedLocationCoordKeys.has(coordKey) && geocodedLookups >= maxGeocodeLookupsPerBoot) {
+        continue;
+      }
+      if (!upgradedLocationCoordKeys.has(coordKey)) {
+        if (geocodedLookups >= maxGeocodeLookupsPerBoot) continue;
+        upgradedLocationCoordKeys.add(coordKey);
+        geocodedLookups++;
+      }
+
+      try {
+        const geocoded = await reverseGeocodeCoords(loc.lat, loc.lng);
+        if (geocoded?.formatted_address) {
+          const upgraded = normalizeSavedLocationItem({
+            ...loc,
+            label: geocoded.formatted_address,
+            short_address: geocoded.short_address || geocoded.formatted_address,
+            full_address: geocoded.formatted_address,
+            formatted_address: geocoded.formatted_address,
+          });
+          if (
+            hasSavedLocationChanged(loc, upgraded) &&
+            (!isStreetOrMicroZoneLabel(upgraded.full_address) || isCoordOnlyLabel(currentText) || currentText === 'Ubicación guardada')
+          ) {
+            nextLocs[i] = upgraded;
+            customerChanged = true;
+          }
+        }
+      } catch {
+        // ignore geocode failures
+      }
+      await sleep(1100);
+    }
+
+    if (customerChanged) {
+      customerLocationsMap.set(cid, nextLocs);
+      fileNeedsSave = true;
+      try {
+        await runWithDbPriority('low', () =>
+          prisma.$executeRawUnsafe(
+            'UPDATE "Customer" SET "saved_locations" = $1::jsonb WHERE id = $2',
+            JSON.stringify(nextLocs),
+            cid
+          )
+        );
+        updatedCustomerCount++;
+      } catch {
+        // ignore non-critical background write errors
+      }
+      await sleep(120);
+    }
+  }
+
+  // Phase 3: Backfill customers who have past delivery orders with coordinates but empty saved_locations
+  try {
+    const missingCustomerRows: Array<{ customer_id: string }> = await runWithDbPriority('low', () =>
+      prisma.$queryRawUnsafe(`
+        SELECT DISTINCT o.customer_id
+        FROM "Order" o
+        INNER JOIN "Customer" c ON c.id = o.customer_id
+        WHERE o.customer_id IS NOT NULL
+          AND o.order_type = 'delivery'
+          AND o.is_quote = false
+          AND o.status NOT IN ('cancelado', 'sin_pagar')
+          AND (o.lat IS NOT NULL AND o.lng IS NOT NULL)
+          AND (c.saved_locations IS NULL OR jsonb_typeof(c.saved_locations) != 'array' OR jsonb_array_length(c.saved_locations) = 0)
+        LIMIT 80
+      `)
+    );
+    if (Array.isArray(missingCustomerRows) && missingCustomerRows.length > 0) {
+      for (const row of missingCustomerRows) {
+        if (!row?.customer_id) continue;
+        if (getCustomerSavedLocations(row.customer_id).length > 0) continue;
+        try {
+          const locs = await runWithDbPriority('low', () => backfillCustomerLocationsFromOrders(row.customer_id));
+          if (locs.length > 0) {
+            updatedCustomerCount++;
+            fileNeedsSave = true;
+          }
+        } catch {
+          // ignore non-critical backfill errors
+        }
+        await sleep(250);
+      }
+    }
+  } catch {
+    // ignore if raw SQL not supported
+  }
+
+  if (fileNeedsSave || initiallyChangedCustomerIds.length > 0) {
+    persistCustomerLocationsToFile();
+  }
+  if (updatedCustomerCount > 0) {
+    console.log(`[CustomerLocations] Migración automática completada: ${updatedCustomerCount} clientes actualizados con nombres por zona.`);
+  }
+}
+
 export async function initCustomerLocationsStore() {
+  let fileChanged = false;
+
   // 1. Load from local file backup first (0ms synchronous)
   if (fs.existsSync(CUSTOMER_LOCATIONS_FILE)) {
     try {
@@ -1178,7 +1365,15 @@ export async function initCustomerLocationsStore() {
       if (raw && typeof raw === 'object') {
         for (const [cid, list] of Object.entries(raw)) {
           if (Array.isArray(list) && list.length > 0) {
-            customerLocationsMap.set(cid, list as SavedCustomerLocation[]);
+            const normalizedList = list
+              .filter((l) => l && typeof l === 'object' && l.lat != null && l.lng != null)
+              .map(normalizeSavedLocationItem);
+            if (normalizedList.length > 0) {
+              if (normalizedList.some((n, idx) => hasSavedLocationChanged(list[idx], n))) {
+                fileChanged = true;
+              }
+              customerLocationsMap.set(cid, normalizedList);
+            }
           }
         }
       }
@@ -1187,7 +1382,8 @@ export async function initCustomerLocationsStore() {
     }
   }
 
-  // 2. Ensure column exists in PostgreSQL and hydrate any DB-saved locations
+  // 2. Ensure column exists in PostgreSQL, hydrate & normalize any DB-saved locations
+  const dbChangedCustomerIds: string[] = [];
   try {
     await prisma.$executeRawUnsafe(
       'ALTER TABLE "Customer" ADD COLUMN IF NOT EXISTS "saved_locations" JSONB DEFAULT \'[]\'::jsonb'
@@ -1207,13 +1403,170 @@ export async function initCustomerLocationsStore() {
           } catch {}
         }
         if (Array.isArray(parsed) && parsed.length > 0) {
-          customerLocationsMap.set(row.id, parsed);
+          const validParsed = parsed.filter((l) => l && typeof l === 'object' && l.lat != null && l.lng != null);
+          if (validParsed.length > 0) {
+            const normalizedList = validParsed.map(normalizeSavedLocationItem);
+            const changed =
+              normalizedList.length !== parsed.length ||
+              normalizedList.some((n, idx) => hasSavedLocationChanged(validParsed[idx], n));
+            if (changed) {
+              dbChangedCustomerIds.push(String(row.id));
+              fileChanged = true;
+            }
+            customerLocationsMap.set(String(row.id), normalizedList);
+          }
         }
       }
     }
   } catch {
     // Fallback active if raw SQL not supported
   }
+
+  if (fileChanged) {
+    persistCustomerLocationsToFile();
+  }
+
+  if (customerLocationsMap.size > 0) {
+    void (async () => {
+      await migrateExistingOrderLocationsInBackground();
+      await migrateExistingCustomerLocationsInBackground(dbChangedCustomerIds);
+    })();
+  } else {
+    void migrateExistingOrderLocationsInBackground();
+  }
+}
+
+let orderLocationsMigrationStarted = false;
+
+async function migrateExistingOrderLocationsInBackground() {
+  if (orderLocationsMigrationStarted) return;
+  orderLocationsMigrationStarted = true;
+
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  let updatedOrderCount = 0;
+
+  try {
+    const rows: Array<{
+      id: string;
+      delivery_address: string | null;
+      quote_description: string | null;
+      lat: number | null;
+      lng: number | null;
+    }> = await runWithDbPriority('low', () =>
+      prisma.$queryRawUnsafe(`
+        SELECT id, delivery_address, quote_description, lat, lng
+        FROM "Order"
+        WHERE order_type = 'delivery'
+        ORDER BY created_at DESC
+        LIMIT 1200
+      `)
+    );
+
+    if (!Array.isArray(rows) || rows.length === 0) return;
+
+    for (const row of rows) {
+      if (!row?.id) continue;
+      const currentAddr = String(row.delivery_address || '').trim();
+      const qd = String(row.quote_description || '');
+
+      const cleaned = resolveCleanOrderLocation(
+        currentAddr,
+        qd,
+        typeof row.lat === 'number' ? row.lat : row.lat != null ? Number(row.lat) : null,
+        typeof row.lng === 'number' ? row.lng : row.lng != null ? Number(row.lng) : null
+      );
+
+      if (cleaned.isManualRef) {
+        continue;
+      }
+
+      let nextAddr = cleaned.normalizedDeliveryAddress;
+
+      // Fallback reverse geocode only if coordinates exist outside known Aragua zones and no label resolved yet
+      if (!cleaned.displayRef && row.lat != null && row.lng != null) {
+        const nLat = Number(row.lat);
+        const nLng = Number(row.lng);
+        if (!isNaN(nLat) && !isNaN(nLng)) {
+          await sleep(320);
+          try {
+            const geocoded = await reverseGeocodeCoords(nLat, nLng);
+            if (geocoded?.formatted_address) {
+              nextAddr = `${geocoded.formatted_address} (${buildCanonicalMapsUrl(nLat, nLng)})`;
+            }
+          } catch {
+            // ignore transient geocoding failure
+          }
+        }
+      }
+
+      if (nextAddr && nextAddr !== currentAddr) {
+        try {
+          await runWithDbPriority('low', () =>
+            prisma.$executeRawUnsafe(
+              'UPDATE "Order" SET "delivery_address" = $1 WHERE id = $2',
+              nextAddr,
+              row.id
+            )
+          );
+          updatedOrderCount++;
+        } catch {
+          // ignore non-critical background write error
+        }
+        await sleep(55);
+      }
+    }
+
+    if (updatedOrderCount > 0) {
+      console.log(`[OrderLocations] Migración automática completada: ${updatedOrderCount} pedidos actualizados con nombres limpios por zona.`);
+      broadcastEvent('orders_changed', { action: 'locations_normalized' });
+    }
+  } catch {
+    // ignore if raw SQL unavailable in memory fallback mode
+  }
+}
+
+async function buildCleanDeliveryAddressForStorage(
+  rawAddress: string,
+  quoteDesc: string | null | undefined,
+  coords: [number, number] | null,
+  clientFormattedAddress?: string | null,
+  clientShortAddress?: string | null
+): Promise<string> {
+  const trimmed = (rawAddress || '').trim();
+  if (!coords) {
+    if (!trimmed) return '';
+    const cleanedNoCoords = resolveCleanOrderLocation(trimmed, quoteDesc, null, null);
+    return cleanedNoCoords.isManualRef ? trimmed : (cleanedNoCoords.displayRef || trimmed);
+  }
+
+  const resolved = resolveCleanOrderLocation(trimmed, quoteDesc, coords[0], coords[1]);
+  if (resolved.isManualRef) {
+    return resolved.normalizedDeliveryAddress;
+  }
+
+  let label = resolved.displayRef;
+  if (!label && (clientFormattedAddress || clientShortAddress)) {
+    const cleanedClient = resolveCleanOrderLocation(
+      clientFormattedAddress || clientShortAddress || '',
+      null,
+      coords[0],
+      coords[1]
+    );
+    label = cleanedClient.displayRef;
+  }
+  if (!label) {
+    try {
+      const geocoded = await reverseGeocodeCoords(coords[0], coords[1]);
+      if (geocoded?.formatted_address) {
+        label = geocoded.formatted_address;
+      }
+    } catch {
+      // ignore non-fatal reverse geocode failure
+    }
+  }
+
+  const canonicalUrl = buildCanonicalMapsUrl(coords[0], coords[1]);
+  return label ? `${label} (${canonicalUrl})` : canonicalUrl;
 }
 
 export function getCustomerSavedLocations(customerId?: string | null): SavedCustomerLocation[] {
@@ -1338,17 +1691,34 @@ export async function saveCustomerDeliveryLocation(
 async function backfillCustomerLocationsFromOrders(customerId: string): Promise<SavedCustomerLocation[]> {
   const existing = getCustomerSavedLocations(customerId);
   if (existing.length > 0) {
-    // Check if any existing saved location is missing a human-readable address name and upgrade it
+    // Check if any existing saved location is missing a human-readable zone name or still shows a street/micro-barrio and upgrade it
     let upgraded = false;
-    for (const loc of existing) {
-      if (isCoordOnlyLabel(loc.full_address) || loc.full_address === 'Ubicación guardada') {
+    for (let i = 0; i < existing.length; i++) {
+      const loc = existing[i];
+      const currentText = loc.full_address || loc.label || loc.short_address || '';
+      const coordKey =
+        typeof loc.lat === 'number' && typeof loc.lng === 'number'
+          ? `${Number(loc.lat).toFixed(4)},${Number(loc.lng).toFixed(4)}`
+          : '';
+      const needsLookup =
+        isCoordOnlyLabel(currentText) ||
+        currentText === 'Ubicación guardada' ||
+        (isStreetOrMicroZoneLabel(currentText) && coordKey && !upgradedLocationCoordKeys.has(coordKey));
+      if (needsLookup && typeof loc.lat === 'number' && typeof loc.lng === 'number') {
+        if (coordKey) upgradedLocationCoordKeys.add(coordKey);
         const geocoded = await reverseGeocodeCoords(loc.lat, loc.lng);
         if (geocoded?.formatted_address) {
-          loc.full_address = geocoded.formatted_address;
-          loc.formatted_address = geocoded.formatted_address;
-          loc.label = geocoded.formatted_address;
-          loc.short_address = geocoded.short_address || geocoded.formatted_address;
-          upgraded = true;
+          const nextItem = normalizeSavedLocationItem({
+            ...loc,
+            full_address: geocoded.formatted_address,
+            formatted_address: geocoded.formatted_address,
+            label: geocoded.formatted_address,
+            short_address: geocoded.short_address || geocoded.formatted_address,
+          });
+          if (hasSavedLocationChanged(loc, nextItem)) {
+            existing[i] = nextItem;
+            upgraded = true;
+          }
         }
       }
     }
@@ -3618,7 +3988,13 @@ app.put('/api/quotes/:quote_id', requireRoles('admin', 'vendedor'), async (req: 
         if (resolved) coords = resolved.coords;
       }
       if (coords) {
-        addressToStore = normalizeDeliveryAddressWithCoords(addressToStore, coords);
+        addressToStore = await buildCleanDeliveryAddressForStorage(
+          addressToStore,
+          data.quote_description,
+          coords,
+          data.formatted_address,
+          data.short_address
+        );
       }
     }
 
@@ -3828,7 +4204,13 @@ app.post('/api/orders', requireRoles('admin', 'vendedor'), async (req: AuthReque
         if (resolved) coords = resolved.coords;
       }
       if (coords) {
-        addressToStore = normalizeDeliveryAddressWithCoords(addressToStore, coords);
+        addressToStore = await buildCleanDeliveryAddressForStorage(
+          addressToStore,
+          data.quote_description,
+          coords,
+          data.formatted_address,
+          data.short_address
+        );
       }
     }
 
@@ -4110,7 +4492,13 @@ app.patch('/api/orders/:order_id', requireRoles('admin', 'vendedor', 'operador')
           resolvedCoords ||
           (typeof order.lat === 'number' && typeof order.lng === 'number' ? [order.lat, order.lng] : null);
         updateData.delivery_address = coordsForAddr
-          ? normalizeDeliveryAddressWithCoords(data.delivery_address, coordsForAddr)
+          ? await buildCleanDeliveryAddressForStorage(
+              data.delivery_address,
+              order.quote_description,
+              coordsForAddr,
+              data.formatted_address,
+              data.short_address
+            )
           : data.delivery_address;
       }
 
@@ -6844,7 +7232,15 @@ app.post('/api/public/online-order', async (req: Request, res: Response) => {
 
     let addressToStore = isDelivery ? (delivery_address || '') : '';
     if (isDelivery && parsedLat != null && parsedLng != null) {
-      addressToStore = normalizeDeliveryAddressWithCoords(addressToStore, [parsedLat, parsedLng]);
+      const explicitWebRef = String(data.delivery_reference || '').trim();
+      const tempQuoteDesc = explicitWebRef ? `DIR_REF:${explicitWebRef.replace(/\|/g, ' ')}` : null;
+      addressToStore = await buildCleanDeliveryAddressForStorage(
+        addressToStore,
+        tempQuoteDesc,
+        [parsedLat, parsedLng],
+        data.formatted_address,
+        data.short_address
+      );
 
       const activeBlockedZones = await prisma.deliveryZone.findMany({
         where: { is_active: true, rule_type: 'blocked' },
@@ -7255,7 +7651,7 @@ app.get('/api/public/orders/:order_id/tracking', async (req: Request, res: Respo
           name: driverUser.name || driverUser.username || order.delivery_name || 'Repartidor',
           photo_url: driverUser.photo_data_url || null,
           phone: driverUser.phone || null,
-          color: driverUser.color || '#501122',
+          color: driverUser.color || null,
           // Solo compartir coordenadas en tiempo real del repartidor cuando el estado sea "en_camino"
           // (Si aún no ha emitido GPS fuera de tienda, inicia en las coordenadas de la tienda)
           location:
@@ -7275,7 +7671,7 @@ app.get('/api/public/orders/:order_id/tracking', async (req: Request, res: Respo
           name: order.delivery_name || 'Repartidor',
           photo_url: null,
           phone: null,
-          color: '#501122',
+          color: null,
           location:
             order.status === 'en_camino' && typeof central.lat === 'number' && typeof central.lng === 'number'
               ? {
@@ -7294,7 +7690,7 @@ app.get('/api/public/orders/:order_id/tracking', async (req: Request, res: Respo
         name: 'Repartidor',
         photo_url: null,
         phone: null,
-        color: '#501122',
+        color: null,
         location:
           typeof central.lat === 'number' && typeof central.lng === 'number'
             ? {
@@ -8644,7 +9040,14 @@ app.get('/api/dashboard/client-stats', requireRoles('admin', 'vendedor'), async 
     });
 
     const allCustomers = await prisma.customer.findMany();
-    const formattedCustomers = allCustomers.map(formatCustomer);
+    const formattedCustomers = allCustomers.map((c) => {
+      const fc = formatCustomer(c);
+      const memLocs = getCustomerSavedLocations(c.id);
+      return {
+        ...fc,
+        saved_locations: memLocs.length > 0 ? memLocs : (fc.saved_locations || []).map(normalizeSavedLocationItem),
+      };
+    });
 
     const phoneMap = new Map<string, string>();
     allCustomers.forEach((c) => {
@@ -11166,15 +11569,30 @@ async function handleZonesCheckRequest(req: Request, res: Response) {
       response.central_point = { lat: cpLat, lng: cpLng };
     }
 
-    // Resolve written address via Geocoding API (with LRU cache + fallback to Distance Matrix destination_address)
-    if (resolvedWrittenAddress) {
-      response.formatted_address = resolvedWrittenAddress;
-      response.short_address = resolvedShortAddress || buildShortAddressFromText(resolvedWrittenAddress);
+    // Resolve written address via zone-first Geocoding API (clean Maracay/Aragua suffixes and preserve clean landmarks like Terminal de Maracay)
+    const knownZoneForPin = resolveKnownZoneForCoords(lat, lng);
+    const cleanedClient = resolvedWrittenAddress
+      ? cleanFormattedAddress(resolvedWrittenAddress) || abbreviateAddressTerms(resolvedWrittenAddress.replace(/\.+$/, '').trim())
+      : '';
+    const shouldUpgradeClientAddress = Boolean(
+      !cleanedClient ||
+      isStreetOrMicroZoneLabel(cleanedClient) ||
+      (cleanedClient === 'Las Delicias' && knownZoneForPin && knownZoneForPin.name !== 'Las Delicias')
+    );
+    if (cleanedClient && !shouldUpgradeClientAddress) {
+      response.formatted_address = cleanedClient;
+      response.short_address = buildShortAddressFromText(cleanedClient) || cleanedClient;
     } else {
       const geocoded = await reverseGeocodeCoords(lat, lng, routeDestAddress);
       if (geocoded) {
         response.formatted_address = geocoded.formatted_address;
         response.short_address = geocoded.short_address;
+      } else if (knownZoneForPin) {
+        response.formatted_address = knownZoneForPin.formatted_address;
+        response.short_address = knownZoneForPin.short_address;
+      } else if (cleanedClient) {
+        response.formatted_address = cleanedClient;
+        response.short_address = buildShortAddressFromText(cleanedClient) || cleanedClient;
       }
     }
 
@@ -11275,6 +11693,53 @@ async function handleZonesCheckRequest(req: Request, res: Response) {
 
 app.post('/api/zones/check', requireRoles('admin', 'vendedor'), handleZonesCheckRequest);
 app.post('/api/public/zones/check', handleZonesCheckRequest);
+
+app.post('/api/public/locations/normalize', async (req: Request, res: Response) => {
+  try {
+    const rawList = Array.isArray(req.body?.locations) ? req.body.locations.slice(0, 10) : [];
+    const results: any[] = [];
+    let liveLookups = 0;
+
+    for (const loc of rawList) {
+      if (!loc || typeof loc !== 'object' || loc.lat == null || loc.lng == null) {
+        continue;
+      }
+      let normalized = normalizeSavedLocationItem(loc);
+      const needsLookup =
+        isCoordOnlyLabel(normalized.full_address) ||
+        normalized.full_address === 'Ubicación guardada' ||
+        isStreetOrMicroZoneLabel(normalized.full_address);
+
+      if (needsLookup && liveLookups < 3) {
+        liveLookups++;
+        try {
+          const geocoded = await reverseGeocodeCoords(normalized.lat, normalized.lng);
+          if (geocoded?.formatted_address) {
+            normalized = normalizeSavedLocationItem({
+              ...normalized,
+              label: geocoded.formatted_address,
+              short_address: geocoded.short_address || geocoded.formatted_address,
+              full_address: geocoded.formatted_address,
+              formatted_address: geocoded.formatted_address,
+            });
+          }
+        } catch {
+          // ignore geocode failures
+        }
+      }
+
+      results.push({
+        ...loc,
+        ...normalized,
+        reference: loc.reference || '',
+      });
+    }
+
+    res.json({ locations: results });
+  } catch {
+    res.json({ locations: Array.isArray(req.body?.locations) ? req.body.locations : [] });
+  }
+});
 
 app.get('/api/public/route-polyline', async (req: Request, res: Response) => {
   try {

@@ -978,6 +978,71 @@ export default function OnlineOrderPage() {
     }
   });
 
+  // Automatically upgrade existing saved locations in customer localStorage to clean zone names
+  useEffect(() => {
+    if (!Array.isArray(savedLocations) || savedLocations.length === 0) return;
+    let cancelled = false;
+    const normalizeSaved = async () => {
+      try {
+        const res = await fetch('/api/public/locations/normalize', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ locations: savedLocations }),
+        });
+        if (!res.ok || cancelled) return;
+        const data = await res.json();
+        if (!Array.isArray(data?.locations) || data.locations.length === 0 || cancelled) return;
+
+        setSavedLocations((prev) => {
+          if (!Array.isArray(prev) || prev.length === 0) return prev;
+          let changed = false;
+          const updated = prev.map((loc) => {
+            const match = data.locations.find(
+              (n) =>
+                (n.id && loc.id && String(n.id) === String(loc.id)) ||
+                (n.lat != null &&
+                  n.lng != null &&
+                  loc.lat != null &&
+                  loc.lng != null &&
+                  Math.abs(Number(n.lat) - Number(loc.lat)) < 0.0002 &&
+                  Math.abs(Number(n.lng) - Number(loc.lng)) < 0.0002)
+            );
+            if (!match) return loc;
+            const nextLabel = match.formatted_address || match.label || match.short_address || loc.label;
+            const nextShort = match.short_address || nextLabel;
+            if (
+              String(loc.label || '') !== String(nextLabel || '') ||
+              String(loc.short_address || '') !== String(nextShort || '') ||
+              String(loc.full_address || '') !== String(nextLabel || '')
+            ) {
+              changed = true;
+              return {
+                ...loc,
+                label: nextLabel,
+                short_address: nextShort,
+                full_address: nextLabel,
+                formatted_address: nextLabel,
+              };
+            }
+            return loc;
+          });
+          if (!changed) return prev;
+          try {
+            localStorage.setItem('lubos_customer_saved_locations', JSON.stringify(updated));
+          } catch {}
+          return updated;
+        });
+      } catch {
+        // ignore silent background normalization errors
+      }
+    };
+    void normalizeSaved();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   const handleSelectSavedLocation = (loc) => {
     if (loc && loc.lat != null && loc.lng != null) {
       const coords = { lat: Number(loc.lat), lng: Number(loc.lng) };
@@ -1426,6 +1491,42 @@ export default function OnlineOrderPage() {
           }
           if (data.formatted_address) {
             setResolvedGpsAddress(data.formatted_address);
+            setSavedLocations((prev) => {
+              if (!Array.isArray(prev) || prev.length === 0) return prev;
+              let changed = false;
+              const updated = prev.map((loc) => {
+                if (
+                  loc &&
+                  loc.lat != null &&
+                  loc.lng != null &&
+                  Math.abs(Number(loc.lat) - customerCoords.lat) < 0.0004 &&
+                  Math.abs(Number(loc.lng) - customerCoords.lng) < 0.0004
+                ) {
+                  const nextShort = data.short_address || data.formatted_address;
+                  if (
+                    String(loc.label || '') !== String(data.formatted_address) ||
+                    String(loc.short_address || '') !== String(nextShort)
+                  ) {
+                    changed = true;
+                    return {
+                      ...loc,
+                      label: data.formatted_address,
+                      short_address: nextShort,
+                      full_address: data.formatted_address,
+                      formatted_address: data.formatted_address,
+                    };
+                  }
+                }
+                return loc;
+              });
+              if (changed) {
+                try {
+                  localStorage.setItem('lubos_customer_saved_locations', JSON.stringify(updated));
+                } catch {}
+                return updated;
+              }
+              return prev;
+            });
           }
           // Las zonas bosteadas no deben verse en la página de ventas: se muestra el costo y ya está
           setZoneExplanation('');
@@ -2293,6 +2394,7 @@ export default function OnlineOrderPage() {
           ? (deliveryAddress.trim() || (customerCoords ? 'Ubicación GPS fijada en mapa' : 'Delivery'))
           : 'Pickup en Tienda',
         delivery_reference: orderType === 'delivery' ? deliveryAddress.trim() : '',
+        formatted_address: orderType === 'delivery' ? (resolvedGpsAddress || '') : '',
         lat: orderType === 'delivery' && customerCoords ? customerCoords.lat : null,
         lng: orderType === 'delivery' && customerCoords ? customerCoords.lng : null,
         delivery_fee: finalDeliveryFee,
@@ -2860,12 +2962,17 @@ export default function OnlineOrderPage() {
                                   Math.abs(customerCoords.lat - Number(loc.lat)) < 0.0004 &&
                                   Math.abs(customerCoords.lng - Number(loc.lng)) < 0.0004
                                 );
-                                const label = loc.label || loc.short_address || loc.full_address || `Ubicación ${idx + 1}`;
+                                const rawLabel = loc.label || loc.short_address || loc.full_address || `Ubicación ${idx + 1}`;
+                                const label = String(rawLabel)
+                                  .replace(/(?:,\s*(?:Avenida|Av\.?|Calle|C\.|Carrera|Autopista|Carretera)\s+[^,]+)+/gi, '')
+                                  .replace(/(?:,\s*(?:Maracay|(?:Estado\s+)?Aragua))+\.?$/gi, '')
+                                  .replace(/\.+$/, '')
+                                  .trim() || `Ubicación ${idx + 1}`;
                                 return (
                                   <div
                                     key={loc.id || `${loc.lat}_${loc.lng}_${idx}`}
                                     onClick={() => handleSelectSavedLocation(loc)}
-                                    title={loc.full_address || loc.short_address || label}
+                                    title={label}
                                     className={`group inline-flex items-center gap-1.5 pl-3 pr-2 py-1.5 rounded-full text-xs font-semibold transition-all border text-left max-w-full cursor-pointer active:scale-95 ${
                                       isSelected
                                         ? 'bg-[#501122] text-white border-[#501122] shadow-xs'

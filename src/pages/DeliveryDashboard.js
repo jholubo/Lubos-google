@@ -11,7 +11,7 @@ import usePushSubscription from '@/hooks/usePushSubscription';
 import DeliveryMap from '@/components/DeliveryMap';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
-import { MessageCircle, MapPin, Check, Truck, Package, BarChart3, Undo2, DollarSign, CheckCircle2, Clock, Calendar, TrendingUp, Phone, ChevronDown, ChevronUp, ShoppingBag, Cake, Hourglass, LogOut, Volume2, VolumeX, Menu, X, Navigation, ExternalLink, Globe } from 'lucide-react';
+import { MessageCircle, MapPin, Check, Truck, Package, BarChart3, Undo2, DollarSign, CheckCircle2, Clock, Calendar, TrendingUp, Phone, ChevronDown, ChevronUp, ShoppingBag, Cake, Hourglass, LogOut, Volume2, VolumeX, Menu, X, Navigation, ExternalLink, Globe, FileText, Pencil, Info, UserRound } from 'lucide-react';
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer } from 'recharts';
 import { formatScheduledDate, getCalendarDayDiff, formatTimeCaracas, isWebOrder } from '@/lib/scheduleUtils';
 
@@ -76,25 +76,131 @@ function isCoordinateOrUrlGarbage(str) {
   return false;
 }
 
+const FRONTEND_HUMAN_REF_REGEX = /\b(?:frente\s+a|frente\s+al|frente\s+[A-ZÁÉÍÓÚÑa-záéíóúñ]|diagonal\s+a|diagonal\s+al|diagonal\s+la|al\s+lado\s+de|entrando\s+por|cerca\s+de|detr[aá]s\s+de|pasando\s+el|pasando\s+la|casa\s+#?[A-Za-z0-9-]+|apto\.?\s+[A-Za-z0-9-]+|apartamento\s+[A-Za-z0-9-]+|piso\s+\d+|port[oó]n\b|reja\b|estacionamiento\b|exactamente\s+en)\b/i;
+
+function cleanLocationAddressText(raw) {
+  if (!raw) return '';
+  const urlRegex = /https?:\/\/[^\s)"'<>]+|(?:maps\.app\.goo\.gl|goo\.gl\/maps|g\.co\/kgs)\/[^\s)"'<>]+/gi;
+  return String(raw)
+    .trim()
+    .replace(urlRegex, '')
+    .replace(/\(\s*\)/g, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
+function isPlaceholderLocationText(text) {
+  return !text || /^(?:Ubicaci[oó]n GPS(?:\s+fijada en mapa)?|Ubicaci[oó]n guardada|Delivery|Pickup(?:\s+en\s+tienda)?|Venta\s+en\s+tienda|Retiro\s+en\s+tienda)$/i.test(text);
+}
+
 export function extractDeliveryReference(address, quoteDesc) {
+  if (!address) return '';
+  const cleaned = cleanLocationAddressText(address);
+  if (isPlaceholderLocationText(cleaned) || isCoordinateOrUrlGarbage(cleaned)) {
+    return '';
+  }
+
+  const hasGeocodedSuffix = /,\s*(?:Maracay(?:\s+\d{4})?|(?:Estado\s+)?Aragua(?:\s+\d{4})?|Parroquia\s+[^,]+|Municipio\s+[^,]+|Venezuela)\.?$/i.test(cleaned);
+  if (!hasGeocodedSuffix && FRONTEND_HUMAN_REF_REGEX.test(cleaned)) {
+    return '';
+  }
+
   if (quoteDesc && String(quoteDesc).includes('DIR_REF:')) {
     const m = String(quoteDesc).match(/DIR_REF:([^|]*)/);
-    if (m && m[1] && m[1].trim()) return m[1].trim();
+    const dirRef = cleanLocationAddressText(m?.[1] || '');
+    if (dirRef && dirRef.toLowerCase() === cleaned.toLowerCase() && !hasGeocodedSuffix) {
+      return '';
+    }
   }
-  if (!address) return '';
-  const raw = String(address).trim();
-  if (!raw || raw === 'Ubicación GPS fijada en mapa' || raw === 'Delivery' || raw === 'Pickup en Tienda') {
+
+  let out = cleaned
+    .replace(/^[2-9CFGHJMPQRVWX]{4}(?:\+|\s+)[2-9CFGHJMPQRVWX]{2,3}\s+/i, '')
+    .replace(/\b(?:Urbanizaci[oó]n|Urb\.)\s+/gi, 'Urb ')
+    .replace(/\bUrbanizaci[oó]n\b/gi, 'Urb')
+    .replace(/(?:,\s*(?:Avenida|Av\.?|Calle|C\.|Carrera|Autopista|Carretera)\s+[^,]+)+/gi, '')
+    .replace(/(?:,\s*(?:Parroquia|Municipio)\s+[^,]+)+/gi, '')
+    .replace(/(?:,\s*(?:Maracay(?:\s+\d{4})?|(?:Estado\s+)?Aragua(?:\s+\d{4})?|Venezuela))+\.?$/gi, '')
+    .replace(/\.+$/, '')
+    .trim();
+
+  if (/^(?:Barrio\s+)?Ojo\s+de\s+Agua$/i.test(out)) out = 'Urb El Castaño';
+  else if (/^(?:Barrio\s+)?La\s+Lagunita$/i.test(out)) out = 'Parque Aragua';
+  else if (/^(?:Barrio\s+)?Santa\s+Rosa$/i.test(out)) out = 'Santa Rosa';
+  else if (/^(?:Barrio\s+)?23\s+de\s+Enero$/i.test(out)) out = '23 de Enero';
+  else if (/^(?:Barrio\s+)?Coromoto$/i.test(out)) out = 'La Coromoto';
+  else if (/^(?:Barrio\s+)?Los\s+Olivos(?:\s+(?:Nuevos|Viejos))?$/i.test(out)) out = 'Los Olivos';
+  else if (/^Urb\s+El\s+Centro$/i.test(out)) out = 'Centro de Maracay';
+  else if (/^Urb\s+Madre\s+Mar[ií]a\s+de\s+San\s+Jos[eé]$/i.test(out)) out = 'Urb Madre María';
+
+  return /^Maracay$/i.test(out) ? '' : out;
+}
+
+export function extractCustomerDeliveryReference(address, quoteDesc, resolvedLocation = '') {
+  let candidate = '';
+  if (quoteDesc && String(quoteDesc).includes('DIR_REF:')) {
+    const m = String(quoteDesc).match(/DIR_REF:([^|]*)/);
+    const cleanedDirRef = cleanLocationAddressText(m?.[1] || '');
+    if (cleanedDirRef && !isPlaceholderLocationText(cleanedDirRef) && !isCoordinateOrUrlGarbage(cleanedDirRef)) {
+      candidate = cleanedDirRef;
+    }
+  }
+  if (!candidate && address) {
+    const cleaned = cleanLocationAddressText(address);
+    const hasGeocodedSuffix = /,\s*(?:Maracay(?:\s+\d{4})?|(?:Estado\s+)?Aragua(?:\s+\d{4})?|Parroquia\s+[^,]+|Municipio\s+[^,]+|Venezuela)\.?$/i.test(cleaned);
+    if (
+      !isPlaceholderLocationText(cleaned) &&
+      !isCoordinateOrUrlGarbage(cleaned) &&
+      !hasGeocodedSuffix &&
+      FRONTEND_HUMAN_REF_REGEX.test(cleaned)
+    ) {
+      candidate = cleaned;
+    }
+  }
+  if (
+    candidate &&
+    resolvedLocation &&
+    candidate.trim().toLowerCase() === String(resolvedLocation).trim().toLowerCase()
+  ) {
     return '';
   }
-  const urlRegex = /https?:\/\/[^\s)"'<>]+|(?:maps\.app\.goo\.gl|goo\.gl\/maps|g\.co\/kgs)\/[^\s)"'<>]+/gi;
-  const cleaned = raw.replace(urlRegex, '').replace(/\(\s*\)/g, '').replace(/\s{2,}/g, ' ').trim();
-  if (!cleaned || cleaned === 'Ubicación GPS fijada en mapa' || cleaned === 'Delivery' || cleaned === 'Pickup en Tienda') {
-    return '';
+  return candidate;
+}
+
+function unwrapNoteQuotes(val) {
+  const s = String(val || '').trim();
+  if (s.length >= 2 && s.startsWith('"') && s.endsWith('"') && !s.slice(1, -1).includes('"')) {
+    return s.slice(1, -1).trim();
   }
-  if (isCoordinateOrUrlGarbage(cleaned)) {
-    return '';
+  return s;
+}
+
+function splitOrderNotes(rawText) {
+  const raw = String(rawText || '').trim();
+  if (!raw) return { bagNote: '', importantNote: '' };
+  const bagParts = [];
+  const importantParts = [];
+  const segments = raw.split(/\r?\n|\s*\|\s*/);
+  for (const seg of segments) {
+    const t = seg.trim();
+    if (!t) continue;
+    const mImp = t.match(/^(?:IMPORTANTE|Detalle importante)\s*:\s*(.+)$/i);
+    if (mImp) {
+      const val = unwrapNoteQuotes(mImp[1]);
+      if (val) importantParts.push(val);
+      continue;
+    }
+    const mBag = t.match(/^(?:Nota(?:\s+para\s+la)?\s+bolsa|Nota(?:\s+del)?\s+cliente)\s*:\s*(.+)$/i);
+    if (mBag) {
+      const val = unwrapNoteQuotes(mBag[1]);
+      if (val) bagParts.push(val);
+      continue;
+    }
+    bagParts.push(unwrapNoteQuotes(t));
   }
-  return cleaned;
+  return {
+    bagNote: bagParts.join(' · '),
+    importantNote: importantParts.join(' · '),
+  };
 }
 
 export function formatPhoneForWhatsApp(phone) {
@@ -996,29 +1102,64 @@ export default function DeliveryDashboard() {
                         </p>
                       )}
                     </div>
-                    {order.notes && (
-                      <div className="bg-[#C27A29]/10 border border-[#C27A29]/20 rounded-2xl px-3 py-2" data-testid={`av-notes-${order.id}`}>
-                        <p className="text-xs text-[#C27A29] leading-snug"><span className="font-bold">Nota:</span> {order.notes}</p>
-                      </div>
-                    )}
                     {(() => {
-                      const deliveryRef = order.delivery_reference || extractDeliveryReference(order.delivery_address, order.quote_description);
-                      if (!deliveryRef) return null;
+                      const { bagNote, importantNote } = splitOrderNotes(order.notes);
+                      if (!bagNote && !importantNote) return null;
                       return (
-                        <div className="bg-[#501122]/5 border border-[#501122]/15 rounded-2xl px-3 py-2 flex items-start gap-1.5" data-testid={`av-delivery-ref-${order.id}`}>
-                          <MapPin className="h-3.5 w-3.5 mt-0.5 text-[#C27A29] shrink-0" />
-                          <p className="text-xs text-[#501122] leading-snug">
-                            <span className="font-bold">Punto de referencia:</span> {deliveryRef}
-                          </p>
-                        </div>
+                        <>
+                          {bagNote && (
+                            <div className="bg-[#F3EBE0]/80 border border-[#501122]/15 rounded-2xl px-3 py-2 flex items-start gap-1.5" data-testid={`av-notes-${order.id}`}>
+                              <Pencil className="h-3.5 w-3.5 mt-0.5 text-[#501122] shrink-0" />
+                              <p className="text-xs text-[#501122] leading-snug">{bagNote}</p>
+                            </div>
+                          )}
+                          {importantNote && (
+                            <div className="bg-[#FEF3C7]/75 border border-[#FDE68A] rounded-2xl px-3 py-2 flex items-start gap-1.5" data-testid={`av-important-${order.id}`}>
+                              <Info className="h-3.5 w-3.5 mt-0.5 text-[#C27A29] shrink-0" />
+                              <p className="text-xs text-[#854D0E] leading-snug">{importantNote}</p>
+                            </div>
+                          )}
+                        </>
+                      );
+                    })()}
+                    {(() => {
+                      const deliveryLocation =
+                        typeof order.delivery_reference === 'string'
+                          ? order.delivery_reference
+                          : extractDeliveryReference(order.delivery_address, order.quote_description);
+                      const customerRef =
+                        typeof order.customer_reference === 'string'
+                          ? order.customer_reference
+                          : extractCustomerDeliveryReference(order.delivery_address, order.quote_description, deliveryLocation);
+                      if (!deliveryLocation && !customerRef) return null;
+                      return (
+                        <>
+                          {deliveryLocation && (
+                            <div className="bg-[#501122]/5 border border-[#501122]/15 rounded-2xl px-3 py-2 flex items-start gap-1.5" data-testid={`av-delivery-ref-${order.id}`}>
+                              <MapPin className="h-3.5 w-3.5 mt-0.5 text-[#C27A29] shrink-0" />
+                              <p className="text-xs text-[#501122] leading-snug">
+                                <span className="font-bold">Ubicación:</span> {deliveryLocation}
+                              </p>
+                            </div>
+                          )}
+                          {customerRef && (
+                            <div className="bg-[#F3EBE0]/80 border border-[#501122]/15 rounded-2xl px-3 py-2 flex items-start gap-1.5" data-testid={`av-customer-ref-${order.id}`}>
+                              <FileText className="h-3.5 w-3.5 mt-0.5 text-[#501122] shrink-0" />
+                              <p className="text-xs text-[#501122] leading-snug">
+                                <span className="font-bold">Referencia:</span> {customerRef}
+                              </p>
+                            </div>
+                          )}
+                        </>
                       );
                     })()}
                     {(order.receiver_name || order.receiver_phone) && (
-                      <div className="bg-[#501122]/5 border border-[#501122]/15 rounded-2xl px-3 py-2" data-testid={`av-receiver-${order.id}`}>
-                        <p className="text-xs text-[#501122] leading-snug">
-                          <span className="font-bold">Recibe otra persona:</span>{' '}
-                          {order.receiver_name || 'Sin nombre'}
-                          {order.receiver_phone ? ` \u00b7 ${order.receiver_phone}` : ''}
+                      <div className="bg-[#501122]/5 border border-[#501122]/15 rounded-2xl px-3 py-2 flex items-center gap-1.5" data-testid={`av-receiver-${order.id}`}>
+                        <UserRound className="h-3.5 w-3.5 text-[#501122] shrink-0" />
+                        <p className="text-xs font-semibold text-[#501122] leading-snug">
+                          {order.receiver_name || ''}
+                          {order.receiver_name && order.receiver_phone ? ' \u00b7 ' : ''}
+                          {order.receiver_phone || ''}
                         </p>
                       </div>
                     )}
@@ -1186,30 +1327,55 @@ export default function DeliveryDashboard() {
 
                     {/* Notes & Recipient Meta Banners */}
                     {(() => {
-                      const deliveryRef = order.delivery_reference || extractDeliveryReference(order.delivery_address, order.quote_description);
-                      const hasMeta = order.notes || order.receiver_name || order.receiver_phone || deliveryRef;
+                      const deliveryLocation =
+                        typeof order.delivery_reference === 'string'
+                          ? order.delivery_reference
+                          : extractDeliveryReference(order.delivery_address, order.quote_description);
+                      const customerRef =
+                        typeof order.customer_reference === 'string'
+                          ? order.customer_reference
+                          : extractCustomerDeliveryReference(order.delivery_address, order.quote_description, deliveryLocation);
+                      const { bagNote, importantNote } = splitOrderNotes(order.notes);
+                      const hasMeta = bagNote || importantNote || order.receiver_name || order.receiver_phone || deliveryLocation || customerRef;
                       if (!hasMeta) return null;
                       return (
                         <div className="space-y-2" data-testid={`always-meta-${order.id}`}>
-                          {deliveryRef && (
+                          {deliveryLocation && (
                             <div className="bg-[#501122]/5 border border-[#501122]/15 rounded-xl px-3 py-2 flex items-start gap-1.5" data-testid={`mine-delivery-ref-${order.id}`}>
                               <MapPin className="h-3.5 w-3.5 mt-0.5 text-[#C27A29] shrink-0" />
                               <p className="text-xs text-[#501122] leading-snug">
-                                <span className="font-bold">Punto de referencia:</span> {deliveryRef}
+                                <span className="font-bold">Ubicación:</span> {deliveryLocation}
                               </p>
                             </div>
                           )}
-                          {order.notes && (
-                            <div className="bg-[#C27A29]/10 border border-[#C27A29]/20 rounded-xl px-3 py-2" data-testid={`mine-notes-${order.id}`}>
-                              <p className="text-xs text-[#C27A29] leading-snug"><span className="font-bold">Nota:</span> {order.notes}</p>
+                          {customerRef && (
+                            <div className="bg-[#F3EBE0]/80 border border-[#501122]/15 rounded-xl px-3 py-2 flex items-start gap-1.5" data-testid={`mine-customer-ref-${order.id}`}>
+                              <FileText className="h-3.5 w-3.5 mt-0.5 text-[#501122] shrink-0" />
+                              <p className="text-xs text-[#501122] leading-snug">
+                                <span className="font-bold">Referencia:</span> {customerRef}
+                              </p>
+                            </div>
+                          )}
+                          {bagNote && (
+                            <div className="bg-[#F3EBE0]/80 border border-[#501122]/15 rounded-xl px-3 py-2 flex items-start gap-1.5" data-testid={`mine-notes-${order.id}`}>
+                              <Pencil className="h-3.5 w-3.5 mt-0.5 text-[#501122] shrink-0" />
+                              <p className="text-xs text-[#501122] leading-snug">{bagNote}</p>
+                            </div>
+                          )}
+                          {importantNote && (
+                            <div className="bg-[#FEF3C7]/75 border border-[#FDE68A] rounded-xl px-3 py-2 flex items-start gap-1.5" data-testid={`mine-important-${order.id}`}>
+                              <Info className="h-3.5 w-3.5 mt-0.5 text-[#C27A29] shrink-0" />
+                              <p className="text-xs text-[#854D0E] leading-snug">{importantNote}</p>
                             </div>
                           )}
                           {(order.receiver_name || order.receiver_phone) && (
                             <div className="bg-[#501122]/5 border border-[#501122]/15 rounded-xl px-3 py-2.5 flex items-center justify-between gap-2" data-testid={`mine-receiver-${order.id}`}>
-                              <div className="min-w-0 flex-1">
-                                <span className="text-[10px] font-extrabold uppercase tracking-wider text-[#501122] block">Recibe otra persona:</span>
+                              <div className="min-w-0 flex-1 flex items-center gap-1.5">
+                                <UserRound className="h-3.5 w-3.5 text-[#501122] shrink-0" />
                                 <p className="text-xs font-bold text-[#1F1517] truncate">
-                                  {order.receiver_name || 'Sin nombre'} {order.receiver_phone ? `\u00b7 ${order.receiver_phone}` : ''}
+                                  {order.receiver_name || ''}
+                                  {order.receiver_name && order.receiver_phone ? ' \u00b7 ' : ''}
+                                  {order.receiver_phone || ''}
                                 </p>
                               </div>
                             {order.receiver_phone ? (

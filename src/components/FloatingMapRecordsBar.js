@@ -44,17 +44,17 @@ function MapPinMarker({
   title,
 }) {
   const clampedLeft = Math.min(100, Math.max(0, Number.isFinite(barPct) ? barPct : 0));
-  const extraLiftPx = elevated ? 24 : 0;
+  const extraLiftPx = elevated ? 15 : 0;
 
   return (
     <div
-      className="pointer-events-none absolute bottom-[18px] -translate-x-1/2 z-30 flex flex-col items-center transition-[left] duration-700 ease-out"
+      className="pointer-events-none absolute bottom-[16.5px] -translate-x-1/2 z-30 flex flex-col items-center transition-[left] duration-700 ease-out"
       style={{ left: `${clampedLeft}%` }}
       title={title}
     >
       <div className={`flex flex-col items-center ${broken ? 'animate-record-pulse' : ''}`}>
         <div
-          className={`px-2 py-[2.5px] rounded-full text-[10px] font-extrabold tabular-nums text-white leading-none whitespace-nowrap shadow-[0_3px_10px_rgba(0,0,0,0.45)] ring-1 ${pinRing} transition-colors duration-500`}
+          className={`px-2 py-[2px] rounded-full text-[10px] font-extrabold tabular-nums text-white leading-none whitespace-nowrap shadow-[0_3px_10px_rgba(0,0,0,0.45)] ring-1 ${pinRing} transition-colors duration-500`}
           style={{ backgroundColor: pinBg }}
         >
           {displayPct}%
@@ -62,7 +62,7 @@ function MapPinMarker({
 
         <span
           aria-hidden="true"
-          className="w-0 h-0 -mt-[0.5px] border-l-[4.5px] border-r-[4.5px] border-t-[6px] border-l-transparent border-r-transparent transition-[border-top-color] duration-500"
+          className="w-0 h-0 -mt-[0.5px] border-l-[3.5px] border-r-[3.5px] border-t-[4.5px] border-l-transparent border-r-transparent transition-[border-top-color] duration-500"
           style={{ borderTopColor: pinBg }}
         />
 
@@ -78,7 +78,7 @@ function MapPinMarker({
       {stemToLowerBar && (
         <span
           aria-hidden="true"
-          className="absolute top-full left-1/2 -translate-x-1/2 w-[1.5px] h-[10px] opacity-85 pointer-events-none"
+          className="absolute top-full left-1/2 -translate-x-1/2 w-[1.5px] h-[9px] opacity-85 pointer-events-none"
           style={{ backgroundColor: pinBg }}
         />
       )}
@@ -162,7 +162,7 @@ export default function FloatingMapRecordsBar({ recordsProgress }) {
             <div className="flex flex-col gap-[2px] w-full">
               {/* Barra superior: Récord diario */}
               <div
-                className="relative w-full h-[8px] rounded-full bg-[#FBF6CA]/25 ring-1 ring-inset ring-white/15 overflow-hidden"
+                className="relative w-full h-[8px] rounded-full bg-[#3A2229]/55 ring-1 ring-inset ring-white/20 overflow-hidden"
                 data-testid="map-record-daily"
                 title={`Avance diario: ${dailyDisplayPct}%`}
               >
@@ -172,14 +172,14 @@ export default function FloatingMapRecordsBar({ recordsProgress }) {
                   }`}
                   style={{ width: `${dailyBarPct}%` }}
                 />
-                <span aria-hidden="true" className="pointer-events-none absolute top-0 bottom-0 left-[25%] w-[1.5px] -translate-x-1/2 bg-[#160E12]/70 z-10" />
-                <span aria-hidden="true" className="pointer-events-none absolute top-0 bottom-0 left-[50%] w-[1.5px] -translate-x-1/2 bg-[#160E12]/70 z-10" />
-                <span aria-hidden="true" className="pointer-events-none absolute top-0 bottom-0 left-[75%] w-[1.5px] -translate-x-1/2 bg-[#160E12]/70 z-10" />
+                <span aria-hidden="true" className="pointer-events-none absolute top-0 bottom-0 left-[25%] w-[1.5px] -translate-x-1/2 bg-white/85 z-10" />
+                <span aria-hidden="true" className="pointer-events-none absolute top-0 bottom-0 left-[50%] w-[1.5px] -translate-x-1/2 bg-white/85 z-10" />
+                <span aria-hidden="true" className="pointer-events-none absolute top-0 bottom-0 left-[75%] w-[1.5px] -translate-x-1/2 bg-white/85 z-10" />
               </div>
 
               {/* Barra inferior: Récord mensual */}
               <div
-                className="relative w-full h-[8px] rounded-full bg-[#FBF6CA]/25 ring-1 ring-inset ring-white/15 overflow-hidden"
+                className="relative w-full h-[8px] rounded-full bg-[#3A2229]/55 ring-1 ring-inset ring-white/20 overflow-hidden"
                 data-testid="map-record-monthly"
                 title={`Avance mensual: ${monthlyDisplayPct}%`}
               >
@@ -189,9 +189,9 @@ export default function FloatingMapRecordsBar({ recordsProgress }) {
                   }`}
                   style={{ width: `${monthlyBarPct}%` }}
                 />
-                <span aria-hidden="true" className="pointer-events-none absolute top-0 bottom-0 left-[25%] w-[1.5px] -translate-x-1/2 bg-[#160E12]/70 z-10" />
-                <span aria-hidden="true" className="pointer-events-none absolute top-0 bottom-0 left-[50%] w-[1.5px] -translate-x-1/2 bg-[#160E12]/70 z-10" />
-                <span aria-hidden="true" className="pointer-events-none absolute top-0 bottom-0 left-[75%] w-[1.5px] -translate-x-1/2 bg-[#160E12]/70 z-10" />
+                <span aria-hidden="true" className="pointer-events-none absolute top-0 bottom-0 left-[25%] w-[1.5px] -translate-x-1/2 bg-white/85 z-10" />
+                <span aria-hidden="true" className="pointer-events-none absolute top-0 bottom-0 left-[50%] w-[1.5px] -translate-x-1/2 bg-white/85 z-10" />
+                <span aria-hidden="true" className="pointer-events-none absolute top-0 bottom-0 left-[75%] w-[1.5px] -translate-x-1/2 bg-white/85 z-10" />
               </div>
             </div>
           </div>
