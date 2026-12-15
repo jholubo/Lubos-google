@@ -613,6 +613,14 @@ export default function OrderForm({ onSuccess, initialQuote, onCancelQuote, init
     setDeliveryAddress(place.maps_url);
   }, []);
 
+  const handleManualPinChange = useCallback((nextCoords) => {
+    selectedPlaceMetaRef.current = null;
+    setManualCoords(nextCoords);
+    setDetectedZone(null);
+    setFeeManuallyEdited(false);
+    setOutOfZoneOverride(false);
+  }, []);
+
   // Auto-detect zone (uses manualCoords override if user dragged the pin)
   useEffect(() => {
     if (orderType !== 'delivery') {
@@ -823,6 +831,22 @@ export default function OrderForm({ onSuccess, initialQuote, onCancelQuote, init
 
     const selectedCustomer = selectedCustomerObj || normalizeCustomers(customers).find(c => c && String(c.id) === String(selectedCustomerId));
 
+    const submitLat = orderType === 'delivery'
+      ? (manualCoords ? manualCoords.lat : (detectedZone?.lat ?? parseCoordsLocal(deliveryAddress)?.lat ?? null))
+      : null;
+    const submitLng = orderType === 'delivery'
+      ? (manualCoords ? manualCoords.lng : (detectedZone?.lng ?? parseCoordsLocal(deliveryAddress)?.lng ?? null))
+      : null;
+    const detectedMatchesCoords = Boolean(
+      detectedZone &&
+      typeof detectedZone.lat === 'number' &&
+      typeof detectedZone.lng === 'number' &&
+      typeof submitLat === 'number' &&
+      typeof submitLng === 'number' &&
+      Math.abs(detectedZone.lat - submitLat) < 0.0004 &&
+      Math.abs(detectedZone.lng - submitLng) < 0.0004
+    );
+
     const payload = {
       customer_id: orderType === 'tienda' ? null : (selectedCustomerId || null),
       customer_name: selectedCustomer ? selectedCustomer.name : (isForcedQuote ? (quoteDescription ? quoteDescription.trim() : '(Cotización sin cliente)') : undefined),
@@ -830,8 +854,8 @@ export default function OrderForm({ onSuccess, initialQuote, onCancelQuote, init
       items: items.map(i => ({ flavor_id: i.id, flavor_name: i.name, quantity: i.quantity, price_usd: i.price_usd })),
       order_type: orderType,
       delivery_address: orderType === 'delivery' ? deliveryAddress : '',
-      formatted_address: orderType === 'delivery' ? (detectedZone?.formatted_address || '') : '',
-      short_address: orderType === 'delivery' ? (detectedZone?.short_address || '') : '',
+      formatted_address: orderType === 'delivery' && detectedMatchesCoords ? (detectedZone?.formatted_address || '') : '',
+      short_address: orderType === 'delivery' && detectedMatchesCoords ? (detectedZone?.short_address || '') : '',
       delivery_id: null,
       delivery_fee: orderType === 'delivery' ? parseFloat(deliveryFee || 0) : 0,
       notes: orderNotes,
@@ -842,8 +866,8 @@ export default function OrderForm({ onSuccess, initialQuote, onCancelQuote, init
       scheduled_for: scheduled_iso,
       wait_for_notice: orderType === 'delivery' ? waitForNotice : false,
       // Manual pin override or detected zone coords (with local parse fallback)
-      lat: orderType === 'delivery' ? (manualCoords ? manualCoords.lat : (detectedZone?.lat ?? parseCoordsLocal(deliveryAddress)?.lat ?? null)) : null,
-      lng: orderType === 'delivery' ? (manualCoords ? manualCoords.lng : (detectedZone?.lng ?? parseCoordsLocal(deliveryAddress)?.lng ?? null)) : null,
+      lat: submitLat,
+      lng: submitLng,
       velitas: velitas,
       receiver_name: receiverEnabled ? (receiverName || '').trim() || null : null,
       receiver_phone: receiverEnabled && receiverPhoneLocal
@@ -997,7 +1021,7 @@ export default function OrderForm({ onSuccess, initialQuote, onCancelQuote, init
                 detectedZone={detectedZone}
                 centralPoint={centralPoint}
                 manualCoords={manualCoords}
-                onManualPinChange={setManualCoords}
+                onManualPinChange={handleManualPinChange}
                 waitForNotice={waitForNotice}
               />
             </div>

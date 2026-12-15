@@ -25,6 +25,7 @@ import { BarChart, Bar, LineChart, Line, CartesianGrid, XAxis, YAxis, Tooltip, R
 import { LayoutDashboard, ShoppingBag, Store, IceCream2, Users, Settings, Plus, Pencil, Info, Trash2, CalendarDays, DollarSign, Package, Box, TrendingUp, RefreshCw, Loader2, UserCheck, Phone, MessageCircle, Code2, Check, ThumbsUp, Download, Clock, Target, Percent, UserPlus, Repeat, Award, MapPin, ExternalLink, Flame, Truck, ImagePlus, X, PlusCircle, FileText, History, Plus as PlusIcon, Minus, Wallet, Hourglass, Undo2, ChevronDown, PackageCheck, ChevronUp, ChevronDown as ChevronDownIcon, ChevronLeft, ChevronRight, Bell, Camera, Cake, Frame, Layers, CalendarClock, UserRound, User, MoreVertical, Upload, Sparkles, Factory, Send, Calculator, Landmark, Globe } from 'lucide-react';
 import SalesHeatmap from '@/components/SalesHeatmap';
 import DeliveryMapRules from '@/components/DeliveryMapRules';
+import AddressSectorsMap from '@/components/AddressSectorsMap';
 import ErrorBoundary from '@/components/ErrorBoundary';
 import OrderForm from '@/components/OrderForm';
 import DeliveryMap from '@/components/DeliveryMap';
@@ -589,7 +590,7 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
     }
   }, [isAdmin, userAllowedPanels, activeSection]);
   const [configSubSection, setConfigSubSection] = useState('general');
-  const [mapSubTab, setMapSubTab] = useState('reglas'); // 'reglas' | 'calor'
+  const [mapSubTab, setMapSubTab] = useState('reglas'); // 'reglas' | 'direcciones' | 'calor'
   const [stats, setStats] = useState(() => getLocalCache('admin_stats') || null);
   const [orders, setOrders] = useState(() => (getLocalCache('admin_orders') || []).filter(o => o && !String(o.id).startsWith('temp_')));
   const [flavors, setFlavors] = useState(() => getLocalCache('flavors') || []);
@@ -2199,8 +2200,16 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
   }, [ordersForList, pedidosLimit]);
 
   const orderCardElementsRef = useRef(new Map());
+  const orderStatusBadgeElementsRef = useRef(new Map());
+  const orderDateTimeElementsRef = useRef(new Map());
+  const orderAssignCircleElementsRef = useRef(new Map());
+  const orderActionBtnsElementsRef = useRef(new Map());
+  const orderWaitBtnElementsRef = useRef(new Map());
   const orderPrevRectsRef = useRef(new Map());
   const orderPrevStatusMapRef = useRef(new Map());
+  const orderPrevWaitNoticeMapRef = useRef(new Map());
+  const orderPrevDateTimeLeftMapRef = useRef(new Map());
+  const orderPrevActionLeftMapRef = useRef(new Map());
   const orderAnimInitializedRef = useRef(false);
   const orderLastFilterSigRef = useRef('');
   const orderHighlightTimersRef = useRef(new Map());
@@ -2223,6 +2232,51 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
     }
   }, []);
 
+  const registerOrderStatusBadgeRef = useCallback((orderId, el) => {
+    const key = String(orderId);
+    if (el) {
+      orderStatusBadgeElementsRef.current.set(key, el);
+    } else {
+      orderStatusBadgeElementsRef.current.delete(key);
+    }
+  }, []);
+
+  const registerOrderDateTimeRef = useCallback((orderId, el) => {
+    const key = String(orderId);
+    if (el) {
+      orderDateTimeElementsRef.current.set(key, el);
+    } else {
+      orderDateTimeElementsRef.current.delete(key);
+    }
+  }, []);
+
+  const registerOrderAssignCircleRef = useCallback((orderId, el) => {
+    const key = String(orderId);
+    if (el) {
+      orderAssignCircleElementsRef.current.set(key, el);
+    } else {
+      orderAssignCircleElementsRef.current.delete(key);
+    }
+  }, []);
+
+  const registerOrderActionBtnsRef = useCallback((orderId, el) => {
+    const key = String(orderId);
+    if (el) {
+      orderActionBtnsElementsRef.current.set(key, el);
+    } else {
+      orderActionBtnsElementsRef.current.delete(key);
+    }
+  }, []);
+
+  const registerOrderWaitBtnRef = useCallback((orderId, el) => {
+    const key = String(orderId);
+    if (el) {
+      orderWaitBtnElementsRef.current.set(key, el);
+    } else {
+      orderWaitBtnElementsRef.current.delete(key);
+    }
+  }, []);
+
   useLayoutEffect(() => {
     const filterSig = `${activeSection}|${(statusFilter || []).join(',')}|${(timeFilter || []).join(',')}|${typeFilter}|${pedidosLimit}`;
 
@@ -2230,24 +2284,41 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
       orderAnimInitializedRef.current = false;
       orderPrevRectsRef.current = new Map();
       orderPrevStatusMapRef.current = new Map();
+      orderPrevWaitNoticeMapRef.current = new Map();
+      orderPrevDateTimeLeftMapRef.current = new Map();
+      orderPrevActionLeftMapRef.current = new Map();
       orderLastFilterSigRef.current = filterSig;
       return;
     }
 
     const currentRects = new Map();
     const currentStatuses = new Map();
+    const currentWaitNotices = new Map();
+    const currentDateTimeLefts = new Map();
+    const currentActionLefts = new Map();
 
     visibleOrdersForList.forEach(o => {
       const idStr = String(o.id);
       currentStatuses.set(idStr, o.status);
+      currentWaitNotices.set(idStr, Boolean(o.wait_for_notice && o.order_type === 'delivery'));
       const el = orderCardElementsRef.current.get(idStr);
       if (el) {
         currentRects.set(idStr, el.getBoundingClientRect());
       }
+      const dtEl = orderDateTimeElementsRef.current.get(idStr);
+      if (dtEl) {
+        currentDateTimeLefts.set(idStr, dtEl.getBoundingClientRect().left);
+      }
+      const actEl = orderActionBtnsElementsRef.current.get(idStr);
+      if (actEl) {
+        currentActionLefts.set(idStr, actEl.getBoundingClientRect().left);
+      }
     });
 
     ordersForList.forEach(o => {
-      currentStatuses.set(String(o.id), o.status);
+      const idStr = String(o.id);
+      currentStatuses.set(idStr, o.status);
+      currentWaitNotices.set(idStr, Boolean(o.wait_for_notice && o.order_type === 'delivery'));
     });
 
     if (!orderAnimInitializedRef.current || orderLastFilterSigRef.current !== filterSig) {
@@ -2256,6 +2327,9 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
         orderAnimInitializedRef.current = true;
         orderPrevRectsRef.current = currentRects;
         orderPrevStatusMapRef.current = currentStatuses;
+        orderPrevWaitNoticeMapRef.current = currentWaitNotices;
+        orderPrevDateTimeLeftMapRef.current = currentDateTimeLefts;
+        orderPrevActionLeftMapRef.current = currentActionLefts;
       }
       return;
     }
@@ -2275,6 +2349,97 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
 
       const prevRect = orderPrevRectsRef.current.get(idStr);
       const prevStatus = orderPrevStatusMapRef.current.get(idStr);
+      const prevWaitNotice = orderPrevWaitNoticeMapRef.current.get(idStr);
+      const nextWaitNotice = currentWaitNotices.get(idStr);
+
+      if (prevStatus) {
+        if (prevWaitNotice !== undefined && prevWaitNotice !== nextWaitNotice) {
+          const badgeEl = orderStatusBadgeElementsRef.current.get(idStr);
+          if (badgeEl && typeof badgeEl.animate === 'function') {
+            if (typeof badgeEl.getAnimations === 'function') {
+              badgeEl.getAnimations().forEach(a => a.cancel());
+            }
+            badgeEl.animate(
+              [
+                { opacity: 0.4, transform: 'scale(0.84)' },
+                { opacity: 1, transform: 'scale(1.06)', offset: 0.65 },
+                { opacity: 1, transform: 'scale(1)' },
+              ],
+              { duration: 380, easing: springEasing }
+            );
+          }
+
+          if (prevWaitNotice && !nextWaitNotice) {
+            const assignCircleEl = orderAssignCircleElementsRef.current.get(idStr);
+            if (assignCircleEl && typeof assignCircleEl.animate === 'function') {
+              if (typeof assignCircleEl.getAnimations === 'function') {
+                assignCircleEl.getAnimations().forEach(a => a.cancel());
+              }
+              assignCircleEl.animate(
+                [
+                  { opacity: 0, transform: 'scale(0.35) translateX(-10px)' },
+                  { opacity: 1, transform: 'scale(1.12) translateX(0px)', offset: 0.7 },
+                  { opacity: 1, transform: 'scale(1) translateX(0px)' },
+                ],
+                { duration: 480, easing: springEasing }
+              );
+            }
+          } else if (!prevWaitNotice && nextWaitNotice) {
+            const waitBtnEl = orderWaitBtnElementsRef.current.get(idStr);
+            if (waitBtnEl && typeof waitBtnEl.animate === 'function') {
+              if (typeof waitBtnEl.getAnimations === 'function') {
+                waitBtnEl.getAnimations().forEach(a => a.cancel());
+              }
+              waitBtnEl.animate(
+                [
+                  { opacity: 0, transform: 'scale(0.35) translateX(8px)' },
+                  { opacity: 1, transform: 'scale(1.1) translateX(0px)', offset: 0.7 },
+                  { opacity: 1, transform: 'scale(1) translateX(0px)' },
+                ],
+                { duration: 440, easing: springEasing }
+              );
+            }
+          }
+        }
+
+        const dtEl = orderDateTimeElementsRef.current.get(idStr);
+        const prevDtLeft = orderPrevDateTimeLeftMapRef.current.get(idStr);
+        const nextDtLeft = currentDateTimeLefts.get(idStr);
+        if (dtEl && typeof dtEl.animate === 'function' && prevDtLeft !== undefined && nextDtLeft !== undefined) {
+          const deltaX = prevDtLeft - nextDtLeft;
+          if (Math.abs(deltaX) > 1) {
+            if (typeof dtEl.getAnimations === 'function') {
+              dtEl.getAnimations().forEach(a => a.cancel());
+            }
+            dtEl.animate(
+              [
+                { transform: `translateX(${deltaX}px)` },
+                { transform: 'translateX(0px)' },
+              ],
+              { duration: 460, easing: springEasing }
+            );
+          }
+        }
+
+        const actEl = orderActionBtnsElementsRef.current.get(idStr);
+        const prevActLeft = orderPrevActionLeftMapRef.current.get(idStr);
+        const nextActLeft = currentActionLefts.get(idStr);
+        if (actEl && typeof actEl.animate === 'function' && prevActLeft !== undefined && nextActLeft !== undefined) {
+          const deltaX = prevActLeft - nextActLeft;
+          if (Math.abs(deltaX) > 1) {
+            if (typeof actEl.getAnimations === 'function') {
+              actEl.getAnimations().forEach(a => a.cancel());
+            }
+            actEl.animate(
+              [
+                { transform: `translateX(${deltaX}px)` },
+                { transform: 'translateX(0px)' },
+              ],
+              { duration: 420, easing: springEasing }
+            );
+          }
+        }
+      }
 
       // 1. Nuevo pedido entrando a la lista
       if (!prevStatus) {
@@ -2337,6 +2502,9 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
 
     orderPrevRectsRef.current = currentRects;
     orderPrevStatusMapRef.current = currentStatuses;
+    orderPrevWaitNoticeMapRef.current = currentWaitNotices;
+    orderPrevDateTimeLeftMapRef.current = currentDateTimeLefts;
+    orderPrevActionLeftMapRef.current = currentActionLefts;
 
     if (Object.keys(newHighlights).length > 0) {
       setOrderCardHighlights(prev => ({ ...prev, ...newHighlights }));
@@ -5022,7 +5190,14 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
                       <div className="flex-1 min-w-0">
                         <div className="flex items-center gap-2 flex-wrap">
                           <span className="font-heading text-[#501122] text-sm font-bold truncate">{o.customer_name}</span>
-                          <Badge className={`${statusColors[o.status]} rounded-full px-2 py-0.5 text-[9px] font-bold uppercase tracking-wider border-0 pointer-events-none hover:bg-current/0 shrink-0`}>{statusLabels[o.status]}</Badge>
+                          <span ref={(el) => registerOrderStatusBadgeRef(o.id, el)} className="inline-flex shrink-0">
+                            <Badge
+                              data-testid={`order-status-badge-${o.id}`}
+                              className={`${isWaitNoticeDelivery && o.status === 'pendiente' ? 'bg-gray-200/95 text-gray-700' : statusColors[o.status]} rounded-full px-2 py-0.5 text-[9px] font-bold uppercase tracking-wider border-0 pointer-events-none hover:bg-current/0 shrink-0 transition-colors duration-300`}
+                            >
+                              {isWaitNoticeDelivery && o.status === 'pendiente' ? 'Esperando Aviso' : statusLabels[o.status]}
+                            </Badge>
+                          </span>
                           {webOrder ? (
                             <span
                               className="text-[10px] text-[#78686C] shrink-0 inline-flex items-center gap-1 bg-[#F3EBE0]/80 border border-[#501122]/10 px-1.5 py-0.5 rounded-md"
@@ -5037,7 +5212,7 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
                           )}
                         </div>
                         <p className="text-xs text-[#78686C] mt-0.5">{o.items?.map(i => `${i.flavor_name} x${i.quantity}`).join(', ')}</p>
-                        {(cleanNotes || importantNote || deliveryRef || customerRef || o.scheduled_for || isWaitNoticeDelivery || o.velitas || o.receiver_name || o.receiver_phone || (webOrder && (webBank || webRef))) && (
+                        {(cleanNotes || importantNote || deliveryRef || customerRef || o.scheduled_for || o.velitas || o.receiver_name || o.receiver_phone || (webOrder && (webBank || webRef))) && (
                           <div className="mt-1.5 flex flex-wrap items-center justify-start gap-1" data-testid={`order-meta-${o.id}`}>
                             {webOrder && (webBank || webRef) && (
                               <span className="text-[10px] text-[#501122] bg-[#501122]/10 rounded-md px-1.5 py-0.5 inline-flex items-center gap-1" title="Banco y referencia del pago" data-testid={`order-bank-ref-${o.id}`}>
@@ -5065,12 +5240,6 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
                               >
                                 <FileText className="h-3 w-3 mt-0.5 shrink-0 text-[#501122]" />
                                 <span className="break-words"><strong className="font-semibold">Referencia:</strong> {customerRef}</span>
-                              </span>
-                            )}
-                            {isWaitNoticeDelivery && (
-                              <span className="text-[10px] text-gray-700 bg-gray-200/90 border border-gray-300/60 rounded-md px-1.5 py-0.5 inline-flex items-center gap-1" title="Esperar aviso del cliente" data-testid={`order-wait-notice-meta-${o.id}`}>
-                                <Hourglass className="h-3 w-3 shrink-0" />
-                                <span className="font-bold">esperar aviso</span>
                               </span>
                             )}
                             {o.scheduled_for && (
@@ -5194,7 +5363,7 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
                         </p>
                       </div>
                       <div className="flex items-center gap-2 shrink-0 justify-end">
-                        {o.order_type === 'delivery' && ['pendiente', 'sin_pagar', 'en_camino'].includes(o.status) ? (
+                        {o.order_type === 'delivery' && ['pendiente', 'sin_pagar', 'en_camino'].includes(o.status) && !(isWaitNoticeDelivery && o.status !== 'en_camino') ? (
                           <Popover
                             open={openAssignPopoverId === o.id}
                             onOpenChange={(isOpen) => {
@@ -5203,8 +5372,8 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
                             }}
                           >
                             <PopoverTrigger asChild>
-                              <button type="button" className="flex items-center gap-2 rounded-full hover:bg-[#F3EBE0]/60 active:scale-95 transition-all duration-150 px-1 py-1" data-testid={`assign-delivery-btn-${o.id}`} title={o.delivery_id ? `${o.delivery_name || 'Repartidor'} · Cambiar delivery` : 'Asignar delivery'}>
-                                <div className={justAssignedOrderId === o.id ? 'assign-delivery-avatar-pop' : ''}>
+                              <button type="button" className="flex items-center gap-1 rounded-full hover:bg-[#F3EBE0]/60 active:scale-95 transition-all duration-150 px-0.5 py-1" data-testid={`assign-delivery-btn-${o.id}`} title={o.delivery_id ? `${o.delivery_name || 'Repartidor'} · Cambiar delivery` : 'Asignar delivery'}>
+                                <div ref={(el) => registerOrderAssignCircleRef(o.id, el)} className={justAssignedOrderId === o.id ? 'assign-delivery-avatar-pop' : ''}>
                                   {o.delivery_id ? (
                                     <Avatar src={o.delivery_photo_url} name={o.delivery_name} size={38} testId={`order-delivery-avatar-${o.id}`} />
                                   ) : (
@@ -5213,7 +5382,7 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
                                     </div>
                                   )}
                                 </div>
-                                <div className="text-right min-w-[66px]">
+                                <div ref={(el) => registerOrderDateTimeRef(o.id, el)} className="text-right">
                                   {formatOrderDateTime(o.created_at)}
                                 </div>
                               </button>
@@ -5282,65 +5451,57 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
                             </PopoverContent>
                           </Popover>
                         ) : (
-                          <div className="flex items-center gap-2 px-1 py-1" title={o.delivery_name || (o.order_type === 'pickup' ? 'Pickup en tienda' : o.order_type === 'tienda' ? 'Venta en tienda' : undefined)}>
-                            {o.delivery_id ? (
+                          <div className="flex items-center gap-1 px-0.5 py-1" title={o.delivery_name || undefined}>
+                            {o.delivery_id && (
                               <Avatar src={o.delivery_photo_url} name={o.delivery_name} size={38} testId={`order-delivery-avatar-${o.id}`} />
-                            ) : (
-                              <div
-                                className="w-[38px] h-[38px] rounded-full border-2 border-dashed border-[#501122]/30 flex items-center justify-center shrink-0"
-                                data-testid={`order-lubo-placeholder-${o.id}`}
-                              >
-                                <img
-                                  src="/isotipo.svg"
-                                  alt="Lubo's"
-                                  className="w-[18px] h-[18px] object-contain opacity-45 pointer-events-none select-none"
-                                />
-                              </div>
                             )}
-                            <div className="text-right min-w-[66px]">
+                            <div ref={(el) => registerOrderDateTimeRef(o.id, el)} className="text-right">
                               {formatOrderDateTime(o.created_at)}
                             </div>
                           </div>
                         )}
                       </div>
-                      {o.wait_for_notice && o.order_type === 'delivery' && o.status !== 'entregado' && o.status !== 'cancelado' && (
-                        <button
-                          type="button"
-                          onClick={() => toggleWaitNotice(o.id, true)}
-                          data-testid={`wait-notice-release-btn-${o.id}`}
-                          title="Quitar esperar aviso y activar para llevar ahora"
-                          className="flex items-center gap-1.5 h-8 px-3 rounded-full bg-gray-600 hover:bg-gray-700 text-white text-[11px] font-bold uppercase tracking-wider shadow-sm shrink-0 transition-colors"
-                        >
-                          <Send className="h-3.5 w-3.5" />Llevar ahora
-                        </button>
-                      )}
-                      {(o.order_type === 'pickup' || o.order_type === 'tienda') && o.status === 'pendiente' && (
-                        <button type="button" onClick={() => updateStatus(o.id, 'entregado')} data-testid={`admin-pickup-deliver-inline-${o.id}`}
-                          title="Marcar como Entregado"
-                          aria-label="Marcar como Entregado"
-                          className="flex items-center justify-center h-8 w-8 rounded-full bg-[#3F634A] hover:bg-[#2E4A37] text-white shadow-sm shrink-0 transition-colors">
-                          <ThumbsUp className="h-4 w-4" strokeWidth={2.2} />
-                        </button>
-                      )}
-                      {['pendiente', 'sin_pagar'].includes(o.status) && (
-                        <button type="button" onClick={() => togglePrepared(o.id, !o.prepared)} data-testid={`prepared-toggle-${o.id}`}
-                          title={o.prepared ? `Preparado por ${o.prepared_by_name || '-'}` : 'Marcar como preparado/listo'}
-                          className={`flex items-center justify-center h-8 w-8 rounded-full transition-all shrink-0
-                            ${o.prepared ? 'bg-[#3F634A] text-white shadow-sm' : 'bg-white border border-[#501122]/15 text-[#78686C] hover:border-[#3F634A]/40 hover:text-[#3F634A]'}`}>
-                          <Box className="h-4 w-4" strokeWidth={2.2} />
-                        </button>
-                      )}
-                      <Popover>
-                        <PopoverTrigger asChild>
+                      <div ref={(el) => registerOrderActionBtnsRef(o.id, el)} className="flex items-center gap-1.5 shrink-0">
+                        {o.wait_for_notice && o.order_type === 'delivery' && o.status !== 'entregado' && o.status !== 'cancelado' && (
                           <button
+                            ref={(el) => registerOrderWaitBtnRef(o.id, el)}
                             type="button"
-                            data-testid={`order-options-trigger-${o.id}`}
-                            title="Opciones del pedido"
-                            className="h-8 w-8 rounded-full bg-white border border-[#501122]/15 text-[#501122] hover:bg-[#F3EBE0] flex items-center justify-center transition-all shadow-sm shrink-0"
+                            onClick={() => toggleWaitNotice(o.id, true)}
+                            data-testid={`wait-notice-release-btn-${o.id}`}
+                            title="Llevar ahora (quitar esperar aviso)"
+                            aria-label="Llevar ahora"
+                            className="flex items-center justify-center h-10 w-10 rounded-full bg-gray-600 hover:bg-gray-700 text-white shadow-sm shrink-0 transition-colors"
                           >
-                            <MoreVertical className="h-4 w-4" />
+                            <Send className="h-[18px] w-[18px]" strokeWidth={2.2} />
                           </button>
-                        </PopoverTrigger>
+                        )}
+                        {(o.order_type === 'pickup' || o.order_type === 'tienda') && o.status === 'pendiente' && (
+                          <button type="button" onClick={() => updateStatus(o.id, 'entregado')} data-testid={`admin-pickup-deliver-inline-${o.id}`}
+                            title="Marcar como Entregado"
+                            aria-label="Marcar como Entregado"
+                            className="flex items-center justify-center h-10 w-10 rounded-full bg-[#3F634A] hover:bg-[#2E4A37] text-white shadow-sm shrink-0 transition-colors">
+                            <ThumbsUp className="h-[18px] w-[18px]" strokeWidth={2.2} />
+                          </button>
+                        )}
+                        {['pendiente', 'sin_pagar'].includes(o.status) && (
+                          <button type="button" onClick={() => togglePrepared(o.id, !o.prepared)} data-testid={`prepared-toggle-${o.id}`}
+                            title={o.prepared ? `Preparado por ${o.prepared_by_name || '-'}` : 'Marcar como preparado/listo'}
+                            className={`flex items-center justify-center h-10 w-10 rounded-full transition-all shrink-0
+                              ${o.prepared ? 'bg-[#3F634A] text-white shadow-sm' : 'bg-white border border-[#501122]/15 text-[#78686C] hover:border-[#3F634A]/40 hover:text-[#3F634A]'}`}>
+                            <Box className="h-[18px] w-[18px]" strokeWidth={2.2} />
+                          </button>
+                        )}
+                        <Popover>
+                          <PopoverTrigger asChild>
+                            <button
+                              type="button"
+                              data-testid={`order-options-trigger-${o.id}`}
+                              title="Opciones del pedido"
+                              className="h-10 w-10 rounded-full bg-white border border-[#501122]/15 text-[#501122] hover:bg-[#F3EBE0] flex items-center justify-center transition-all shadow-sm shrink-0"
+                            >
+                              <MoreVertical className="h-[18px] w-[18px]" />
+                            </button>
+                          </PopoverTrigger>
                         <PopoverContent align="end" className="w-52 p-1.5 rounded-2xl bg-white border border-[#501122]/15 shadow-xl space-y-1 z-50">
                           {['pendiente', 'en_camino'].includes(o.status) && (
                             <PopoverClose asChild>
@@ -5439,7 +5600,8 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
                             </button>
                           </PopoverClose>
                         </PopoverContent>
-                      </Popover>
+                        </Popover>
+                      </div>
                     </div>
                   </div>
                   );
@@ -5862,9 +6024,9 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
       {/* MAPA */}
       {activeSection === 'config' && isAdmin && configSubSection === 'mapa' && (
         <div className="space-y-5">
-          {/* Sub-tab switcher between Delivery Rules Algorithm and Sales Heatmap */}
+          {/* Sub-tab switcher between Delivery Rules Algorithm, Address Sectors, and Sales Heatmap */}
           <div className="flex items-center justify-between gap-3 flex-wrap">
-            <div className="flex gap-1 bg-[#F0E4D8] rounded-full p-1 w-fit">
+            <div className="flex gap-1 bg-[#F0E4D8] rounded-full p-1 w-fit flex-wrap">
               <button
                 onClick={() => setMapSubTab('reglas')}
                 data-testid="map-subtab-reglas"
@@ -5876,6 +6038,18 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
               >
                 <Layers className="h-3.5 w-3.5" />
                 Reglas y Algoritmo de Delivery
+              </button>
+              <button
+                onClick={() => setMapSubTab('direcciones')}
+                data-testid="map-subtab-direcciones"
+                className={`flex items-center gap-2 px-4 py-2 rounded-full text-xs font-bold transition-all duration-300 ${
+                  mapSubTab === 'direcciones'
+                    ? 'bg-white text-[#501122] shadow-sm'
+                    : 'text-[#78686C] hover:text-[#501122]'
+                }`}
+              >
+                <MapPin className="h-3.5 w-3.5" />
+                Direcciones
               </button>
               <button
                 onClick={() => setMapSubTab('calor')}
@@ -5910,6 +6084,8 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
           >
             {mapSubTab === 'reglas' ? (
               <DeliveryMapRules />
+            ) : mapSubTab === 'direcciones' ? (
+              <AddressSectorsMap />
             ) : (
               <SalesHeatmap />
             )}

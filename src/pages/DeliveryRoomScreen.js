@@ -7,7 +7,6 @@ import api from '@/lib/api';
 import { getLocalCache, setLocalCache } from '@/lib/cache';
 import { 
   Truck, 
-  Package, 
   MapPin, 
   Lock, 
   Unlock, 
@@ -17,8 +16,6 @@ import {
   RefreshCw, 
   CheckCircle2, 
   AlertCircle,
-  Radio,
-  User,
   ShieldCheck,
   Hourglass,
   Crosshair,
@@ -53,7 +50,7 @@ function LuboLogo({ className = 'h-8 sm:h-9 w-auto' }) {
   );
 }
 
-// Caracas Live Clock Helper
+// Caracas Live Clock Helper (hora:minuto + fecha)
 function useCaracasTime() {
   const [timeStr, setTimeStr] = useState('');
   const [dateStr, setDateStr] = useState('');
@@ -61,12 +58,10 @@ function useCaracasTime() {
   useEffect(() => {
     const update = () => {
       const now = new Date();
-      // Format in America/Caracas (UTC-4)
       const timeFmt = new Intl.DateTimeFormat('es-VE', {
         timeZone: 'America/Caracas',
         hour: '2-digit',
         minute: '2-digit',
-        second: '2-digit',
         hour12: true,
       });
       const dateFmt = new Intl.DateTimeFormat('es-VE', {
@@ -84,6 +79,66 @@ function useCaracasTime() {
   }, []);
 
   return { timeStr, dateStr };
+}
+
+function isCoordinateOrUrlGarbage(str) {
+  if (!str) return true;
+  const s = str.trim();
+  if (s.length === 0) return true;
+  if (/@-?\d+\.\d+/.test(s)) return true;
+  if (/data=!|!\d+m|!\d+d|!3d|!4d|entry=ttu|g_ep=/.test(s)) return true;
+  if (/https?:|\/maps|\.goo\.gl|goo\.gl|g\.co/.test(s)) return true;
+  if (/%22[NSEW]|%C2%B0|[°'\"”][NSEW]|[\d.]+[°'\"”][\d.]+[NSEW]/i.test(s)) return true;
+  if (/^[-+0-9.,\s@\/%()]+$/.test(s)) return true;
+  const words = s
+    .split(/[\s,./\\;:=+_\-()]+/)
+    .filter((w) => w.length >= 3 && !/^[0-9]+$/.test(w) && !/^(data|ttu|hl|entry|maps|view|utm|http|https|www)$/i.test(w));
+  return words.length === 0;
+}
+
+const ROOM_HUMAN_REF_REGEX = /\b(?:frente\s+a|frente\s+al|frente\s+[A-ZÁÉÍÓÚÑa-záéíóúñ]|diagonal\s+a|diagonal\s+al|diagonal\s+la|al\s+lado\s+de|entrando\s+por|cerca\s+de|detr[aá]s\s+de|pasando\s+el|pasando\s+la|casa\s+#?[A-Za-z0-9-]+|apto\.?\s+[A-Za-z0-9-]+|apartamento\s+[A-Za-z0-9-]+|piso\s+\d+|port[oó]n\b|reja\b|estacionamiento\b|exactamente\s+en)\b/i;
+
+function cleanLocationAddressText(raw) {
+  if (!raw) return '';
+  const urlRegex = /https?:\/\/[^\s)"'<>]+|(?:maps\.app\.goo\.gl|goo\.gl\/maps|g\.co\/kgs)\/[^\s)"'<>]+/gi;
+  return String(raw)
+    .trim()
+    .replace(urlRegex, '')
+    .replace(/\(\s*\)/g, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
+function isPlaceholderLocationText(text) {
+  return !text || /^(?:Ubicaci[oó]n GPS(?:\s+fijada en mapa)?|Ubicaci[oó]n guardada|Delivery|Pickup(?:\s+en\s+tienda)?|Venta\s+en\s+tienda|Retiro\s+en\s+tienda)$/i.test(text);
+}
+
+function extractDeliveryReference(address, quoteDesc) {
+  if (!address) return '';
+  const cleaned = cleanLocationAddressText(address);
+  if (isPlaceholderLocationText(cleaned) || isCoordinateOrUrlGarbage(cleaned)) {
+    return '';
+  }
+  const hasGeocodedSuffix = /,\s*(?:Maracay(?:\s+\d{4})?|(?:Estado\s+)?Aragua(?:\s+\d{4})?|Parroquia\s+[^,]+|Municipio\s+[^,]+|Venezuela)\.?$/i.test(cleaned);
+  if (!hasGeocodedSuffix && ROOM_HUMAN_REF_REGEX.test(cleaned)) {
+    return '';
+  }
+  if (quoteDesc && String(quoteDesc).includes('DIR_REF:')) {
+    const m = String(quoteDesc).match(/DIR_REF:([^|]*)/);
+    const dirRef = cleanLocationAddressText(m?.[1] || '');
+    if (dirRef && dirRef.toLowerCase() === cleaned.toLowerCase() && !hasGeocodedSuffix) {
+      return '';
+    }
+  }
+  return cleaned
+    .replace(/^[2-9CFGHJMPQRVWX]{4}(?:\+|\s+)[2-9CFGHJMPQRVWX]{2,3}\s+/i, '')
+    .replace(/\b(?:Urbanizaci[oó]n|Urb\.)\s+/gi, 'Urb ')
+    .replace(/\bUrbanizaci[oó]n\b/gi, 'Urb')
+    .replace(/(?:,\s*(?:Avenida|Av\.?|Calle|C\.|Carrera|Autopista|Carretera)\s+[^,]+)+/gi, '')
+    .replace(/(?:,\s*(?:Parroquia|Municipio)\s+[^,]+)+/gi, '')
+    .replace(/(?:,\s*(?:Maracay(?:\s+\d{4})?|(?:Estado\s+)?Aragua(?:\s+\d{4})?|Venezuela))+\.?$/gi, '')
+    .replace(/\.+$/, '')
+    .trim();
 }
 
 // Helper: checks if an active order belongs on today's dispatch board
@@ -120,215 +175,317 @@ function getScheduleDisplay(scheduledFor) {
 // Minimalist dispatch card:
 // - Active orders: subtle circular radial gradient (transparent at top-center 50% 0%, radiating to subtle yellow for pending or characteristic blue for en camino)
 // - Delivered orders: smaller, greyed out, with the last 3 at the bottom of the panel in progressive blur & opacity
-function OrderDispatchCard({ order, isEnCamino, isDelivered = false, fadeStyle = null, driver, cardRef = null, highlightMode = null }) {
+function OrderDispatchCard({
+  order,
+  isEnCamino,
+  isDelivered = false,
+  fadeStyle = null,
+  driver,
+  flavorLookup = null,
+  cardRef = null,
+  itemsRowRef = null,
+  driverBubbleRef = null,
+  highlightMode = null,
+}) {
   const sched = getScheduleDisplay(order.scheduled_for);
   const deliveredTime = isDelivered ? getScheduleDisplay(order.delivered_at || order.updated_at) : null;
   const isReady = order.status === 'listo' || order.prepared;
+  const deliveryLocation =
+    typeof order.delivery_reference === 'string'
+      ? order.delivery_reference
+      : extractDeliveryReference(order.delivery_address, order.quote_description);
+
+  const renderItemThumb = (it, idx, sizeMode = 'active') => {
+    const itemLabel = it.flavor_name || it.name || 'Tiramisú';
+    const itemImage = flavorLookup ? flavorLookup.getImage(it) : it.flavor?.image || null;
+    const initials =
+      itemLabel
+        .split(/\s+/)
+        .filter(Boolean)
+        .slice(0, 2)
+        .map((w) => w[0])
+        .join('')
+        .toUpperCase() || 'T';
+    const isTiny = sizeMode === 'delivered';
+    const boxSize = isTiny ? 'w-6 h-6' : 'w-8 h-8 sm:w-9 sm:h-9';
+    const radius = isTiny ? 'rounded-lg' : 'rounded-xl';
+    const badgeSize = isTiny ? 'min-w-[12px] h-[12px] text-[7.5px] -bottom-1.5' : 'min-w-[13px] h-[13px] text-[8px] -bottom-1.5';
+
+    return (
+      <div
+        key={it.id || `${order.id}-item-${idx}`}
+        className={`relative ${boxSize} shrink-0 select-none`}
+        title={`${itemLabel} x${it.quantity}`}
+        data-testid={`dispatch-item-thumb-${order.id}-${idx}`}
+      >
+        <div className={`w-full h-full ${radius} border border-white/25 bg-[#FFFEE8] overflow-hidden shadow-2xs flex items-center justify-center`}>
+          {itemImage ? (
+            <>
+              <img
+                src={itemImage}
+                alt={itemLabel}
+                referrerPolicy="no-referrer"
+                className="w-full h-full object-cover"
+                onError={(e) => {
+                  e.currentTarget.style.display = 'none';
+                  const fb = e.currentTarget.nextElementSibling;
+                  if (fb) fb.style.display = 'flex';
+                }}
+              />
+              <span className="hidden w-full h-full items-center justify-center bg-[#2A181E] font-heading text-[8.5px] font-bold text-[#FBF6CA]">
+                {initials}
+              </span>
+            </>
+          ) : (
+            <span className="w-full h-full flex items-center justify-center bg-[#2A181E] font-heading text-[8.5px] font-bold text-[#FBF6CA]">
+              {initials}
+            </span>
+          )}
+        </div>
+        <span
+          className={`absolute left-1/2 -translate-x-1/2 ${badgeSize} px-[3px] rounded-full bg-[#501122] text-white font-['Outfit',sans-serif] not-italic font-bold tabular-nums leading-none flex items-center justify-center ring-1 ring-white shadow-xs`}
+          data-testid={`dispatch-item-qty-${order.id}-${idx}`}
+        >
+          {it.quantity}
+        </span>
+      </div>
+    );
+  };
 
   if (isDelivered) {
     const deliveredHighlightClass =
       highlightMode === 'to_entregado'
         ? 'ring-1 ring-white/40 shadow-[0_0_20px_rgba(255,255,255,0.18)]'
         : '';
+    const deliveredItems = Array.isArray(order.items) ? order.items : [];
 
     return (
       <div
         ref={cardRef}
         style={fadeStyle || undefined}
-        className={`relative bg-white/[0.04] border border-white/10 rounded-xl py-2 px-3 mx-1 grayscale transition-[opacity,filter,border-color,box-shadow] duration-500 ease-out will-change-transform select-none ${deliveredHighlightClass}`}
+        className={`relative bg-white/[0.04] border border-white/10 rounded-xl py-1.5 px-2.5 mx-1 grayscale transition-[opacity,filter,border-color,box-shadow] duration-500 ease-out will-change-transform select-none ${deliveredHighlightClass}`}
         data-testid={`dispatch-card-delivered-${order.id}`}
       >
-        <div className="flex items-center justify-between gap-2">
-          <div className="min-w-0 flex-1">
-            <div className="flex items-center gap-1.5 mb-0.5 flex-wrap">
-              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[9px] font-bold uppercase tracking-wider bg-white/10 text-white/70 border border-white/15 shrink-0">
+        <div className="flex items-stretch justify-between gap-2">
+          <div className="min-w-0 flex-1 flex flex-col justify-center">
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[8.5px] font-bold uppercase tracking-wider bg-white/10 text-white/70 border border-white/15 shrink-0">
                 <CheckCircle2 className="w-2.5 h-2.5 text-white/70 shrink-0" />
                 Entregado
               </span>
               {isWebOrder(order) && (
-                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[8.5px] font-semibold bg-white/10 text-white/75 border border-white/15 shrink-0" title={`Pedido hecho en la web a las ${formatTimeCaracas(order.created_at)}`}>
+                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[8px] font-semibold bg-white/10 text-white/75 border border-white/15 shrink-0" title={`Pedido hecho en la web a las ${formatTimeCaracas(order.created_at)}`}>
                   <Globe className="w-2 h-2 text-[#FDE047]" />
                   <span>Web {formatTimeCaracas(order.created_at)}</span>
                 </span>
               )}
-              <p className="font-heading font-bold text-xs sm:text-[13px] leading-tight truncate text-white/75">
+              <p className="font-heading font-bold text-xs sm:text-[12.5px] leading-tight truncate text-white/75">
                 {order.customer_name}
               </p>
             </div>
 
-            {Array.isArray(order.items) && order.items.length > 0 ? (
-              <div className="mt-1 flex items-center gap-1 overflow-hidden whitespace-nowrap">
-                {order.items.slice(0, 2).map((it, idx) => (
-                  <span
-                    key={it.id || idx}
-                    className="inline-flex items-center gap-1 pl-1 pr-2 py-0.5 rounded-full text-[9px] font-medium bg-white/[0.06] border border-white/10 text-white/65 shrink-0"
-                  >
-                    <span className="w-3 h-3 rounded-full bg-white/60 text-black flex items-center justify-center text-[8px] font-black shrink-0">
-                      {it.quantity}
-                    </span>
-                    <span className="truncate max-w-[105px]">{it.flavor_name}</span>
-                  </span>
-                ))}
-                {order.items.length > 2 && (
-                  <span className="inline-flex items-center px-1.5 py-0.5 rounded-full text-[9px] font-bold bg-white/[0.06] border border-white/10 text-white/55 shrink-0">
-                    +{order.items.length - 2}
-                  </span>
-                )}
+            {deliveryLocation && (
+              <div className="mt-1 flex items-center">
+                <span
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[9px] font-medium bg-white/[0.06] border border-white/10 text-white/70 max-w-full"
+                  title={deliveryLocation}
+                  data-testid={`dispatch-location-${order.id}`}
+                >
+                  <MapPin className="w-2.5 h-2.5 shrink-0 text-white/60" />
+                  <span className="truncate">{deliveryLocation}</span>
+                </span>
               </div>
-            ) : null}
+            )}
           </div>
 
-          <div className="shrink-0 flex items-center gap-2">
+          <div className="shrink-0 flex flex-col items-end justify-between gap-1">
             {deliveredTime && (
-              <span className="text-[10px] font-mono font-semibold text-white/50">
+              <span className="text-[9.5px] font-mono font-semibold text-white/50 tabular-nums leading-none">
                 {deliveredTime.timeStr}
               </span>
             )}
-            {driver && (
-              <div
-                className="w-8 h-8 rounded-full p-0.5 flex items-center justify-center border border-white/25 bg-white/15"
-                title={`Entregado por: ${driver.name}`}
-              >
-                {driver.photo ? (
-                  <img
-                    src={driver.photo}
-                    alt={driver.name}
-                    className="w-full h-full rounded-full object-cover"
-                    referrerPolicy="no-referrer"
-                  />
-                ) : (
-                  <div className="w-full h-full rounded-full flex items-center justify-center text-white font-black text-xs uppercase">
-                    {(driver.name || 'D')[0]}
-                  </div>
-                )}
-              </div>
-            )}
+            <div className={`flex items-center justify-end gap-1.5 ${deliveredTime ? 'mt-auto' : 'my-auto'}`}>
+              {deliveredItems.length > 0 && (
+                <div
+                  ref={itemsRowRef}
+                  className="pb-1 flex items-center justify-end gap-1"
+                  data-testid={`dispatch-items-visual-${order.id}`}
+                >
+                  {deliveredItems.slice(0, 3).map((it, idx) => renderItemThumb(it, idx, 'delivered'))}
+                  {deliveredItems.length > 3 && (
+                    <span className="inline-flex items-center px-1.5 py-0.5 rounded-full text-[8.5px] font-bold bg-white/[0.06] border border-white/10 text-white/60 shrink-0">
+                      +{deliveredItems.length - 3}
+                    </span>
+                  )}
+                </div>
+              )}
+              {driver && (
+                <div
+                  ref={driverBubbleRef}
+                  className="w-7 h-7 rounded-full p-0.5 flex items-center justify-center border border-white/25 bg-white/15 shrink-0"
+                  title={`Entregado por: ${driver.name}`}
+                >
+                  {driver.photo ? (
+                    <img
+                      src={driver.photo}
+                      alt={driver.name}
+                      className="w-full h-full rounded-full object-cover"
+                      referrerPolicy="no-referrer"
+                    />
+                  ) : (
+                    <div className="w-full h-full rounded-full flex items-center justify-center text-white font-black text-[10px] uppercase">
+                      {(driver.name || 'D')[0]}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
           </div>
         </div>
       </div>
     );
   }
 
+  const isWaitNotice = !isEnCamino && Boolean(order.wait_for_notice);
+
   const statusBadgeClass = isEnCamino
     ? 'bg-blue-500/20 text-blue-200 border-blue-400/35'
+    : isWaitNotice
+    ? 'bg-slate-200/20 text-slate-100 border-slate-300/35'
     : 'bg-amber-400/20 text-amber-200 border-amber-300/35';
 
   const cardBorderClass = isEnCamino
     ? 'border-blue-400/25 hover:border-blue-400/40'
+    : isWaitNotice
+    ? 'border-slate-300/25 hover:border-slate-200/45'
     : 'border-amber-300/25 hover:border-amber-300/40';
 
   const activeHighlightClass =
     highlightMode === 'new'
-      ? 'ring-2 ring-amber-300/70 shadow-[0_0_26px_rgba(251,191,36,0.35)]'
+      ? isWaitNotice
+        ? 'ring-2 ring-slate-200/70 shadow-[0_0_26px_rgba(203,213,225,0.35)]'
+        : 'ring-2 ring-amber-300/70 shadow-[0_0_26px_rgba(251,191,36,0.35)]'
       : highlightMode === 'to_en_camino'
       ? 'ring-2 ring-blue-400/75 shadow-[0_0_28px_rgba(59,130,246,0.45)]'
       : '';
 
-  // Circular radial gradient where transparent is at top-center (50% 0%) and transitions outward to subtle yellow or characteristic blue
+  // Circular radial gradient where transparent is at top-center (50% 0%) and transitions outward to subtle yellow, cool slate-white, or characteristic blue
   const cardRadialBackground = isEnCamino
     ? 'radial-gradient(80% 115% at 50% 0%, rgba(255, 255, 255, 0.03) 0%, rgba(59, 130, 246, 0.05) 36%, rgba(59, 130, 246, 0.20) 75%, rgba(37, 99, 235, 0.32) 100%)'
+    : isWaitNotice
+    ? 'radial-gradient(80% 115% at 50% 0%, rgba(255, 255, 255, 0.03) 0%, rgba(203, 213, 225, 0.06) 36%, rgba(203, 213, 225, 0.19) 75%, rgba(226, 232, 240, 0.28) 100%)'
     : 'radial-gradient(80% 115% at 50% 0%, rgba(255, 255, 255, 0.03) 0%, rgba(251, 191, 36, 0.04) 36%, rgba(251, 191, 36, 0.17) 75%, rgba(245, 158, 11, 0.27) 100%)';
 
   return (
     <div
       ref={cardRef}
       style={{ background: cardRadialBackground }}
-      className={`relative border ${cardBorderClass} rounded-2xl p-3 sm:p-3.5 transition-[opacity,filter,border-color,box-shadow] duration-500 ease-out will-change-transform ${activeHighlightClass}`}
+      className={`relative border ${cardBorderClass} rounded-2xl p-2.5 sm:px-3 sm:py-2.5 transition-[opacity,filter,border-color,box-shadow] duration-500 ease-out will-change-transform ${activeHighlightClass}`}
       data-testid={`dispatch-card-${order.id}`}
     >
-      {/* Top Row: Left (Status + Esperar Aviso) | Right (Hora en esquina superior derecha) */}
-      <div className="flex items-center justify-between gap-2 mb-1.5">
-        <div className="flex items-center gap-1.5 flex-wrap min-w-0">
-          <span className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-extrabold uppercase tracking-wider border ${statusBadgeClass}`}>
-            {isEnCamino ? (
-              <span className="w-1.5 h-1.5 rounded-full bg-blue-400 animate-pulse shrink-0" />
-            ) : (
-              <span className="w-1.5 h-1.5 rounded-full bg-amber-300 shrink-0" />
+      <div className="flex items-stretch justify-between gap-2.5">
+        {/* Left Column: Status + Customer Name + Location Bubble */}
+        <div className="min-w-0 flex-1 flex flex-col justify-center">
+          <div className="flex items-center gap-1.5 flex-wrap mb-1">
+            <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[9.5px] font-extrabold uppercase tracking-wider border ${statusBadgeClass}`}>
+              {isEnCamino ? (
+                <span className="w-1.5 h-1.5 rounded-full bg-blue-400 animate-pulse shrink-0" />
+              ) : isWaitNotice ? (
+                <span className="w-1.5 h-1.5 rounded-full bg-slate-200 shrink-0" />
+              ) : (
+                <span className="w-1.5 h-1.5 rounded-full bg-amber-300 shrink-0" />
+              )}
+              {isEnCamino ? 'En camino' : isReady ? 'Listo' : 'Pendiente'}
+            </span>
+            {isWebOrder(order) && (
+              <span
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[9.5px] font-semibold bg-white/10 text-white/90 border border-white/15 shrink-0"
+                title={`Pedido hecho en la web a las ${formatTimeCaracas(order.created_at)}`}
+              >
+                <Globe className="w-2.5 h-2.5 text-[#FDE047]" />
+                <span>Web · {formatTimeCaracas(order.created_at)}</span>
+              </span>
             )}
-            {isEnCamino ? 'En camino' : isReady ? 'Listo' : 'Pendiente'}
-          </span>
-          {isWebOrder(order) && (
-            <span
-              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-white/10 text-white/90 border border-white/15 shrink-0"
-              title={`Pedido hecho en la web a las ${formatTimeCaracas(order.created_at)}`}
-            >
-              <Globe className="w-2.5 h-2.5 text-[#FDE047]" />
-              <span>Web · {formatTimeCaracas(order.created_at)}</span>
-            </span>
-          )}
-          {order.wait_for_notice && (
-            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-400/15 text-amber-200 border border-amber-300/30">
-              <Hourglass className="w-3 h-3 shrink-0 text-amber-300" /> Esperar aviso
-            </span>
-          )}
-        </div>
-
-        {/* Scheduled time badge - Esquina superior derecha */}
-        {sched && (
-          <div
-            className="shrink-0 inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-white/10 border border-white/15 text-[11px] font-bold font-mono text-white/90"
-            title={`Programado para hoy: ${sched.timeStr}`}
-          >
-            <Clock className="w-3 h-3 shrink-0 text-white/70" />
-            <span>{sched.timeStr}</span>
+            {order.wait_for_notice && (
+              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[9.5px] font-bold bg-slate-200/15 text-slate-100 border border-slate-300/35">
+                <Hourglass className="w-2.5 h-2.5 shrink-0 text-slate-200" /> Esperar aviso
+              </span>
+            )}
           </div>
-        )}
-      </div>
 
-      {/* Main Row: Customer Name + Items on left, Delivery Avatar Bubble on right (if assigned) */}
-      <div className="flex items-center justify-between gap-2.5">
-        <div className="min-w-0 flex-1">
           {/* Customer Name */}
-          <p className="font-heading font-extrabold text-sm sm:text-base leading-tight truncate text-white">
+          <p className="font-heading font-extrabold text-[13.5px] sm:text-[15px] leading-tight truncate text-white">
             {order.customer_name}
           </p>
 
-          {/* Small Items Summary (Minimalist pill chips with quantity circle) */}
-          {Array.isArray(order.items) && order.items.length > 0 ? (
-            <div className="mt-1.5 flex flex-wrap gap-1.5">
-              {order.items.map((it, idx) => (
-                <span
-                  key={it.id || idx}
-                  className="inline-flex items-center gap-1.5 pl-1 pr-2.5 py-0.5 rounded-full text-[10px] font-medium bg-white/[0.09] border border-white/15 text-white/95"
-                >
-                  <span className="w-4 h-4 rounded-full bg-white text-[#160E12] flex items-center justify-center text-[9px] font-black shrink-0">
-                    {it.quantity}
-                  </span>
-                  <span className="truncate max-w-[140px]">{it.flavor_name}</span>
-                </span>
-              ))}
+          {/* Location Bubble */}
+          {deliveryLocation && (
+            <div className="mt-1 flex items-center" data-testid={`dispatch-location-wrap-${order.id}`}>
+              <span
+                className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10px] font-semibold bg-white/[0.08] border border-white/15 max-w-full ${isWaitNotice ? 'text-slate-200/90' : 'text-[#FBF6CA]/90'}`}
+                title={deliveryLocation}
+                data-testid={`dispatch-location-${order.id}`}
+              >
+                <MapPin className={`w-2.5 h-2.5 shrink-0 ${isWaitNotice ? 'text-slate-300' : 'text-amber-300'}`} />
+                <span className="truncate">{deliveryLocation}</span>
+              </span>
             </div>
-          ) : null}
+          )}
         </div>
 
-        {/* Delivery Driver Avatar Bubble (ONLY IF ASSIGNED) */}
-        {driver && (
-          <div
-            className="shrink-0 flex items-center justify-center self-center"
-            title={`Repartidor: ${driver.name}`}
-            data-testid={`driver-bubble-${order.id}`}
-          >
+        {/* Right Column: Scheduled Time on Top, Right-Aligned Portions + Driver Photo on Right Below */}
+        <div className="shrink-0 flex flex-col items-end justify-between gap-1.5 max-w-[54%]">
+          {sched && (
             <div
-              className="relative w-11 h-11 sm:w-12 sm:h-12 rounded-full p-0.5 flex items-center justify-center transition-transform hover:scale-105 border border-white/30 ring-1 ring-white/20 shadow-sm"
-              style={{
-                backgroundColor: driver.color || (isEnCamino ? '#0284c7' : '#F59E0B'),
-              }}
+              className="shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-white/10 border border-white/15 text-[10.5px] font-bold font-mono text-white/90"
+              title={`Programado para hoy: ${sched.timeStr}`}
             >
-              {driver.photo ? (
-                <img
-                  src={driver.photo}
-                  alt={driver.name}
-                  className="w-full h-full rounded-full object-cover"
-                  referrerPolicy="no-referrer"
-                />
-              ) : (
-                <div className="w-full h-full rounded-full flex items-center justify-center text-white font-black text-sm sm:text-base uppercase">
-                  {(driver.name || 'D')[0]}
-                </div>
-              )}
+              <Clock className="w-2.5 h-2.5 shrink-0 text-white/70" />
+              <span>{sched.timeStr}</span>
             </div>
+          )}
+
+          <div className={`flex items-center justify-end gap-2 ${sched ? 'mt-auto' : 'my-auto'}`}>
+            {Array.isArray(order.items) && order.items.length > 0 && (
+              <div
+                ref={itemsRowRef}
+                className="pb-1 flex flex-wrap items-center justify-end gap-1.5"
+                data-testid={`dispatch-items-visual-${order.id}`}
+              >
+                {order.items.map((it, idx) => renderItemThumb(it, idx, 'active'))}
+              </div>
+            )}
+
+            {driver && (
+              <div
+                ref={driverBubbleRef}
+                className="shrink-0 flex items-center justify-center self-center"
+                title={`Repartidor: ${driver.name}`}
+                data-testid={`driver-bubble-${order.id}`}
+              >
+                <div
+                  className="relative w-9 h-9 sm:w-10 sm:h-10 rounded-full p-0.5 flex items-center justify-center transition-transform hover:scale-105 border border-white/30 ring-1 ring-white/20 shadow-sm"
+                  style={{
+                    backgroundColor: driver.color || (isEnCamino ? '#0284c7' : isWaitNotice ? '#94A3B8' : '#F59E0B'),
+                  }}
+                >
+                  {driver.photo ? (
+                    <img
+                      src={driver.photo}
+                      alt={driver.name}
+                      className="w-full h-full rounded-full object-cover"
+                      referrerPolicy="no-referrer"
+                    />
+                  ) : (
+                    <div className="w-full h-full rounded-full flex items-center justify-center text-white font-black text-xs sm:text-sm uppercase">
+                      {(driver.name || 'D')[0]}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
           </div>
-        )}
+        </div>
       </div>
     </div>
   );
@@ -509,6 +666,7 @@ function PinLockScreen({ onUnlock }) {
 // Inner delivery room dashboard with map and top-left floating cards
 function DeliveryRoomContent({ isLoaded, loadError, onLock }) {
   const [orders, setOrders] = useState([]);
+  const [flavors, setFlavors] = useState(() => getLocalCache('delivery_room_flavors') || []);
   const [settings, setSettings] = useState({});
   const [deliveryLocations, setDeliveryLocations] = useState([]);
   const [recordsProgress, setRecordsProgress] = useState(() => getLocalCache('delivery_room_records_progress') || null);
@@ -578,8 +736,12 @@ function DeliveryRoomContent({ isLoaded, loadError, onLock }) {
 
   // iPhone-style FLIP & status transition animation refs
   const cardElementsRef = useRef(new Map());
+  const itemsRowElementsRef = useRef(new Map());
+  const driverBubbleElementsRef = useRef(new Map());
   const prevRectsRef = useRef(new Map());
   const prevStatusMapRef = useRef(new Map());
+  const prevItemsLeftMapRef = useRef(new Map());
+  const prevDriverKeyMapRef = useRef(new Map());
   const hasInitializedAnimRef = useRef(false);
   const [cardHighlights, setCardHighlights] = useState({});
 
@@ -589,6 +751,24 @@ function DeliveryRoomContent({ isLoaded, loadError, onLock }) {
       cardElementsRef.current.set(key, el);
     } else {
       cardElementsRef.current.delete(key);
+    }
+  }, []);
+
+  const registerItemsRowRef = useCallback((orderId, el) => {
+    const key = String(orderId);
+    if (el) {
+      itemsRowElementsRef.current.set(key, el);
+    } else {
+      itemsRowElementsRef.current.delete(key);
+    }
+  }, []);
+
+  const registerDriverBubbleRef = useCallback((orderId, el) => {
+    const key = String(orderId);
+    if (el) {
+      driverBubbleElementsRef.current.set(key, el);
+    } else {
+      driverBubbleElementsRef.current.delete(key);
     }
   }, []);
 
@@ -683,6 +863,10 @@ function DeliveryRoomContent({ isLoaded, loadError, onLock }) {
           ...o,
           delivery_photo_url: o.delivery_photo_url || (o.delivery_id ? driverPhotosRef.current.get(String(o.delivery_id)) || null : null),
         })));
+        if (Array.isArray(res.data.flavors) && res.data.flavors.length > 0) {
+          setLocalCache('delivery_room_flavors', res.data.flavors);
+          setFlavors(res.data.flavors);
+        }
         if (res.data.settings) {
           setSettings(res.data.settings);
           syncCentralPointWithBackend(res.data.settings);
@@ -889,6 +1073,10 @@ function DeliveryRoomContent({ isLoaded, loadError, onLock }) {
       fetchData(true);
     };
 
+    const onFlavorsSync = () => {
+      fetchData(false);
+    };
+
     // When SSE reconnects after a drop, re-fetch to guarantee fresh state
     const onTabRevisit = () => {
       fetchData(true);
@@ -896,17 +1084,48 @@ function DeliveryRoomContent({ isLoaded, loadError, onLock }) {
 
     window.addEventListener('lubos:location_update', onLocationUpdate);
     window.addEventListener('lubos:orders-changed', onOrdersSync);
+    window.addEventListener('lubos:flavors-changed', onFlavorsSync);
     window.addEventListener('lubos:settings-changed', onSettingsSync);
     window.addEventListener('lubos:tab_visible', onTabRevisit);
 
     return () => {
       window.removeEventListener('lubos:location_update', onLocationUpdate);
       window.removeEventListener('lubos:orders-changed', onOrdersSync);
+      window.removeEventListener('lubos:flavors-changed', onFlavorsSync);
       window.removeEventListener('lubos:settings-changed', onSettingsSync);
       window.removeEventListener('lubos:tab_visible', onTabRevisit);
       if (recordsDebounceRef.current) clearTimeout(recordsDebounceRef.current);
     };
   }, [fetchData, fetchLocationsOnly]);
+
+  const flavorLookup = useMemo(() => {
+    const byId = new Map();
+    const byName = new Map();
+    const normalizeKey = (val) =>
+      String(val || '')
+        .trim()
+        .toLowerCase()
+        .replace(/^tiramis[uú]\s+/i, '')
+        .replace(/\s+/g, ' ');
+    for (const f of Array.isArray(flavors) ? flavors : []) {
+      if (!f) continue;
+      if (f.id != null) byId.set(String(f.id), f);
+      if (f.name) byName.set(normalizeKey(f.name), f);
+      if (f.raw_name) byName.set(normalizeKey(f.raw_name), f);
+    }
+    return {
+      getImage: (item) => {
+        if (!item) return null;
+        if (item.flavor?.image) return item.flavor.image;
+        const byIdMatch = item.flavor_id != null ? byId.get(String(item.flavor_id)) : null;
+        if (byIdMatch?.image) return byIdMatch.image;
+        const rawName = item.flavor_name || item.name || item.flavor?.name || '';
+        const key = normalizeKey(rawName);
+        const byNameMatch = key ? byName.get(key) : null;
+        return byNameMatch?.image || null;
+      },
+    };
+  }, [flavors]);
 
   // Central point
   const centralPoint = useMemo(() => {
@@ -980,10 +1199,10 @@ function DeliveryRoomContent({ isLoaded, loadError, onLock }) {
       const bodyH = panelBodyRef.current.clientHeight;
       const activeH = activeOrdersRef.current ? activeOrdersRef.current.offsetHeight : 0;
       const firstDeliveredEl = deliveredListRef.current?.firstElementChild;
-      const singleCardH = firstDeliveredEl?.offsetHeight || 60;
-      const gap = 8; // space-y-2 = 8px
-      // Subtract vertical padding (28px) and gap between active and delivered sections (10px if active orders exist)
-      const availableH = bodyH - 28 - (activeH > 0 ? activeH + 10 : 0);
+      const singleCardH = firstDeliveredEl?.offsetHeight || 52;
+      const gap = 6; // space-y-1.5 = 6px
+      // Subtract vertical padding (18px) and gap between active and delivered sections (8px if active orders exist)
+      const availableH = bodyH - 18 - (activeH > 0 ? activeH + 8 : 0);
       const fit = Math.floor((availableH + gap) / (singleCardH + gap));
       const clamped = Math.max(1, fit);
       setMaxDeliveredFit(prev => (prev === clamped ? prev : clamped));
@@ -1011,13 +1230,20 @@ function DeliveryRoomContent({ isLoaded, loadError, onLock }) {
 
     const currentRects = new Map();
     const currentStatuses = new Map();
+    const currentItemsLefts = new Map();
+    const currentDriverKeys = new Map();
 
     allDisplayed.forEach(o => {
       const idStr = String(o.id);
       currentStatuses.set(idStr, o.status);
+      currentDriverKeys.set(idStr, o.delivery_id || o.delivery_name || null);
       const el = cardElementsRef.current.get(idStr);
       if (el) {
         currentRects.set(idStr, el.getBoundingClientRect());
+      }
+      const itemsEl = itemsRowElementsRef.current.get(idStr);
+      if (itemsEl) {
+        currentItemsLefts.set(idStr, itemsEl.getBoundingClientRect().left);
       }
     });
 
@@ -1031,6 +1257,8 @@ function DeliveryRoomContent({ isLoaded, loadError, onLock }) {
         hasInitializedAnimRef.current = true;
         prevRectsRef.current = currentRects;
         prevStatusMapRef.current = currentStatuses;
+        prevItemsLeftMapRef.current = currentItemsLefts;
+        prevDriverKeyMapRef.current = currentDriverKeys;
       }
       return;
     }
@@ -1046,6 +1274,38 @@ function DeliveryRoomContent({ isLoaded, loadError, onLock }) {
 
       const prevRect = prevRectsRef.current.get(idStr);
       const prevStatus = prevStatusMapRef.current.get(idStr);
+
+      // Horizontal FLIP for portions sliding left when a driver photo appears on the right
+      const itemsEl = itemsRowElementsRef.current.get(idStr);
+      const prevItemsLeft = prevItemsLeftMapRef.current.get(idStr);
+      const nextItemsLeft = currentItemsLefts.get(idStr);
+      if (prevStatus && itemsEl && prevItemsLeft !== undefined && nextItemsLeft !== undefined && typeof itemsEl.animate === 'function') {
+        const deltaX = prevItemsLeft - nextItemsLeft;
+        if (Math.abs(deltaX) > 1.5) {
+          itemsEl.animate(
+            [
+              { transform: `translateX(${deltaX}px)` },
+              { transform: 'translateX(0px)' },
+            ],
+            { duration: 480, easing: springEasing }
+          );
+        }
+      }
+
+      // Driver avatar entrance pop from right when newly assigned
+      const prevDriverKey = prevDriverKeyMapRef.current.get(idStr);
+      const nextDriverKey = currentDriverKeys.get(idStr);
+      const driverEl = driverBubbleElementsRef.current.get(idStr);
+      if (prevStatus && !prevDriverKey && nextDriverKey && driverEl && typeof driverEl.animate === 'function') {
+        driverEl.animate(
+          [
+            { opacity: 0, transform: 'translateX(14px) scale(0.72)' },
+            { opacity: 1, transform: 'translateX(0px) scale(1.06)', offset: 0.72 },
+            { opacity: 1, transform: 'translateX(0px) scale(1)' },
+          ],
+          { duration: 500, easing: springEasing }
+        );
+      }
 
       // 1. Brand-new order arriving (drops & scales in from top like an iOS notification)
       if (!prevStatus) {
@@ -1117,11 +1377,15 @@ function DeliveryRoomContent({ isLoaded, loadError, onLock }) {
       }, 1800);
       prevRectsRef.current = currentRects;
       prevStatusMapRef.current = currentStatuses;
+      prevItemsLeftMapRef.current = currentItemsLefts;
+      prevDriverKeyMapRef.current = currentDriverKeys;
       return () => clearTimeout(timer);
     }
 
     prevRectsRef.current = currentRects;
     prevStatusMapRef.current = currentStatuses;
+    prevItemsLeftMapRef.current = currentItemsLefts;
+    prevDriverKeyMapRef.current = currentDriverKeys;
   }, [enCaminoOrders, pendientesOrders, visibleDeliveredOrders, deliveredTodayOrders, loading]);
 
   // Determine which drivers are active and on the road (outside store >= 60m)
@@ -1236,63 +1500,28 @@ function DeliveryRoomContent({ isLoaded, loadError, onLock }) {
 
       {/* ── FULL LEFT PANEL BOX WITH SUBTLE BLUR ── */}
       <aside className="absolute top-3 left-3 bottom-3 z-30 w-84 sm:w-[415px] md:w-[435px] max-w-[calc(100vw-1.5rem)] rounded-3xl bg-[#160E12]/60 backdrop-blur-md border border-white/12 shadow-[0_12px_40px_rgba(0,0,0,0.45)] flex flex-col overflow-hidden pointer-events-auto">
-        {/* Panel Header: Logo + Entregas Bubble, and Time / Date / Live Monitoring Bubbles */}
-        <div className="pt-5 sm:pt-6 pb-3.5 px-4 border-b border-white/10 shrink-0">
-          {/* Row 1: Large Lubo's Logo (#FBF6CA) with extra top breathing room + Smaller "Entregas" Bubble */}
-          <div className="flex items-center gap-2.5 pt-0.5">
-            <LuboLogo className="h-8 sm:h-9 w-auto object-contain shrink-0" />
-            <span className="inline-flex items-center px-2.5 py-0.5 rounded-full bg-white/10 border border-white/15 text-white/95 text-[9px] sm:text-[10px] font-bold uppercase tracking-[0.12em]">
-              Entregas
-            </span>
-          </div>
-
-          {/* Row 2: Bubbles for Hora (Vinotinto), Día (Vinotinto) y Monitoreo en Vivo (Contorno Verde) */}
-          <div className="mt-3.5 flex items-center flex-wrap gap-1.5">
-            {/* Bubble 1: Hora (Vinotinto) */}
-            <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-gradient-to-b from-[#6B172E]/90 to-[#4A0F1F]/95 border border-[#9E2847]/65 text-xs font-mono font-bold text-[#FBF6CA] shadow-xs">
-              <Clock className="w-3 h-3 text-[#FBF6CA]/80 shrink-0" />
-              <span>{timeStr || '--:--:--'}</span>
+        {/* Panel Header: Subtle card matching order cards with ONLY time (hora:minuto) & date */}
+        <div className="p-3.5 pb-2.5 shrink-0">
+          <div
+            className="rounded-2xl border border-white/12 px-3.5 py-2.5 flex items-center justify-between gap-3 bg-[radial-gradient(90%_130%_at_50%_0%,rgba(255,255,255,0.04)_0%,rgba(251,246,202,0.05)_55%,rgba(251,246,202,0.09)_100%)]"
+            data-testid="delivery-room-datetime-header"
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <Clock className="w-4 h-4 text-[#FBF6CA]/65 shrink-0" />
+              <span className="font-heading text-lg sm:text-xl font-bold tracking-tight text-[#FBF6CA] tabular-nums whitespace-nowrap">
+                {timeStr || '--:--'}
+              </span>
             </div>
-
-            {/* Bubble 2: Día / Fecha (Vinotinto) */}
-            <div className="inline-flex items-center px-2.5 py-1 rounded-full bg-gradient-to-b from-[#6B172E]/90 to-[#4A0F1F]/95 border border-[#9E2847]/65 text-[11px] font-semibold text-[#FBF6CA] capitalize shadow-xs">
+            <span className="text-xs font-medium text-white/70 capitalize truncate text-right">
               {dateStr}
-            </div>
-
-            {/* Bubble 3: Monitoreo en Vivo (Contorno Verde) */}
-            <div
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border ${
-                settings.tracking_enabled === false
-                  ? 'bg-amber-500/15 border-amber-400/55'
-                  : 'bg-emerald-500/15 border-emerald-400/65 shadow-[0_0_12px_rgba(16,185,129,0.16)]'
-              }`}
-            >
-              {settings.tracking_enabled === false ? (
-                <>
-                  <span className="relative inline-flex rounded-full h-2 w-2 bg-amber-400"></span>
-                  <span className="text-[10px] font-bold text-amber-300 uppercase tracking-wider">
-                    Rastreo Pausado
-                  </span>
-                </>
-              ) : (
-                <>
-                  <span className="relative flex h-2 w-2">
-                    <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
-                    <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500"></span>
-                  </span>
-                  <span className="text-[10px] font-bold text-emerald-300 uppercase tracking-wider">
-                    Monitoreo en Vivo
-                  </span>
-                </>
-              )}
-            </div>
+            </span>
           </div>
         </div>
 
         {/* Cards Container: Seamless notification stack without empty gap between active and delivered */}
         <div
           ref={panelBodyRef}
-          className="relative flex-1 flex flex-col overflow-hidden p-3.5 min-h-0"
+          className="relative flex-1 flex flex-col overflow-hidden px-3.5 pt-1 pb-3.5 min-h-0"
         >
           {/* Empty State when no active nor delivered orders */}
           {enCaminoOrders.length === 0 && pendientesOrders.length === 0 && deliveredTodayOrders.length === 0 && (
@@ -1312,14 +1541,17 @@ function DeliveryRoomContent({ isLoaded, loadError, onLock }) {
             <div ref={activeOrdersRef} className="space-y-2.5 shrink-0">
               {/* 1. GRUPO: PEDIDOS EN CAMINO (SIEMPRE DE PRIMEROS) */}
               {enCaminoOrders.length > 0 && (
-                <div className="space-y-2.5">
+                <div className="space-y-2">
                   {enCaminoOrders.map((o) => (
                     <OrderDispatchCard
                       key={o.id}
                       order={o}
                       isEnCamino={true}
                       driver={getDriverDetails(o)}
+                      flavorLookup={flavorLookup}
                       cardRef={(el) => registerCardRef(o.id, el)}
+                      itemsRowRef={(el) => registerItemsRowRef(o.id, el)}
+                      driverBubbleRef={(el) => registerDriverBubbleRef(o.id, el)}
                       highlightMode={cardHighlights[String(o.id)] || null}
                     />
                   ))}
@@ -1328,14 +1560,17 @@ function DeliveryRoomContent({ isLoaded, loadError, onLock }) {
 
               {/* 2. GRUPO: PEDIDOS PENDIENTES (ABAJO DE LOS QUE ESTÁN EN CAMINO) */}
               {pendientesOrders.length > 0 && (
-                <div className="space-y-2.5">
+                <div className="space-y-2">
                   {pendientesOrders.map((o) => (
                     <OrderDispatchCard
                       key={o.id}
                       order={o}
                       isEnCamino={false}
                       driver={getDriverDetails(o)}
+                      flavorLookup={flavorLookup}
                       cardRef={(el) => registerCardRef(o.id, el)}
+                      itemsRowRef={(el) => registerItemsRowRef(o.id, el)}
+                      driverBubbleRef={(el) => registerDriverBubbleRef(o.id, el)}
                       highlightMode={cardHighlights[String(o.id)] || null}
                     />
                   ))}
@@ -1348,7 +1583,7 @@ function DeliveryRoomContent({ isLoaded, loadError, onLock }) {
           {visibleDeliveredOrders.length > 0 && (
             <div
               ref={deliveredListRef}
-              className={`${enCaminoOrders.length > 0 || pendientesOrders.length > 0 ? 'mt-2.5' : ''} space-y-2 shrink-0`}
+              className={`${enCaminoOrders.length > 0 || pendientesOrders.length > 0 ? 'mt-2' : ''} space-y-1.5 shrink-0`}
             >
               {visibleDeliveredOrders.map((o, idx, arr) => {
                 const total = arr.length;
@@ -1381,7 +1616,10 @@ function DeliveryRoomContent({ isLoaded, loadError, onLock }) {
                       filter: blurPx > 0 ? `grayscale(100%) blur(${blurPx}px)` : 'grayscale(100%)',
                     }}
                     driver={getDriverDetails(o)}
+                    flavorLookup={flavorLookup}
                     cardRef={(el) => registerCardRef(o.id, el)}
+                    itemsRowRef={(el) => registerItemsRowRef(o.id, el)}
+                    driverBubbleRef={(el) => registerDriverBubbleRef(o.id, el)}
                     highlightMode={cardHighlights[String(o.id)] || null}
                   />
                 );
@@ -1390,8 +1628,9 @@ function DeliveryRoomContent({ isLoaded, loadError, onLock }) {
           )}
         </div>
 
-        {/* Bottom Centered Signature Footer (2 distributed lines) */}
-        <div className="pt-1 pb-3 px-4 text-center shrink-0 select-none">
+        {/* Bottom Centered Brand Logo + Signature Footer */}
+        <div className="pt-2.5 pb-3.5 px-4 border-t border-white/10 flex flex-col items-center text-center shrink-0 select-none">
+          <LuboLogo className="h-7 sm:h-8 w-auto object-contain mb-1.5 opacity-90" />
           <p className="text-[10px] leading-tight font-medium text-[#FBF6CA]/55 tracking-wide">
             Hecho con mucho amor
             <span className="block text-[9.5px] text-[#FBF6CA]/40 mt-0.5">

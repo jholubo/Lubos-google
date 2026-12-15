@@ -63,6 +63,11 @@ import {
   resolveCleanOrderLocation,
   isObscureMicroZone,
   isStreetOrMicroZoneLabel,
+  isLandmarkName,
+  getAddressSectors,
+  setAddressSectors,
+  getDefaultAddressSectors,
+  type AddressSector,
   searchPlacesByText,
   fetchDirectionsPolyline,
   fetchRoadRouteCoordinates,
@@ -1103,6 +1108,160 @@ export async function ensureAllCustomersHaveNumbers() {
   }
 }
 
+// ── ADDRESS SECTORS STORE (PostgreSQL AppSettings + Local File Backup + Geo Sync) ──
+const ADDRESS_SECTORS_FILE = path.join(process.cwd(), 'address_sectors.json');
+const ADDRESS_SECTORS_SETTINGS_KEY = 'address_sectors';
+
+function persistAddressSectorsToFile(sectors: AddressSector[]) {
+  try {
+    fs.writeFileSync(ADDRESS_SECTORS_FILE, JSON.stringify(sectors, null, 2), 'utf-8');
+  } catch {
+    // ignore file write errors
+  }
+}
+
+async function savePersistedAddressSectors(sectors: AddressSector[]): Promise<AddressSector[]> {
+  const normalized = setAddressSectors(sectors);
+  persistAddressSectorsToFile(normalized);
+  try {
+    await prisma.appSettings.upsert({
+      where: { key: ADDRESS_SECTORS_SETTINGS_KEY },
+      update: { sales_web_config: normalized as any },
+      create: { key: ADDRESS_SECTORS_SETTINGS_KEY, sales_web_config: normalized as any },
+    });
+  } catch (err) {
+    console.warn('[AddressSectors] Error saving to PostgreSQL:', err);
+  }
+  return normalized;
+}
+
+async function initAddressSectorsStore(): Promise<void> {
+  let loaded: AddressSector[] | null = null;
+
+  try {
+    const row = await prisma.appSettings.findUnique({
+      where: { key: ADDRESS_SECTORS_SETTINGS_KEY },
+      select: { sales_web_config: true },
+    });
+    if (Array.isArray(row?.sales_web_config) && row.sales_web_config.length > 0) {
+      loaded = row.sales_web_config as unknown as AddressSector[];
+    }
+  } catch {
+    // fallback to file or defaults
+  }
+
+  if (!loaded && fs.existsSync(ADDRESS_SECTORS_FILE)) {
+    try {
+      const raw = JSON.parse(fs.readFileSync(ADDRESS_SECTORS_FILE, 'utf-8'));
+      if (Array.isArray(raw) && raw.length > 0) {
+        loaded = raw;
+      }
+    } catch {
+      // ignore invalid file
+    }
+  }
+
+  if (loaded && loaded.length > 0) {
+    const normalized = setAddressSectors(loaded);
+    persistAddressSectorsToFile(normalized);
+  } else {
+    const defaults = getDefaultAddressSectors();
+    await savePersistedAddressSectors(defaults);
+  }
+}
+
+async function reapplyAddressSectorsToOrdersAndCustomers(limit: number = 500): Promise<{
+  updatedOrders: number;
+  updatedCustomers: number;
+}> {
+  let updatedOrders = 0;
+  let updatedCustomers = 0;
+
+  try {
+    const rows: Array<{
+      id: string;
+      delivery_address: string | null;
+      quote_description: string | null;
+      lat: number | null;
+      lng: number | null;
+    }> = await runWithDbPriority('normal', () =>
+      prisma.$queryRawUnsafe(`
+        SELECT id, delivery_address, quote_description, lat, lng
+        FROM "Order"
+        WHERE order_type = 'delivery'
+        ORDER BY created_at DESC
+        LIMIT ${Math.max(10, Math.min(1500, Math.floor(limit)))}
+      `)
+    );
+
+    if (Array.isArray(rows)) {
+      for (const row of rows) {
+        if (!row?.id) continue;
+        const currentAddr = String(row.delivery_address || '').trim();
+        const cleaned = resolveCleanOrderLocation(
+          currentAddr,
+          String(row.quote_description || ''),
+          typeof row.lat === 'number' ? row.lat : row.lat != null ? Number(row.lat) : null,
+          typeof row.lng === 'number' ? row.lng : row.lng != null ? Number(row.lng) : null
+        );
+        if (cleaned.isManualRef) continue;
+        const nextAddr = cleaned.normalizedDeliveryAddress;
+        if (nextAddr && nextAddr !== currentAddr) {
+          try {
+            await runWithDbPriority('normal', () =>
+              prisma.$executeRawUnsafe(
+                'UPDATE "Order" SET "delivery_address" = $1 WHERE id = $2',
+                nextAddr,
+                row.id
+              )
+            );
+            updatedOrders++;
+          } catch {
+            // ignore row error
+          }
+        }
+      }
+    }
+  } catch {
+    // ignore query error
+  }
+
+  let fileChanged = false;
+  for (const [cid, locs] of [...customerLocationsMap.entries()]) {
+    if (!Array.isArray(locs) || locs.length === 0) continue;
+    const normalizedList = locs.map(normalizeSavedLocationItem);
+    const changed = normalizedList.some((n, idx) => hasSavedLocationChanged(locs[idx], n));
+    if (changed) {
+      customerLocationsMap.set(cid, normalizedList);
+      fileChanged = true;
+      try {
+        await runWithDbPriority('normal', () =>
+          prisma.$executeRawUnsafe(
+            'UPDATE "Customer" SET "saved_locations" = $1::jsonb WHERE id = $2',
+            JSON.stringify(normalizedList),
+            cid
+          )
+        );
+        updatedCustomers++;
+      } catch {
+        // ignore row error
+      }
+    }
+  }
+
+  if (fileChanged) {
+    persistCustomerLocationsToFile();
+  }
+  if (updatedOrders > 0) {
+    broadcastEvent('orders_changed', { action: 'locations_normalized' });
+  }
+  if (updatedCustomers > 0) {
+    broadcastEvent('customers_changed');
+  }
+
+  return { updatedOrders, updatedCustomers };
+}
+
 // ── CUSTOMER SAVED LOCATIONS STORE (PostgreSQL + Local File Backup + In-Memory Cache) ──
 export interface SavedCustomerLocation {
   id: string;
@@ -1161,16 +1320,9 @@ function normalizeSavedLocationItem(loc: any): SavedCustomerLocation {
   const knownZone = resolveKnownZoneForCoords(cleanLat, cleanLng);
   const firstSegment = cleanedFull.split(',')[0]?.replace(/\.+$/, '').trim() || '';
   const shouldPreferKnownZone = Boolean(
-    knownZone && (
-      !cleanedFull ||
-      /^(?:Maracay|Aragua|Estado Aragua|Ubicaci[oó]n guardada|Tecno Refrigeraci[oó]n\b)/i.test(firstSegment) ||
-      isObscureMicroZone(firstSegment) ||
-      /^(?:Av\.?|Avenida|Calle|C\.|Carrera|Vereda|Pasaje|Callej[oó]n|Prolongaci[oó]n|Autopista|Carretera|Transversal|Bulevar|Blvr\.?|Redoma|Esquina|Distribuidor)(?=\s|$)/i.test(firstSegment) ||
-      (firstSegment === 'Las Delicias' && knownZone.name !== 'Las Delicias') ||
-      knownZone.name === 'Urb El Castaño' ||
-      (knownZone.name === 'Base Aragua' && (firstSegment === 'Andrés Bello' || firstSegment === 'La Soledad')) ||
-      (knownZone.name === 'Calicanto' && firstSegment === 'La Esperanza')
-    )
+    knownZone &&
+    !isLandmarkName(cleanedFull) &&
+    firstSegment.toLowerCase() !== knownZone.name.trim().toLowerCase()
   );
   if (shouldPreferKnownZone && knownZone) {
     cleanedFull = knownZone.formatted_address;
@@ -1545,14 +1697,16 @@ async function buildCleanDeliveryAddressForStorage(
   }
 
   let label = resolved.displayRef;
-  if (!label && (clientFormattedAddress || clientShortAddress)) {
+  if ((!label || (clientFormattedAddress && isLandmarkName(clientFormattedAddress))) && (clientFormattedAddress || clientShortAddress)) {
     const cleanedClient = resolveCleanOrderLocation(
       clientFormattedAddress || clientShortAddress || '',
       null,
       coords[0],
       coords[1]
     );
-    label = cleanedClient.displayRef;
+    if (cleanedClient.displayRef) {
+      label = cleanedClient.displayRef;
+    }
   }
   if (!label) {
     try {
@@ -1593,6 +1747,12 @@ export async function saveCustomerDeliveryLocation(
 
   let fullAddr = cleanFormattedAddress(preResolvedFullAddress);
   let shortAddr = abbreviateAddressTerms((preResolvedShortAddress || '').trim());
+
+  const knownZone = resolveKnownZoneForCoords(cleanLat, cleanLng);
+  if (knownZone && !isLandmarkName(fullAddr)) {
+    fullAddr = knownZone.formatted_address;
+    shortAddr = knownZone.short_address;
+  }
 
   if (!fullAddr || !shortAddr) {
     const geocoded = await reverseGeocodeCoords(cleanLat, cleanLng);
@@ -11106,7 +11266,7 @@ app.get('/api/delivery-room/data', async (req: Request, res: Response) => {
       delivery_color: o.delivery_id ? colorMap.get(o.delivery_id) || null : null,
     }));
 
-    const [settings, recordsRaw] = await Promise.all([
+    const [settings, recordsRaw, flavorsRaw] = await Promise.all([
       prisma.appSettings.findUnique({
         where: { key: 'app_settings' },
         select: {
@@ -11122,12 +11282,21 @@ app.get('/api/delivery-room/data', async (req: Request, res: Response) => {
         },
       }),
       computeDashboardRecords().catch(() => null),
+      !isLite
+        ? prisma.flavor
+            .findMany({
+              select: { id: true, name: true, image: true },
+              orderBy: [{ sort_order: 'asc' }, { name: 'asc' }],
+            })
+            .catch(() => [])
+        : Promise.resolve(null),
     ]);
 
     return res.json({
       orders: ordersWithDriverInfo,
       orders_signature: ordersSignature,
       deliveryLocations,
+      flavors: Array.isArray(flavorsRaw) ? flavorsRaw : undefined,
       settings: settings || {},
       centralPoint: (settings?.central_point_lat && settings?.central_point_lng)
         ? { lat: settings.central_point_lat, lng: settings.central_point_lng }
@@ -11577,19 +11746,29 @@ async function handleZonesCheckRequest(req: Request, res: Response) {
     const shouldUpgradeClientAddress = Boolean(
       !cleanedClient ||
       isStreetOrMicroZoneLabel(cleanedClient) ||
-      (cleanedClient === 'Las Delicias' && knownZoneForPin && knownZoneForPin.name !== 'Las Delicias')
+      (knownZoneForPin && !isLandmarkName(cleanedClient) && cleanedClient.toLowerCase() !== knownZoneForPin.name.toLowerCase())
     );
     if (cleanedClient && !shouldUpgradeClientAddress) {
       response.formatted_address = cleanedClient;
       response.short_address = buildShortAddressFromText(cleanedClient) || cleanedClient;
+      if (knownZoneForPin) {
+        response.matched_sector = knownZoneForPin.name;
+        response.address_source = isLandmarkName(cleanedClient) ? 'osm' : 'sector_polygon';
+      }
     } else {
       const geocoded = await reverseGeocodeCoords(lat, lng, routeDestAddress);
       if (geocoded) {
         response.formatted_address = geocoded.formatted_address;
         response.short_address = geocoded.short_address;
+        response.address_source = geocoded.source || (knownZoneForPin ? 'sector_polygon' : 'osm');
+        if (geocoded.matched_sector || knownZoneForPin?.name) {
+          response.matched_sector = geocoded.matched_sector || knownZoneForPin?.name;
+        }
       } else if (knownZoneForPin) {
         response.formatted_address = knownZoneForPin.formatted_address;
         response.short_address = knownZoneForPin.short_address;
+        response.address_source = 'sector_polygon';
+        response.matched_sector = knownZoneForPin.name;
       } else if (cleanedClient) {
         response.formatted_address = cleanedClient;
         response.short_address = buildShortAddressFromText(cleanedClient) || cleanedClient;
@@ -11782,6 +11961,183 @@ async function handleZonesSearchPlacesRequest(req: Request, res: Response) {
 app.get('/api/zones/search-places', requireRoles('admin', 'vendedor', 'operador'), handleZonesSearchPlacesRequest);
 app.post('/api/zones/search-places', requireRoles('admin', 'vendedor', 'operador'), handleZonesSearchPlacesRequest);
 app.get('/api/public/zones/search-places', handleZonesSearchPlacesRequest);
+
+// ── ADDRESS SECTORS (SECTORES / URBANIZACIONES PARA DIRECCIONES) ──
+
+app.get('/api/address-sectors', requireRoles('admin', 'vendedor'), async (_req: Request, res: Response) => {
+  try {
+    res.json(getAddressSectors());
+  } catch (err: any) {
+    console.error('Error getting address sectors:', err);
+    res.status(500).json({ detail: 'Error al obtener sectores de direcciones' });
+  }
+});
+
+app.post('/api/address-sectors', requireRoles('admin'), async (req: Request, res: Response) => {
+  try {
+    const { name, city, tier, color, polygon, is_active, priority } = req.body || {};
+    const trimmedName = String(name || '').trim();
+    if (!trimmedName) {
+      res.status(400).json({ detail: 'El nombre del sector o urbanización es obligatorio' });
+      return;
+    }
+    if (!Array.isArray(polygon) || polygon.length < 3) {
+      res.status(400).json({ detail: 'El polígono requiere al menos 3 puntos' });
+      return;
+    }
+    const cleanTier: AddressSector['tier'] =
+      tier === 'ciudad' || tier === 'sector' || tier === 'urbanizacion' ? tier : 'urbanizacion';
+    const newSector: AddressSector = {
+      id: `sector-${uuidv4().slice(0, 8)}`,
+      name: trimmedName,
+      city: String(city || 'Maracay').trim() || 'Maracay',
+      tier: cleanTier,
+      color: String(color || '#501122'),
+      polygon: polygon.map((pt: any) => [
+        Math.round(Number(pt[0]) * 1e6) / 1e6,
+        Math.round(Number(pt[1]) * 1e6) / 1e6,
+      ]),
+      is_active: is_active !== false,
+      is_custom: true,
+      priority:
+        priority != null && !isNaN(Number(priority))
+          ? Number(priority)
+          : cleanTier === 'urbanizacion'
+            ? 30
+            : cleanTier === 'sector'
+              ? 20
+              : 10,
+    };
+    const updated = await savePersistedAddressSectors([...getAddressSectors(), newSector]);
+    const saved = updated.find((s) => s.id === newSector.id) || newSector;
+    res.json(saved);
+  } catch (err: any) {
+    console.error('Error creating address sector:', err);
+    res.status(500).json({ detail: 'Error al crear sector de dirección' });
+  }
+});
+
+app.put('/api/address-sectors/:sector_id', requireRoles('admin'), async (req: Request, res: Response) => {
+  try {
+    const { sector_id } = req.params;
+    const current = getAddressSectors();
+    const idx = current.findIndex((s) => s.id === sector_id);
+    if (idx === -1) {
+      res.status(404).json({ detail: 'Sector no encontrado' });
+      return;
+    }
+    const existing = current[idx];
+    const { name, city, tier, color, polygon, is_active, priority } = req.body || {};
+    if (polygon !== undefined && (!Array.isArray(polygon) || polygon.length < 3)) {
+      res.status(400).json({ detail: 'El polígono requiere al menos 3 puntos' });
+      return;
+    }
+    const nextTier: AddressSector['tier'] =
+      tier === 'ciudad' || tier === 'sector' || tier === 'urbanizacion' ? tier : existing.tier;
+    const nextSector: AddressSector = {
+      ...existing,
+      ...(name !== undefined && { name: String(name).trim() || existing.name }),
+      ...(city !== undefined && { city: String(city).trim() || 'Maracay' }),
+      tier: nextTier,
+      ...(color !== undefined && { color: String(color || existing.color) }),
+      ...(polygon !== undefined && {
+        polygon: polygon.map((pt: any) => [
+          Math.round(Number(pt[0]) * 1e6) / 1e6,
+          Math.round(Number(pt[1]) * 1e6) / 1e6,
+        ]),
+      }),
+      ...(is_active !== undefined && { is_active: Boolean(is_active) }),
+      ...(priority !== undefined && !isNaN(Number(priority)) && { priority: Number(priority) }),
+      is_custom: true,
+    };
+    const nextList = [...current];
+    nextList[idx] = nextSector;
+    const updated = await savePersistedAddressSectors(nextList);
+    const saved = updated.find((s) => s.id === sector_id) || nextSector;
+    res.json(saved);
+  } catch (err: any) {
+    console.error('Error updating address sector:', err);
+    res.status(500).json({ detail: 'Error al actualizar sector de dirección' });
+  }
+});
+
+app.delete('/api/address-sectors/:sector_id', requireRoles('admin'), async (req: Request, res: Response) => {
+  try {
+    const { sector_id } = req.params;
+    const current = getAddressSectors();
+    if (!current.some((s) => s.id === sector_id)) {
+      res.status(404).json({ detail: 'Sector no encontrado' });
+      return;
+    }
+    await savePersistedAddressSectors(current.filter((s) => s.id !== sector_id));
+    res.json({ message: 'Sector eliminado' });
+  } catch (err: any) {
+    console.error('Error deleting address sector:', err);
+    res.status(500).json({ detail: 'Error al eliminar sector' });
+  }
+});
+
+app.post('/api/address-sectors/test', requireRoles('admin', 'vendedor'), async (req: Request, res: Response) => {
+  try {
+    const lat = Number(req.body?.lat);
+    const lng = Number(req.body?.lng);
+    if (!isFinite(lat) || !isFinite(lng)) {
+      res.status(400).json({ detail: 'Coordenadas inválidas' });
+      return;
+    }
+    const matchedSector = resolveKnownZoneForCoords(lat, lng);
+    const geocoded = await reverseGeocodeCoords(lat, lng);
+    res.json({
+      lat,
+      lng,
+      formatted_address: geocoded?.formatted_address || matchedSector?.name || 'Sin dirección detectada',
+      short_address: geocoded?.short_address || matchedSector?.name || '',
+      matched_sector: matchedSector
+        ? { id: matchedSector.id, name: matchedSector.name, city: matchedSector.city, tier: matchedSector.tier }
+        : null,
+      source: geocoded?.source || (matchedSector ? 'sector_polygon' : 'osm'),
+    });
+  } catch (err: any) {
+    console.error('Error testing address sector:', err);
+    res.status(500).json({ detail: 'Error al probar ubicación' });
+  }
+});
+
+app.post('/api/address-sectors/reapply-orders', requireRoles('admin'), async (_req: Request, res: Response) => {
+  try {
+    const result = await reapplyAddressSectorsToOrdersAndCustomers(600);
+    res.json({
+      ok: true,
+      updated_orders: result.updatedOrders,
+      updated_customers: result.updatedCustomers,
+    });
+  } catch (err: any) {
+    console.error('Error reapplying address sectors:', err);
+    res.status(500).json({ detail: 'Error al actualizar pedidos existentes' });
+  }
+});
+
+app.post('/api/address-sectors/clear-defaults', requireRoles('admin'), async (_req: Request, res: Response) => {
+  try {
+    const customOnly = getAddressSectors().filter((s) => Boolean(s.is_custom));
+    const saved = await savePersistedAddressSectors(customOnly);
+    res.json(saved);
+  } catch (err: any) {
+    console.error('Error clearing default address sectors:', err);
+    res.status(500).json({ detail: 'Error al limpiar sectores automáticos' });
+  }
+});
+
+app.post('/api/address-sectors/reset-defaults', requireRoles('admin'), async (_req: Request, res: Response) => {
+  try {
+    const defaults = getDefaultAddressSectors();
+    const saved = await savePersistedAddressSectors(defaults);
+    res.json(saved);
+  } catch (err: any) {
+    console.error('Error resetting address sectors:', err);
+    res.status(500).json({ detail: 'Error al restablecer sectores' });
+  }
+});
 
 // ── 9. NOTIFICATIONS & PUSH ──
 
@@ -13914,6 +14270,12 @@ async function startServer() {
         await ensureAllCustomersHaveNumbers();
       } catch (err) {
         console.error('Error ensuring customer numbers:', err);
+      }
+
+      try {
+        await initAddressSectorsStore();
+      } catch (err) {
+        console.error('Error initializing address sectors store:', err);
       }
 
       try {

@@ -422,7 +422,15 @@ export async function fetchRoadRouteCoordinates(
 }
 
 // In-memory LRU cache for Reverse Geocoding so we never query twice for the same ~11m coordinate cell
-const reverseGeocodeCache = new Map<string, { formatted_address: string; short_address: string }>();
+const reverseGeocodeCache = new Map<
+  string,
+  {
+    formatted_address: string;
+    short_address: string;
+    source?: 'sector_polygon' | 'osm' | 'fallback';
+    matched_sector?: string;
+  }
+>();
 const MAX_GEOCODE_CACHE_SIZE = 600;
 
 const CITY_PATTERNS = /^(Maracay|Turmero|Cagua|El Lim[oó]n|Ca[nñ]a de Az[uú]car|Santa Rita|La Morita|Palo Negro|Santa Cruz|Santa Cruz de Aragua|La Victoria|San Mateo|Villa de Cura|Mariara|San Joaqu[ií]n|Guacara|Valencia|Naguanagua|San Diego|Caracas|Los Teques|Charallave|La Encrucijada|Ocumare de la Costa|Colonia Tovar|Choron[ií]|Municipio\s+.+)$/i;
@@ -431,7 +439,9 @@ const STREET_PATTERNS = /^(?:Av\.?|Avenida|Calle|C\.|Carrera|Vereda|Pasaje|Calle
 
 const KNOWN_PARISH_TOWNS = /^(El Lim[oó]n|Santa Rita|Ca[nñ]a de Az[uú]car|Las Delicias|Turmero|Cagua|Palo Negro|Santa Cruz|Santa Cruz de Aragua|La Victoria|San Mateo|Villa de Cura|Mariara|San Joaqu[ií]n|Guacara|Choron[ií]|Ocumare de la Costa)$/i;
 
-const WELL_KNOWN_ZONES_REGEX = /^(Terminal(?:\s+Central)?\s+de\s+Maracay|Base Aragua|Calicanto|(?:Urb\.?\s+)?El Casta[nñ]o|La Soledad|San Isidro|La Floresta|El Bosque|Los Olivos|Andr[eé]s Bello|(?:Urb\.?\s+)?Andr[eé]s Bello|San Jacinto|La Placera|Las Delicias|El Toro|Cantarrana|La Arboleda|La Esperanza|La Democracia|La Cooperativa|(?:Urb\.?\s+)?Los Naranjos|La Barraca|San Agust[ií]n|(?:Urb\.?\s+)?El Centro|Centro de Maracay|Fundaci[oó]n Mendoza|Las Acacias|Los Samanes|Campo Alegre|La Romana|23 de Enero|La Coromoto|San Vicente|Brisas del Lago|(?:Urb\.?\s+)?Madre Mar[ií]a(?:\s+de San Jos[eé])?|(?:Urb\.?\s+)?La Mulera|(?:Urb\.?\s+)?Berm[uú]dez|(?:Urb\.?\s+)?San Miguel|Mata Redonda|(?:Urb\.?\s+)?Araguama Country|Paraparal|Monta[nñ]a Fresca|Guasimal|Pi[nñ]onal|Santa Rosa|El Hip[oó]dromo|La Pedrera|El Lim[oó]n|Mata Seca|La Candelaria|Ca[nñ]a de Az[uú]car|Base Sucre|(?:Urb\.?\s+)?Antonio Jos[eé] de Sucre|Santa Rita|La Morita|El M[aá]caro|La Encrucijada|Los Hornos|Corinsa|Turmero|Cagua|Palo Negro|Santa Cruz|Parque Aragua)$/i;
+const PARISH_ADMIN_REGEX = /^(?:(?:Parroquia|Municipio)\s+.+|Madre\s+Mar[ií]a\s+de\s+San\s+Jos[eé]|Joaqu[ií]n\s+Crespo|Jos[eé]\s+Casanova\s+Godoy|Pedro\s+Jos[eé]\s+Ovalles|Andr[eé]s\s+Eloy\s+Blanco|Los\s+Tacariguas|Alfredo\s+Pacheco\s+Miranda)$/i;
+
+const WELL_KNOWN_ZONES_REGEX = /^(Terminal(?:\s+Central)?\s+de\s+Maracay|Base Aragua|Calicanto|(?:Urb\.?\s+)?El Casta[nñ]o|La Soledad|San Isidro|La Floresta|El Bosque|Los Olivos|Andr[eé]s Bello|(?:Urb\.?\s+)?Andr[eé]s Bello|San Jacinto|La Placera|Las Delicias|El Toro|Cantarrana|La Arboleda|La Esperanza|La Democracia|La Cooperativa|(?:Urb\.?\s+)?Los Naranjos|La Barraca|San Agust[ií]n|(?:Urb\.?\s+)?El Centro|Centro de Maracay|Fundaci[oó]n Mendoza|Las Acacias|Los Samanes|Campo Alegre|La Romana|23 de Enero|La Coromoto|San Vicente|Brisas del Lago|(?:Urb\.?\s+)?Madre Mar[ií]a|(?:Urb\.?\s+)?La Mulera|(?:Urb\.?\s+)?Berm[uú]dez|(?:Urb\.?\s+)?San Miguel|Mata Redonda|(?:Urb\.?\s+)?Araguama Country|Paraparal|Monta[nñ]a Fresca|Guasimal|Pi[nñ]onal|Santa Rosa|El Hip[oó]dromo|La Pedrera|El Lim[oó]n|Mata Seca|La Candelaria|Ca[nñ]a de Az[uú]car|Base Sucre|(?:Urb\.?\s+)?Antonio Jos[eé] de Sucre|Santa Rita|La Morita|El M[aá]caro|La Encrucijada|Los Hornos|Corinsa|Turmero|Cagua|Palo Negro|Santa Cruz|Parque Aragua)$/i;
 
 const LANDMARK_PATTERNS = /^(?:Terminal\b|C\.?C\.?(?=\s|$)|Centro Comercial\b|Hospital\b|Cl[ií]nica\b|Universidad\b|Aeropuerto\b|Hotel\b|Estadio\b|Cuartel\b|Ambulatorio\b|Polideportivo\b|Maestranza\b|Obelisco\b|Hyper\s*Jumbo\b|Unicentro\b|Las\s+Am[eé]ricas\b)/i;
 
@@ -439,7 +449,20 @@ const REDUNDANT_LOCAL_PATTERNS = /^(?:Maracay|Aragua|Estado\s+Aragua)$/i;
 
 const OBSCURE_MICRO_ZONE_REGEX = /^(?:Barrio|Sector|Parcelamiento|Callej[oó]n|Vereda|Pasaje|Conjunto(?:\s+Residencial(?:\s+y\s+Comercial)?)?|Residencias|Res\.?|Condominio|Edificio|Bloque|Manzana|Poligonal|Antiguo|Etapa|Zona Industrial|R[ií]o|Quebrada|Ca[nñ]o)(?=\s|$)|\b(?:C\.?\s*A\.?|S\.?\s*A\.?|S\.?\s*R\.?\s*L\.?)$/i;
 
-interface KnownAraguaZone {
+export interface AddressSector {
+  id: string;
+  name: string;
+  city: string;
+  tier: 'urbanizacion' | 'sector' | 'ciudad';
+  color: string;
+  polygon: number[][];
+  is_active: boolean;
+  priority: number;
+  is_custom?: boolean;
+}
+
+interface KnownAraguaZoneSeed {
+  id: string;
   name: string;
   city: string;
   lat: number;
@@ -447,11 +470,24 @@ interface KnownAraguaZone {
   radiusKm: number;
   tier: 'urbanizacion' | 'sector' | 'ciudad';
   box?: { minLat: number; maxLat: number; minLng: number; maxLng: number };
+  polygon?: number[][];
 }
 
-const KNOWN_ARAGUA_ZONES: KnownAraguaZone[] = [
+const SECTOR_PALETTE = [
+  '#501122',
+  '#15803d',
+  '#1d4ed8',
+  '#7c3aed',
+  '#d97706',
+  '#e11d48',
+  '#0f766e',
+  '#0284c7',
+];
+
+const KNOWN_ARAGUA_ZONES_SEED: KnownAraguaZoneSeed[] = [
   // Puntos emblemáticos y urbanizaciones muy reconocidas
   {
+    id: 'sector-urb-el-castano',
     name: 'Urb El Castaño',
     city: 'Maracay',
     lat: 10.3145,
@@ -460,63 +496,210 @@ const KNOWN_ARAGUA_ZONES: KnownAraguaZone[] = [
     tier: 'urbanizacion',
     box: { minLat: 10.2885, maxLat: 10.3420, minLng: -67.5730, maxLng: -67.5400 },
   },
-  { name: 'Terminal de Maracay', city: 'Maracay', lat: 10.2434, lng: -67.5898, radiusKm: 0.24, tier: 'urbanizacion' },
-  { name: 'Parque Aragua', city: 'Maracay', lat: 10.2535, lng: -67.5835, radiusKm: 0.44, tier: 'urbanizacion' },
-  { name: 'Base Aragua', city: 'Maracay', lat: 10.2546, lng: -67.5890, radiusKm: 0.65, tier: 'urbanizacion' },
-  { name: 'Los Olivos', city: 'Maracay', lat: 10.2592, lng: -67.5848, radiusKm: 0.42, tier: 'urbanizacion' },
-  { name: 'Calicanto', city: 'Maracay', lat: 10.2563, lng: -67.5992, radiusKm: 0.72, tier: 'urbanizacion' },
-  { name: 'San Isidro', city: 'Maracay', lat: 10.2569, lng: -67.5946, radiusKm: 0.44, tier: 'urbanizacion' },
-  { name: 'El Bosque', city: 'Maracay', lat: 10.2588, lng: -67.5891, radiusKm: 0.42, tier: 'urbanizacion' },
-  { name: 'La Soledad', city: 'Maracay', lat: 10.2625, lng: -67.5914, radiusKm: 0.65, tier: 'urbanizacion' },
-  { name: 'La Arboleda', city: 'Maracay', lat: 10.2683, lng: -67.5919, radiusKm: 0.55, tier: 'urbanizacion' },
-  { name: 'La Floresta', city: 'Maracay', lat: 10.2707, lng: -67.5878, radiusKm: 0.65, tier: 'urbanizacion' },
-  { name: 'Andrés Bello', city: 'Maracay', lat: 10.2655, lng: -67.5820, radiusKm: 0.68, tier: 'urbanizacion' },
-  { name: 'Urb Los Naranjos', city: 'Maracay', lat: 10.2672, lng: -67.5744, radiusKm: 0.62, tier: 'urbanizacion' },
-  { name: 'Cantarrana', city: 'Maracay', lat: 10.2812, lng: -67.5726, radiusKm: 0.70, tier: 'urbanizacion' },
-  { name: 'El Toro', city: 'Maracay', lat: 10.2885, lng: -67.5668, radiusKm: 0.75, tier: 'urbanizacion' },
-  { name: 'La Esperanza', city: 'Maracay', lat: 10.2593, lng: -67.6045, radiusKm: 0.78, tier: 'urbanizacion' },
-  { name: 'La Democracia', city: 'Maracay', lat: 10.2565, lng: -67.6085, radiusKm: 0.65, tier: 'urbanizacion' },
-  { name: 'La Cooperativa', city: 'Maracay', lat: 10.2627, lng: -67.5798, radiusKm: 0.80, tier: 'urbanizacion' },
-  { name: 'La Placera', city: 'Maracay', lat: 10.2430, lng: -67.5720, radiusKm: 0.68, tier: 'urbanizacion' },
-  { name: 'San Jacinto', city: 'Maracay', lat: 10.2415, lng: -67.5605, radiusKm: 1.22, tier: 'urbanizacion' },
-  { name: 'Montaña Fresca', city: 'Maracay', lat: 10.2455, lng: -67.5586, radiusKm: 0.85, tier: 'urbanizacion' },
-  { name: 'La Barraca', city: 'Maracay', lat: 10.2463, lng: -67.5821, radiusKm: 0.75, tier: 'urbanizacion' },
-  { name: 'San Agustín', city: 'Maracay', lat: 10.2457, lng: -67.5866, radiusKm: 0.60, tier: 'urbanizacion' },
-  { name: 'Centro de Maracay', city: 'Maracay', lat: 10.2485, lng: -67.5945, radiusKm: 0.85, tier: 'urbanizacion' },
-  { name: 'Urb Bermúdez', city: 'Maracay', lat: 10.2400, lng: -67.5919, radiusKm: 0.60, tier: 'urbanizacion' },
-  { name: 'Santa Rosa', city: 'Maracay', lat: 10.2415, lng: -67.6045, radiusKm: 0.85, tier: 'urbanizacion' },
-  { name: 'Urb San Miguel', city: 'Maracay', lat: 10.2371, lng: -67.6063, radiusKm: 0.70, tier: 'urbanizacion' },
-  { name: 'Campo Alegre', city: 'Maracay', lat: 10.2285, lng: -67.6055, radiusKm: 0.90, tier: 'urbanizacion' },
-  { name: 'Fundación Mendoza', city: 'Maracay', lat: 10.2334, lng: -67.5896, radiusKm: 0.75, tier: 'urbanizacion' },
-  { name: 'Las Acacias', city: 'Maracay', lat: 10.2335, lng: -67.5838, radiusKm: 0.75, tier: 'urbanizacion' },
-  { name: 'Piñonal', city: 'Maracay', lat: 10.2335, lng: -67.5735, radiusKm: 0.85, tier: 'urbanizacion' },
-  { name: 'Los Samanes', city: 'Maracay', lat: 10.2215, lng: -67.5720, radiusKm: 1.35, tier: 'urbanizacion' },
-  { name: 'Mata Redonda', city: 'Maracay', lat: 10.2185, lng: -67.5840, radiusKm: 0.95, tier: 'urbanizacion' },
-  { name: 'La Romana', city: 'Maracay', lat: 10.2543, lng: -67.6176, radiusKm: 0.85, tier: 'urbanizacion' },
-  { name: '23 de Enero', city: 'Maracay', lat: 10.2474, lng: -67.6201, radiusKm: 0.85, tier: 'urbanizacion' },
-  { name: 'La Coromoto', city: 'Maracay', lat: 10.2610, lng: -67.6223, radiusKm: 0.85, tier: 'urbanizacion' },
-  { name: 'San Vicente', city: 'Maracay', lat: 10.2395, lng: -67.6335, radiusKm: 1.85, tier: 'urbanizacion' },
-  { name: 'Brisas del Lago', city: 'Maracay', lat: 10.2246, lng: -67.6182, radiusKm: 1.15, tier: 'urbanizacion' },
-  { name: 'Urb Madre María', city: 'Maracay', lat: 10.2236, lng: -67.5964, radiusKm: 0.60, tier: 'urbanizacion' },
-  { name: 'La Mulera', city: 'Maracay', lat: 10.2226, lng: -67.5936, radiusKm: 0.60, tier: 'urbanizacion' },
-  { name: 'Urb Araguama Country', city: 'Maracay', lat: 10.2132, lng: -67.5916, radiusKm: 0.65, tier: 'urbanizacion' },
-  { name: 'Paraparal', city: 'Maracay', lat: 10.2021, lng: -67.5854, radiusKm: 1.25, tier: 'urbanizacion' },
-  { name: 'Caña de Azúcar', city: 'El Limón', lat: 10.2755, lng: -67.6305, radiusKm: 1.55, tier: 'urbanizacion' },
-  { name: 'Base Sucre', city: 'Maracay', lat: 10.2583, lng: -67.6528, radiusKm: 1.25, tier: 'urbanizacion' },
-  { name: 'La Morita', city: 'Aragua', lat: 10.2280, lng: -67.5400, radiusKm: 2.15, tier: 'urbanizacion' },
-  { name: 'Corinsa', city: 'Cagua', lat: 10.1668, lng: -67.4598, radiusKm: 1.20, tier: 'urbanizacion' },
+  { id: 'sector-terminal-maracay', name: 'Terminal de Maracay', city: 'Maracay', lat: 10.2434, lng: -67.5898, radiusKm: 0.24, tier: 'urbanizacion' },
+  { id: 'sector-parque-aragua', name: 'Parque Aragua', city: 'Maracay', lat: 10.2535, lng: -67.5835, radiusKm: 0.44, tier: 'urbanizacion' },
+  { id: 'sector-base-aragua', name: 'Base Aragua', city: 'Maracay', lat: 10.2546, lng: -67.5890, radiusKm: 0.65, tier: 'urbanizacion' },
+  { id: 'sector-los-olivos', name: 'Los Olivos', city: 'Maracay', lat: 10.2592, lng: -67.5848, radiusKm: 0.42, tier: 'urbanizacion' },
+  { id: 'sector-calicanto', name: 'Calicanto', city: 'Maracay', lat: 10.2563, lng: -67.5992, radiusKm: 0.72, tier: 'urbanizacion' },
+  { id: 'sector-san-isidro', name: 'San Isidro', city: 'Maracay', lat: 10.2569, lng: -67.5946, radiusKm: 0.44, tier: 'urbanizacion' },
+  { id: 'sector-el-bosque', name: 'El Bosque', city: 'Maracay', lat: 10.2588, lng: -67.5891, radiusKm: 0.42, tier: 'urbanizacion' },
+  { id: 'sector-la-soledad', name: 'La Soledad', city: 'Maracay', lat: 10.2625, lng: -67.5914, radiusKm: 0.65, tier: 'urbanizacion' },
+  { id: 'sector-la-arboleda', name: 'La Arboleda', city: 'Maracay', lat: 10.2683, lng: -67.5919, radiusKm: 0.55, tier: 'urbanizacion' },
+  { id: 'sector-la-floresta', name: 'La Floresta', city: 'Maracay', lat: 10.2707, lng: -67.5878, radiusKm: 0.65, tier: 'urbanizacion' },
+  { id: 'sector-andres-bello', name: 'Andrés Bello', city: 'Maracay', lat: 10.2655, lng: -67.5820, radiusKm: 0.68, tier: 'urbanizacion' },
+  { id: 'sector-urb-los-naranjos', name: 'Urb Los Naranjos', city: 'Maracay', lat: 10.2672, lng: -67.5744, radiusKm: 0.62, tier: 'urbanizacion' },
+  { id: 'sector-cantarrana', name: 'Cantarrana', city: 'Maracay', lat: 10.2812, lng: -67.5726, radiusKm: 0.70, tier: 'urbanizacion' },
+  { id: 'sector-el-toro', name: 'El Toro', city: 'Maracay', lat: 10.2885, lng: -67.5668, radiusKm: 0.75, tier: 'urbanizacion' },
+  { id: 'sector-la-esperanza', name: 'La Esperanza', city: 'Maracay', lat: 10.2593, lng: -67.6045, radiusKm: 0.78, tier: 'urbanizacion' },
+  { id: 'sector-la-democracia', name: 'La Democracia', city: 'Maracay', lat: 10.2565, lng: -67.6085, radiusKm: 0.65, tier: 'urbanizacion' },
+  { id: 'sector-la-cooperativa', name: 'La Cooperativa', city: 'Maracay', lat: 10.2627, lng: -67.5798, radiusKm: 0.80, tier: 'urbanizacion' },
+  { id: 'sector-la-placera', name: 'La Placera', city: 'Maracay', lat: 10.2430, lng: -67.5720, radiusKm: 0.68, tier: 'urbanizacion' },
+  { id: 'sector-san-jacinto', name: 'San Jacinto', city: 'Maracay', lat: 10.2415, lng: -67.5615, radiusKm: 1.05, tier: 'urbanizacion' },
+  {
+    id: 'sector-montana-fresca',
+    name: 'Montaña Fresca',
+    city: 'Maracay',
+    lat: 10.2448,
+    lng: -67.5540,
+    radiusKm: 1.20,
+    tier: 'urbanizacion',
+    polygon: [
+      [10.2532, -67.5645],
+      [10.2535, -67.5475],
+      [10.2445, -67.5435],
+      [10.2372, -67.5448],
+      [10.2368, -67.5565],
+      [10.2415, -67.5640],
+    ],
+  },
+  { id: 'sector-la-barraca', name: 'La Barraca', city: 'Maracay', lat: 10.2463, lng: -67.5821, radiusKm: 0.75, tier: 'urbanizacion' },
+  { id: 'sector-san-agustin', name: 'San Agustín', city: 'Maracay', lat: 10.2457, lng: -67.5866, radiusKm: 0.60, tier: 'urbanizacion' },
+  { id: 'sector-centro-maracay', name: 'Centro de Maracay', city: 'Maracay', lat: 10.2485, lng: -67.5945, radiusKm: 0.85, tier: 'urbanizacion' },
+  { id: 'sector-urb-bermudez', name: 'Urb Bermúdez', city: 'Maracay', lat: 10.2400, lng: -67.5919, radiusKm: 0.60, tier: 'urbanizacion' },
+  { id: 'sector-santa-rosa', name: 'Santa Rosa', city: 'Maracay', lat: 10.2415, lng: -67.6045, radiusKm: 0.85, tier: 'urbanizacion' },
+  { id: 'sector-urb-san-miguel', name: 'Urb San Miguel', city: 'Maracay', lat: 10.2371, lng: -67.6063, radiusKm: 0.70, tier: 'urbanizacion' },
+  { id: 'sector-campo-alegre', name: 'Campo Alegre', city: 'Maracay', lat: 10.2285, lng: -67.6055, radiusKm: 0.90, tier: 'urbanizacion' },
+  { id: 'sector-fundacion-mendoza', name: 'Fundación Mendoza', city: 'Maracay', lat: 10.2334, lng: -67.5896, radiusKm: 0.75, tier: 'urbanizacion' },
+  { id: 'sector-las-acacias', name: 'Las Acacias', city: 'Maracay', lat: 10.2335, lng: -67.5838, radiusKm: 0.75, tier: 'urbanizacion' },
+  { id: 'sector-pinonal', name: 'Piñonal', city: 'Maracay', lat: 10.2335, lng: -67.5735, radiusKm: 0.85, tier: 'urbanizacion' },
+  { id: 'sector-los-samanes', name: 'Los Samanes', city: 'Maracay', lat: 10.2215, lng: -67.5720, radiusKm: 1.35, tier: 'urbanizacion' },
+  { id: 'sector-mata-redonda', name: 'Mata Redonda', city: 'Maracay', lat: 10.2185, lng: -67.5840, radiusKm: 0.95, tier: 'urbanizacion' },
+  { id: 'sector-la-romana', name: 'La Romana', city: 'Maracay', lat: 10.2543, lng: -67.6176, radiusKm: 0.85, tier: 'urbanizacion' },
+  { id: 'sector-23-de-enero', name: '23 de Enero', city: 'Maracay', lat: 10.2474, lng: -67.6201, radiusKm: 0.85, tier: 'urbanizacion' },
+  { id: 'sector-la-coromoto', name: 'La Coromoto', city: 'Maracay', lat: 10.2610, lng: -67.6223, radiusKm: 0.85, tier: 'urbanizacion' },
+  { id: 'sector-san-vicente', name: 'San Vicente', city: 'Maracay', lat: 10.2395, lng: -67.6335, radiusKm: 1.85, tier: 'urbanizacion' },
+  { id: 'sector-brisas-del-lago', name: 'Brisas del Lago', city: 'Maracay', lat: 10.2246, lng: -67.6182, radiusKm: 1.15, tier: 'urbanizacion' },
+  { id: 'sector-urb-madre-maria', name: 'Urb Madre María', city: 'Maracay', lat: 10.2236, lng: -67.5964, radiusKm: 0.60, tier: 'urbanizacion' },
+  { id: 'sector-la-mulera', name: 'La Mulera', city: 'Maracay', lat: 10.2226, lng: -67.5936, radiusKm: 0.60, tier: 'urbanizacion' },
+  { id: 'sector-urb-araguama-country', name: 'Urb Araguama Country', city: 'Maracay', lat: 10.2132, lng: -67.5916, radiusKm: 0.65, tier: 'urbanizacion' },
+  { id: 'sector-paraparal', name: 'Paraparal', city: 'Maracay', lat: 10.2021, lng: -67.5854, radiusKm: 1.25, tier: 'urbanizacion' },
+  { id: 'sector-cana-de-azucar', name: 'Caña de Azúcar', city: 'El Limón', lat: 10.2755, lng: -67.6305, radiusKm: 1.55, tier: 'urbanizacion' },
+  { id: 'sector-base-sucre', name: 'Base Sucre', city: 'Maracay', lat: 10.2583, lng: -67.6528, radiusKm: 1.25, tier: 'urbanizacion' },
+  {
+    id: 'sector-la-morita',
+    name: 'La Morita',
+    city: 'Aragua',
+    lat: 10.2235,
+    lng: -67.5375,
+    radiusKm: 1.65,
+    tier: 'urbanizacion',
+    polygon: [
+      [10.2355, -67.5515],
+      [10.2355, -67.5235],
+      [10.2130, -67.5210],
+      [10.2105, -67.5390],
+      [10.2175, -67.5540],
+    ],
+  },
+  { id: 'sector-corinsa', name: 'Corinsa', city: 'Cagua', lat: 10.1668, lng: -67.4598, radiusKm: 1.20, tier: 'urbanizacion' },
 
   // Corredores / sectores amplios
-  { name: 'Las Delicias', city: 'Maracay', lat: 10.2880, lng: -67.5715, radiusKm: 1.85, tier: 'sector' },
+  { id: 'sector-las-delicias', name: 'Las Delicias', city: 'Maracay', lat: 10.2880, lng: -67.5715, radiusKm: 1.85, tier: 'sector' },
 
   // Ciudades / localidades satélite del área metropolitana
-  { name: 'El Limón', city: 'Aragua', lat: 10.2960, lng: -67.6340, radiusKm: 2.60, tier: 'ciudad' },
-  { name: 'Santa Rita', city: 'Aragua', lat: 10.2070, lng: -67.5560, radiusKm: 2.50, tier: 'ciudad' },
-  { name: 'Palo Negro', city: 'Aragua', lat: 10.1630, lng: -67.5534, radiusKm: 2.60, tier: 'ciudad' },
-  { name: 'Turmero', city: 'Aragua', lat: 10.2217, lng: -67.4866, radiusKm: 2.80, tier: 'ciudad' },
-  { name: 'Cagua', city: 'Aragua', lat: 10.1797, lng: -67.4607, radiusKm: 2.80, tier: 'ciudad' },
-  { name: 'Santa Cruz', city: 'Aragua', lat: 10.1790, lng: -67.5115, radiusKm: 2.10, tier: 'ciudad' },
+  { id: 'sector-el-limon', name: 'El Limón', city: 'Aragua', lat: 10.2960, lng: -67.6340, radiusKm: 2.60, tier: 'ciudad' },
+  { id: 'sector-santa-rita', name: 'Santa Rita', city: 'Aragua', lat: 10.2070, lng: -67.5560, radiusKm: 2.50, tier: 'ciudad' },
+  { id: 'sector-palo-negro', name: 'Palo Negro', city: 'Aragua', lat: 10.1630, lng: -67.5534, radiusKm: 2.60, tier: 'ciudad' },
+  { id: 'sector-turmero', name: 'Turmero', city: 'Aragua', lat: 10.2217, lng: -67.4866, radiusKm: 2.80, tier: 'ciudad' },
+  { id: 'sector-cagua', name: 'Cagua', city: 'Aragua', lat: 10.1797, lng: -67.4607, radiusKm: 2.80, tier: 'ciudad' },
+  { id: 'sector-santa-cruz', name: 'Santa Cruz', city: 'Aragua', lat: 10.1790, lng: -67.5115, radiusKm: 2.10, tier: 'ciudad' },
 ];
+
+function circleToPolygon(lat: number, lng: number, radiusKm: number, sides: number = 8): number[][] {
+  const pts: number[][] = [];
+  const degPerKmLat = 1 / 111.32;
+  const degPerKmLng = 1 / (111.32 * Math.cos((lat * Math.PI) / 180));
+  for (let i = 0; i < sides; i++) {
+    const angle = (2 * Math.PI * i) / sides;
+    const pLat = Math.round((lat + Math.sin(angle) * radiusKm * degPerKmLat) * 1e6) / 1e6;
+    const pLng = Math.round((lng + Math.cos(angle) * radiusKm * degPerKmLng) * 1e6) / 1e6;
+    pts.push([pLat, pLng]);
+  }
+  return pts;
+}
+
+function boxToPolygon(box: { minLat: number; maxLat: number; minLng: number; maxLng: number }): number[][] {
+  return [
+    [box.maxLat, box.minLng],
+    [box.maxLat, box.maxLng],
+    [box.minLat, box.maxLng],
+    [box.minLat, box.minLng],
+  ];
+}
+
+function defaultPriorityForTier(tier: AddressSector['tier']): number {
+  if (tier === 'urbanizacion') return 30;
+  if (tier === 'sector') return 20;
+  return 10;
+}
+
+const SEED_SECTOR_IDS = new Set(KNOWN_ARAGUA_ZONES_SEED.map((z) => z.id));
+
+export function getDefaultAddressSectors(): AddressSector[] {
+  return KNOWN_ARAGUA_ZONES_SEED.map((z, idx) => {
+    const polygon = z.polygon
+      ? z.polygon.map(([la, ln]) => [Number(la), Number(ln)])
+      : z.box
+        ? boxToPolygon(z.box)
+        : circleToPolygon(z.lat, z.lng, z.radiusKm, 8);
+    return {
+      id: z.id,
+      name: z.name,
+      city: z.city,
+      tier: z.tier,
+      color: SECTOR_PALETTE[idx % SECTOR_PALETTE.length],
+      polygon,
+      is_active: true,
+      priority: defaultPriorityForTier(z.tier),
+      is_custom: false,
+    };
+  });
+}
+
+let activeAddressSectors: AddressSector[] = getDefaultAddressSectors();
+
+export function getAddressSectors(): AddressSector[] {
+  return activeAddressSectors;
+}
+
+export function setAddressSectors(sectors: AddressSector[]): AddressSector[] {
+  if (!Array.isArray(sectors)) return activeAddressSectors;
+  const cleaned: AddressSector[] = [];
+  for (const s of sectors) {
+    if (!s || typeof s !== 'object') continue;
+    const name = String(s.name || '').trim();
+    const polygon = Array.isArray(s.polygon)
+      ? s.polygon
+          .filter((pt) => Array.isArray(pt) && pt.length >= 2 && isValidLatLng(Number(pt[0]), Number(pt[1])))
+          .map((pt) => [Math.round(Number(pt[0]) * 1e6) / 1e6, Math.round(Number(pt[1]) * 1e6) / 1e6])
+      : [];
+    if (!name || polygon.length < 3) continue;
+    const tier: AddressSector['tier'] =
+      s.tier === 'ciudad' || s.tier === 'sector' || s.tier === 'urbanizacion' ? s.tier : 'urbanizacion';
+    const sectorId = String(s.id || `sector-${cleaned.length + 1}`);
+    const isCustom =
+      typeof s.is_custom === 'boolean' ? s.is_custom : !SEED_SECTOR_IDS.has(sectorId);
+    cleaned.push({
+      id: sectorId,
+      name,
+      city: String(s.city || 'Maracay').trim() || 'Maracay',
+      tier,
+      color: String(s.color || '#501122'),
+      polygon,
+      is_active: s.is_active !== false,
+      priority: s.priority != null && !isNaN(Number(s.priority)) ? Number(s.priority) : defaultPriorityForTier(tier),
+      is_custom: isCustom,
+    });
+  }
+  activeAddressSectors = cleaned;
+  reverseGeocodeCache.clear();
+  placeSearchCache.clear();
+  return activeAddressSectors;
+}
+
+function polygonAreaApprox(polygon: number[][]): number {
+  const n = polygon.length;
+  if (n < 3) return Infinity;
+  let area = 0;
+  for (let i = 0; i < n; i++) {
+    const [x1, y1] = polygon[i];
+    const [x2, y2] = polygon[(i + 1) % n];
+    area += x1 * y2 - x2 * y1;
+  }
+  return Math.abs(area) / 2;
+}
+
+function polygonCentroid(polygon: number[][]): [number, number] {
+  const n = polygon.length;
+  if (n === 0) return [0, 0];
+  let latSum = 0;
+  let lngSum = 0;
+  for (const [lat, lng] of polygon) {
+    latSum += lat;
+    lngSum += lng;
+  }
+  return [latSum / n, lngSum / n];
+}
 
 function quickKmBetween(lat1: number, lng1: number, lat2: number, lng2: number): number {
   const dLat = (lat2 - lat1) * 111.32;
@@ -554,6 +737,9 @@ export function normalizeKnownZoneLabel(name?: string | null): string {
   if (!name || typeof name !== 'string') return '';
   const cleaned = abbreviateAddressTerms(name.trim().replace(/\.+$/, ''));
   if (!cleaned) return '';
+  if (PARISH_ADMIN_REGEX.test(cleaned)) {
+    return '';
+  }
   if (/^Terminal(?:\s+Central)?\s+de\s+Maracay$/i.test(cleaned)) {
     return 'Terminal de Maracay';
   }
@@ -584,7 +770,7 @@ export function normalizeKnownZoneLabel(name?: string | null): string {
   if (/^(?:Barrio\s+)?Santa\s+Rosa$/i.test(cleaned)) {
     return 'Santa Rosa';
   }
-  if (/^(?:Urb\s+)?Madre\s+Mar[ií]a(?:\s+de\s+San\s+Jos[eé])?$/i.test(cleaned)) {
+  if (/^(?:Urb\s+)?Madre\s+Mar[ií]a$/i.test(cleaned)) {
     return 'Urb Madre María';
   }
   if (/^(?:Urb\s+)?Andr[eé]s\s+Bello$/i.test(cleaned)) {
@@ -605,60 +791,66 @@ export function normalizeKnownZoneLabel(name?: string | null): string {
   if (/^(?:C\.?\s*C\.?|Centro\s+Comercial)\s+Parque\s+Aragua$/i.test(cleaned)) {
     return 'Parque Aragua';
   }
+  const stripPrefixMatch = cleaned.match(/^(?:Urb|Barrio|Sector)\s+(.+)$/i);
+  if (stripPrefixMatch) {
+    const inner = stripPrefixMatch[1].trim();
+    if (
+      WELL_KNOWN_ZONES_REGEX.test(inner) &&
+      !/^(?:El\s+Casta[nñ]o|Los\s+Naranjos|Berm[uú]dez|San\s+Miguel|Madre\s+Mar[ií]a|Araguama\s+Country|El\s+Centro|Antonio\s+Jos[eé]\s+de\s+Sucre)$/i.test(
+        inner
+      )
+    ) {
+      return normalizeKnownZoneLabel(inner);
+    }
+  }
   return cleaned;
 }
 
 export function resolveKnownZoneForCoords(
   lat?: number | null,
-  lng?: number | null
-): { name: string; city: string; formatted_address: string; short_address: string } | null {
+  lng?: number | null,
+  options?: { customOnly?: boolean }
+): { id: string; name: string; city: string; tier: AddressSector['tier']; is_custom: boolean; formatted_address: string; short_address: string } | null {
   if (lat == null || lng == null || !isValidLatLng(Number(lat), Number(lng))) return null;
   const nLat = Number(lat);
   const nLng = Number(lng);
+  const customOnly = Boolean(options?.customOnly);
 
-  // First check explicit polygon/bounding boxes (e.g. Urb El Castaño valley)
-  for (const z of KNOWN_ARAGUA_ZONES) {
-    if (z.box) {
-      if (
-        nLat >= z.box.minLat &&
-        nLat <= z.box.maxLat &&
-        nLng >= z.box.minLng &&
-        nLng <= z.box.maxLng
-      ) {
-        return {
-          name: z.name,
-          city: z.city,
-          formatted_address: z.name,
-          short_address: z.name,
-        };
-      }
+  const matches: Array<{ sector: AddressSector; area: number; distKm: number }> = [];
+  for (const s of activeAddressSectors) {
+    if (!s || s.is_active === false || !Array.isArray(s.polygon) || s.polygon.length < 3) continue;
+    if (customOnly && !s.is_custom) continue;
+    if (pointInPolygon(nLat, nLng, s.polygon)) {
+      const [cLat, cLng] = polygonCentroid(s.polygon);
+      matches.push({
+        sector: s,
+        area: polygonAreaApprox(s.polygon),
+        distKm: quickKmBetween(nLat, nLng, cLat, cLng),
+      });
     }
   }
 
-  let best: { zone: KnownAraguaZone; score: number } | null = null;
-  const tierWeight: Record<KnownAraguaZone['tier'], number> = {
-    urbanizacion: 1.0,
-    sector: 1.15,
-    ciudad: 1.3,
-  };
+  if (matches.length === 0) return null;
 
-  for (const z of KNOWN_ARAGUA_ZONES) {
-    const d = quickKmBetween(nLat, nLng, z.lat, z.lng);
-    if (d <= z.radiusKm) {
-      const score = (d / z.radiusKm) * tierWeight[z.tier];
-      if (!best || score < best.score) {
-        best = { zone: z, score };
-      }
-    }
-  }
+  matches.sort((a, b) => {
+    const customDiff = (b.sector.is_custom ? 1 : 0) - (a.sector.is_custom ? 1 : 0);
+    if (customDiff !== 0) return customDiff;
+    const pDiff = (b.sector.priority || 0) - (a.sector.priority || 0);
+    if (pDiff !== 0) return pDiff;
+    const areaDiff = a.area - b.area;
+    if (Math.abs(areaDiff) > 1e-10) return areaDiff;
+    return a.distKm - b.distKm;
+  });
 
-  if (!best) return null;
-  const z = best.zone;
+  const winner = matches[0].sector;
   return {
-    name: z.name,
-    city: z.city,
-    formatted_address: z.name,
-    short_address: z.name,
+    id: winner.id,
+    name: winner.name,
+    city: winner.city,
+    tier: winner.tier,
+    is_custom: Boolean(winner.is_custom),
+    formatted_address: winner.name,
+    short_address: winner.name,
   };
 }
 
@@ -708,7 +900,8 @@ export function cleanFormattedAddress(raw?: string | null): string {
         p &&
         !/^[2-9CFGHJMPQRVWX]{4}(?:\+|\s+)[2-9CFGHJMPQRVWX]{2,3}$/i.test(p) &&
         !/^[A-Z0-9]{4,8}\+[A-Z0-9]{2,5}\b/i.test(p) &&
-        !/^(Unnamed Road|Carretera sin nombre|Venezuela|Parroquia\s+.+|Municipio\s+.+)$/i.test(p)
+        !/^(Unnamed Road|Carretera sin nombre|Venezuela|Parroquia\s+.+|Municipio\s+.+)$/i.test(p) &&
+        !PARISH_ADMIN_REGEX.test(p)
     );
 
   const deduped: string[] = [];
@@ -889,16 +1082,8 @@ export function resolveCleanOrderLocation(
   if (cleanedText && LANDMARK_PATTERNS.test(cleanedText)) {
     // Explicit landmarks like "Terminal de Maracay", "CC Las Américas", "CC Global", "Hospital Central de Maracay" win
     chosenLabel = cleanedText;
-  } else if (
-    cleanedText &&
-    WELL_KNOWN_ZONES_REGEX.test(cleanedText) &&
-    knownZone?.name !== 'Urb El Castaño' &&
-    !(cleanedText === 'Las Delicias' && knownZone && knownZone.name !== 'Las Delicias') &&
-    !(cleanedText === 'Base Libertador' && knownZone)
-  ) {
-    chosenLabel = normalizeKnownZoneLabel(cleanedText);
   } else if (knownZone) {
-    // Coordinates fall inside a recognized zone: prefer clean zone name over streets, plus-codes, obscure micro-barrios, or random shops
+    // Coordinates fall inside an active sector polygon: drawn sector polygon ALWAYS beats stale/mismatched labels
     chosenLabel = knownZone.name;
   } else if (cleanedText && !/^Maracay$/i.test(cleanedText)) {
     chosenLabel = cleanedText;
@@ -941,7 +1126,12 @@ export async function reverseGeocodeCoords(
   lat: number,
   lng: number,
   fallbackRouteAddress?: string | null
-): Promise<{ formatted_address: string; short_address: string } | null> {
+): Promise<{
+  formatted_address: string;
+  short_address: string;
+  source?: 'sector_polygon' | 'osm' | 'fallback';
+  matched_sector?: string;
+} | null> {
   if (!isValidLatLng(Number(lat), Number(lng))) return null;
   const nLat = Number(lat);
   const nLng = Number(lng);
@@ -954,12 +1144,19 @@ export async function reverseGeocodeCoords(
 
   const knownLocalZone = resolveKnownZoneForCoords(nLat, nLng);
 
-  const storeAndReturn = (formatted: string, shortAddr?: string) => {
+  const storeAndReturn = (
+    formatted: string,
+    shortAddr?: string,
+    source: 'sector_polygon' | 'osm' | 'fallback' = 'osm',
+    matchedSector?: string
+  ) => {
     const cleanFmt = formatted.replace(/\.+$/, '').trim();
     const cleanShort = (shortAddr || buildShortAddressFromText(cleanFmt)).replace(/\.+$/, '').trim();
     const resultObj = {
       formatted_address: cleanFmt,
       short_address: cleanShort || cleanFmt,
+      source,
+      ...(matchedSector ? { matched_sector: matchedSector } : {}),
     };
     if (reverseGeocodeCache.size >= MAX_GEOCODE_CACHE_SIZE) {
       const firstKey = reverseGeocodeCache.keys().next().value;
@@ -984,7 +1181,12 @@ export async function reverseGeocodeCoords(
   }) => {
     const cleanPremise = normalizeKnownZoneLabel(abbreviateAddressTerms((params.premise || '').trim()));
     if (cleanPremise && LANDMARK_PATTERNS.test(cleanPremise)) {
-      return storeAndReturn(cleanPremise, cleanPremise);
+      return storeAndReturn(cleanPremise, cleanPremise, 'osm', knownLocalZone?.name);
+    }
+
+    // Si el punto cae dentro de un sector/urbanización poligonal configurado, ese sector tiene prioridad directa
+    if (knownLocalZone) {
+      return storeAndReturn(knownLocalZone.formatted_address, knownLocalZone.short_address, 'sector_polygon', knownLocalZone.name);
     }
 
     const rawParishClean = abbreviateAddressTerms(
@@ -999,7 +1201,7 @@ export async function reverseGeocodeCoords(
       !isAdminParishOrCounty
         ? strippedCity
         : (KNOWN_PARISH_TOWNS.test(strippedCity) && !/^Las Delicias$/i.test(strippedCity) ? strippedCity : '');
-    const localityName = normalizeKnownZoneLabel(validCity || knownParish || knownLocalZone?.city || '');
+    const localityName = normalizeKnownZoneLabel(validCity || knownParish || '');
 
     const candidateFields = [
       { value: params.suburb, trusted: true },
@@ -1024,65 +1226,45 @@ export async function reverseGeocodeCoords(
       }
     }
 
-    let chosenZone = osmZone;
-    if (knownLocalZone) {
-      const isSpecificKnownUrb = !/^Las Delicias$/i.test(knownLocalZone.name);
-      if (
-        !chosenZone ||
-        isObscureMicroZone(chosenZone) ||
-        (chosenZone === 'Las Delicias' && isSpecificKnownUrb) ||
-        (chosenZone === 'Andrés Bello' && knownLocalZone.name === 'Base Aragua') ||
-        (chosenZone === 'La Soledad' && knownLocalZone.name === 'Base Aragua') ||
-        (chosenZone === 'La Esperanza' && knownLocalZone.name === 'Calicanto') ||
-        knownLocalZone.name === 'Terminal de Maracay' ||
-        knownLocalZone.name === 'Urb El Castaño' ||
-        (knownLocalZone.name === 'Caña de Azúcar' && /^Ca[nñ]a de Az[uú]car$/i.test(knownParish)) ||
-        (/^Santa Rita$/i.test(localityName) && !WELL_KNOWN_ZONES_REGEX.test(chosenZone)) ||
-        (/^El Lim[oó]n$/i.test(localityName) && isObscureMicroZone(chosenZone))
-      ) {
-        chosenZone = knownLocalZone.name;
-      }
-    }
-
     const isSatelliteTown = /^(Santa Rita|El Lim[oó]n|Turmero|Cagua|Palo Negro|Santa Cruz|La Morita)$/i.test(localityName);
-    if (!chosenZone && isSatelliteTown) {
-      return storeAndReturn(localityName, localityName);
+    if (!osmZone && isSatelliteTown) {
+      return storeAndReturn(localityName, localityName, 'osm');
     }
 
-    if (chosenZone) {
-      return storeAndReturn(chosenZone, chosenZone);
-    }
-
-    if (knownLocalZone) {
-      return storeAndReturn(knownLocalZone.formatted_address, knownLocalZone.short_address);
+    if (osmZone) {
+      return storeAndReturn(osmZone, osmZone, 'osm');
     }
 
     if (localityName && !REDUNDANT_LOCAL_PATTERNS.test(localityName)) {
-      return storeAndReturn(localityName, localityName);
+      return storeAndReturn(localityName, localityName, 'osm');
     }
 
     const cleanRoad = abbreviateAddressTerms((params.road || '').trim());
     const safeRoad = /^(Unnamed Road|Carretera sin nombre)$/i.test(cleanRoad) ? '' : cleanRoad;
     if (safeRoad) {
-      return storeAndReturn(safeRoad, safeRoad.slice(0, 48));
+      return storeAndReturn(safeRoad, safeRoad.slice(0, 48), 'osm');
     }
 
     if (params.rawDisplay) {
       const cleaned = cleanFormattedAddress(params.rawDisplay);
-      if (cleaned) return storeAndReturn(cleaned, buildShortAddressFromText(cleaned));
+      if (cleaned) return storeAndReturn(cleaned, buildShortAddressFromText(cleaned), 'osm');
     }
     return null;
   };
 
-  // 1. Primary ($0.00): OpenStreetMap Nominatim Reverse Geocoding
+  // 2. Free ($0.00): OpenStreetMap Nominatim Reverse Geocoding (with fast timeout when a sector polygon already matched)
   try {
+    const controller = new AbortController();
+    const timeoutMs = knownLocalZone ? 1600 : 4000;
+    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
     const nominatimUrl = `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${nLat}&lon=${nLng}&zoom=18&addressdetails=1&accept-language=es`;
     const res = await fetch(nominatimUrl, {
+      signal: controller.signal,
       headers: {
         'User-Agent': OSM_USER_AGENT,
         'Accept-Language': 'es',
       },
-    });
+    }).finally(() => clearTimeout(timeoutId));
     if (res.ok) {
       const data = await res.json();
       const addr = data?.address || {};
@@ -1102,15 +1284,25 @@ export async function reverseGeocodeCoords(
       if (built) return built;
     }
   } catch (err) {
-    console.warn('[Nominatim Reverse Geocode] warning:', err);
+    if (!knownLocalZone) {
+      console.warn('[Nominatim Reverse Geocode] warning:', err);
+    }
   }
 
-  // 2. Secondary ($0.00): Photon Komoot Reverse Geocoding
+  // If inside a configured sector polygon and Nominatim didn't return a landmark (or timed out), return the sector directly
+  if (knownLocalZone) {
+    return storeAndReturn(knownLocalZone.formatted_address, knownLocalZone.short_address, 'sector_polygon', knownLocalZone.name);
+  }
+
+  // 3. Secondary ($0.00): Photon Komoot Reverse Geocoding (only outside configured polygons)
   try {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 3500);
     const photonUrl = `https://photon.komoot.io/reverse?lat=${nLat}&lon=${nLng}`;
     const res = await fetch(photonUrl, {
+      signal: controller.signal,
       headers: { 'User-Agent': OSM_USER_AGENT },
-    });
+    }).finally(() => clearTimeout(timeoutId));
     if (res.ok) {
       const data = await res.json();
       const props = data?.features?.[0]?.properties;
@@ -1131,16 +1323,11 @@ export async function reverseGeocodeCoords(
     console.warn('[Photon Reverse Geocode] warning:', err);
   }
 
-  // 3. Curated local Aragua/Maracay zone fallback if OSM providers are offline/rate-limited
-  if (knownLocalZone) {
-    return storeAndReturn(knownLocalZone.formatted_address, knownLocalZone.short_address);
-  }
-
   // 4. Fallback to cleaned route destination_address if provided
   if (fallbackRouteAddress) {
     const cleaned = cleanFormattedAddress(fallbackRouteAddress);
     if (cleaned) {
-      return storeAndReturn(cleaned, buildShortAddressFromText(cleaned));
+      return storeAndReturn(cleaned, buildShortAddressFromText(cleaned), 'fallback');
     }
   }
 
