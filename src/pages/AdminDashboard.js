@@ -25,7 +25,6 @@ import { BarChart, Bar, LineChart, Line, CartesianGrid, XAxis, YAxis, Tooltip, R
 import { LayoutDashboard, ShoppingBag, Store, IceCream2, Users, Settings, Plus, Pencil, Info, Trash2, CalendarDays, DollarSign, Package, Box, TrendingUp, RefreshCw, Loader2, UserCheck, Phone, MessageCircle, Code2, Check, ThumbsUp, Download, Clock, Target, Percent, UserPlus, Repeat, Award, MapPin, ExternalLink, Flame, Truck, ImagePlus, X, PlusCircle, FileText, History, Plus as PlusIcon, Minus, Wallet, Hourglass, Undo2, ChevronDown, PackageCheck, ChevronUp, ChevronDown as ChevronDownIcon, ChevronLeft, ChevronRight, Bell, Camera, Cake, Frame, Layers, CalendarClock, UserRound, User, MoreVertical, Upload, Sparkles, Factory, Send, Calculator, Landmark, Globe } from 'lucide-react';
 import SalesHeatmap from '@/components/SalesHeatmap';
 import DeliveryMapRules from '@/components/DeliveryMapRules';
-import AddressSectorsMap from '@/components/AddressSectorsMap';
 import ErrorBoundary from '@/components/ErrorBoundary';
 import OrderForm from '@/components/OrderForm';
 import DeliveryMap from '@/components/DeliveryMap';
@@ -590,7 +589,7 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
     }
   }, [isAdmin, userAllowedPanels, activeSection]);
   const [configSubSection, setConfigSubSection] = useState('general');
-  const [mapSubTab, setMapSubTab] = useState('reglas'); // 'reglas' | 'direcciones' | 'calor'
+  const [mapSubTab, setMapSubTab] = useState('reglas'); // 'reglas' | 'calor'
   const [stats, setStats] = useState(() => getLocalCache('admin_stats') || null);
   const [orders, setOrders] = useState(() => (getLocalCache('admin_orders') || []).filter(o => o && !String(o.id).startsWith('temp_')));
   const [flavors, setFlavors] = useState(() => getLocalCache('flavors') || []);
@@ -6040,18 +6039,6 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
                 Reglas y Algoritmo de Delivery
               </button>
               <button
-                onClick={() => setMapSubTab('direcciones')}
-                data-testid="map-subtab-direcciones"
-                className={`flex items-center gap-2 px-4 py-2 rounded-full text-xs font-bold transition-all duration-300 ${
-                  mapSubTab === 'direcciones'
-                    ? 'bg-white text-[#501122] shadow-sm'
-                    : 'text-[#78686C] hover:text-[#501122]'
-                }`}
-              >
-                <MapPin className="h-3.5 w-3.5" />
-                Direcciones
-              </button>
-              <button
                 onClick={() => setMapSubTab('calor')}
                 data-testid="map-subtab-calor"
                 className={`flex items-center gap-2 px-4 py-2 rounded-full text-xs font-bold transition-all duration-300 ${
@@ -6084,8 +6071,6 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
           >
             {mapSubTab === 'reglas' ? (
               <DeliveryMapRules />
-            ) : mapSubTab === 'direcciones' ? (
-              <AddressSectorsMap />
             ) : (
               <SalesHeatmap />
             )}

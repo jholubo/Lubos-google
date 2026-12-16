@@ -1046,10 +1046,19 @@ export default function OnlineOrderPage() {
   const handleSelectSavedLocation = (loc) => {
     if (loc && loc.lat != null && loc.lng != null) {
       const coords = { lat: Number(loc.lat), lng: Number(loc.lng) };
+      const savedFull = String(loc.full_address || loc.formatted_address || loc.label || loc.short_address || '').trim();
+      const savedShort = String(loc.short_address || savedFull || '').trim();
+      const isPlaceholderOrCoord =
+        !savedFull ||
+        savedFull === 'Ubicación guardada' ||
+        /^(Pin\s*\(|Ubicaci[oó]n\s*\(?|-?\d{1,2}\.\d{2,}\s*,\s*-?\d{1,3}\.\d{2,})/i.test(savedFull);
+      savedLocationMetaRef.current = !isPlaceholderOrCoord
+        ? { lat: coords.lat, lng: coords.lng, formatted_address: savedFull, short_address: savedShort }
+        : null;
       setCustomerCoords(coords);
       setLocationMethod('saved');
-      if (loc.short_address || loc.full_address) {
-        setResolvedGpsAddress(loc.short_address || loc.full_address);
+      if (savedShort || savedFull) {
+        setResolvedGpsAddress(savedShort || savedFull);
       }
       if (loc.reference || loc.delivery_address) {
         setDeliveryAddress(loc.reference || loc.delivery_address || '');
@@ -1086,6 +1095,7 @@ export default function OnlineOrderPage() {
   const [isZoneBlocked, setIsZoneBlocked] = useState(false);
   const [blockedZoneReason, setBlockedZoneReason] = useState('');
   const [resolvedGpsAddress, setResolvedGpsAddress] = useState('');
+  const savedLocationMetaRef = useRef(null);
 
   // Modern switches
   const [velitas, setVelitas] = useState(false);
@@ -1444,6 +1454,12 @@ export default function OnlineOrderPage() {
       if (isCancelled) return;
       setZoneCheckLoading(true);
       try {
+        const meta = savedLocationMetaRef.current;
+        const metaMatchesCoords =
+          meta &&
+          meta.formatted_address &&
+          Math.abs(Number(meta.lat) - Number(customerCoords.lat)) < 0.0002 &&
+          Math.abs(Number(meta.lng) - Number(customerCoords.lng)) < 0.0002;
         const res = await fetch('/api/public/zones/check', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -1451,6 +1467,12 @@ export default function OnlineOrderPage() {
             lat: customerCoords.lat,
             lng: customerCoords.lng,
             mode: 'route',
+            ...(metaMatchesCoords
+              ? {
+                  formatted_address: meta.formatted_address,
+                  short_address: meta.short_address || meta.formatted_address,
+                }
+              : {}),
           }),
         });
         if (isCancelled) return;
@@ -1979,6 +2001,7 @@ export default function OnlineOrderPage() {
       (pos) => {
         setLocatingGps(false);
         const userPos = { lat: pos.coords.latitude, lng: pos.coords.longitude };
+        savedLocationMetaRef.current = null;
         setResolvedGpsAddress('');
         setCustomerCoords(userPos);
         setLocationMethod('gps');
@@ -4089,6 +4112,7 @@ export default function OnlineOrderPage() {
         initialCoords={customerCoords}
         centralPoint={storeData?.central_point}
         onConfirm={(coords) => {
+          savedLocationMetaRef.current = null;
           setResolvedGpsAddress('');
           setCustomerCoords(coords);
           setLocationMethod('manual_map');

@@ -421,17 +421,38 @@ export async function fetchRoadRouteCoordinates(
   return [];
 }
 
-// In-memory LRU cache for Reverse Geocoding so we never query twice for the same ~11m coordinate cell
+// In-memory LRU cache for Reverse Geocoding (<= 7 days, strictly under Google Maps 30-day ToS cache limit)
+export type ReverseGeocodeSource = 'google' | 'osm' | 'fallback';
+
+const MAX_GEOCODE_CACHE_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+
 const reverseGeocodeCache = new Map<
   string,
   {
     formatted_address: string;
     short_address: string;
-    source?: 'sector_polygon' | 'osm' | 'fallback';
-    matched_sector?: string;
+    source?: ReverseGeocodeSource;
+    cachedAt: number;
   }
 >();
-const MAX_GEOCODE_CACHE_SIZE = 600;
+const MAX_GEOCODE_CACHE_SIZE = 2500;
+
+let googleGeocodingCooldownUntil = 0;
+let googlePlacesCooldownUntil = 0;
+const GOOGLE_ERROR_COOLDOWN_MS = 10 * 60 * 1000;
+
+export function getGoogleMapsServerKey(): string {
+  return (
+    process.env.GOOGLE_MAPS_KEY ||
+    process.env.VITE_GOOGLE_MAPS_KEY ||
+    process.env.GOOGLE_MAPS_PLATFORM_KEY ||
+    ''
+  ).trim();
+}
+
+export function hasGoogleMapsServerKey(): boolean {
+  return Boolean(getGoogleMapsServerKey());
+}
 
 const CITY_PATTERNS = /^(Maracay|Turmero|Cagua|El Lim[oó]n|Ca[nñ]a de Az[uú]car|Santa Rita|La Morita|Palo Negro|Santa Cruz|Santa Cruz de Aragua|La Victoria|San Mateo|Villa de Cura|Mariara|San Joaqu[ií]n|Guacara|Valencia|Naguanagua|San Diego|Caracas|Los Teques|Charallave|La Encrucijada|Ocumare de la Costa|Colonia Tovar|Choron[ií]|Municipio\s+.+)$/i;
 const STATE_PATTERNS = /^(Aragua|Estado Aragua|Carabobo|Estado Carabobo|Miranda|Estado Miranda|Distrito Capital|Gu[aá]rico|Estado Gu[aá]rico|La Guaira|Vargas)$/i;
@@ -449,263 +470,7 @@ const REDUNDANT_LOCAL_PATTERNS = /^(?:Maracay|Aragua|Estado\s+Aragua)$/i;
 
 const OBSCURE_MICRO_ZONE_REGEX = /^(?:Barrio|Sector|Parcelamiento|Callej[oó]n|Vereda|Pasaje|Conjunto(?:\s+Residencial(?:\s+y\s+Comercial)?)?|Residencias|Res\.?|Condominio|Edificio|Bloque|Manzana|Poligonal|Antiguo|Etapa|Zona Industrial|R[ií]o|Quebrada|Ca[nñ]o)(?=\s|$)|\b(?:C\.?\s*A\.?|S\.?\s*A\.?|S\.?\s*R\.?\s*L\.?)$/i;
 
-export interface AddressSector {
-  id: string;
-  name: string;
-  city: string;
-  tier: 'urbanizacion' | 'sector' | 'ciudad';
-  color: string;
-  polygon: number[][];
-  is_active: boolean;
-  priority: number;
-  is_custom?: boolean;
-}
 
-interface KnownAraguaZoneSeed {
-  id: string;
-  name: string;
-  city: string;
-  lat: number;
-  lng: number;
-  radiusKm: number;
-  tier: 'urbanizacion' | 'sector' | 'ciudad';
-  box?: { minLat: number; maxLat: number; minLng: number; maxLng: number };
-  polygon?: number[][];
-}
-
-const SECTOR_PALETTE = [
-  '#501122',
-  '#15803d',
-  '#1d4ed8',
-  '#7c3aed',
-  '#d97706',
-  '#e11d48',
-  '#0f766e',
-  '#0284c7',
-];
-
-const KNOWN_ARAGUA_ZONES_SEED: KnownAraguaZoneSeed[] = [
-  // Puntos emblemáticos y urbanizaciones muy reconocidas
-  {
-    id: 'sector-urb-el-castano',
-    name: 'Urb El Castaño',
-    city: 'Maracay',
-    lat: 10.3145,
-    lng: -67.5570,
-    radiusKm: 2.2,
-    tier: 'urbanizacion',
-    box: { minLat: 10.2885, maxLat: 10.3420, minLng: -67.5730, maxLng: -67.5400 },
-  },
-  { id: 'sector-terminal-maracay', name: 'Terminal de Maracay', city: 'Maracay', lat: 10.2434, lng: -67.5898, radiusKm: 0.24, tier: 'urbanizacion' },
-  { id: 'sector-parque-aragua', name: 'Parque Aragua', city: 'Maracay', lat: 10.2535, lng: -67.5835, radiusKm: 0.44, tier: 'urbanizacion' },
-  { id: 'sector-base-aragua', name: 'Base Aragua', city: 'Maracay', lat: 10.2546, lng: -67.5890, radiusKm: 0.65, tier: 'urbanizacion' },
-  { id: 'sector-los-olivos', name: 'Los Olivos', city: 'Maracay', lat: 10.2592, lng: -67.5848, radiusKm: 0.42, tier: 'urbanizacion' },
-  { id: 'sector-calicanto', name: 'Calicanto', city: 'Maracay', lat: 10.2563, lng: -67.5992, radiusKm: 0.72, tier: 'urbanizacion' },
-  { id: 'sector-san-isidro', name: 'San Isidro', city: 'Maracay', lat: 10.2569, lng: -67.5946, radiusKm: 0.44, tier: 'urbanizacion' },
-  { id: 'sector-el-bosque', name: 'El Bosque', city: 'Maracay', lat: 10.2588, lng: -67.5891, radiusKm: 0.42, tier: 'urbanizacion' },
-  { id: 'sector-la-soledad', name: 'La Soledad', city: 'Maracay', lat: 10.2625, lng: -67.5914, radiusKm: 0.65, tier: 'urbanizacion' },
-  { id: 'sector-la-arboleda', name: 'La Arboleda', city: 'Maracay', lat: 10.2683, lng: -67.5919, radiusKm: 0.55, tier: 'urbanizacion' },
-  { id: 'sector-la-floresta', name: 'La Floresta', city: 'Maracay', lat: 10.2707, lng: -67.5878, radiusKm: 0.65, tier: 'urbanizacion' },
-  { id: 'sector-andres-bello', name: 'Andrés Bello', city: 'Maracay', lat: 10.2655, lng: -67.5820, radiusKm: 0.68, tier: 'urbanizacion' },
-  { id: 'sector-urb-los-naranjos', name: 'Urb Los Naranjos', city: 'Maracay', lat: 10.2672, lng: -67.5744, radiusKm: 0.62, tier: 'urbanizacion' },
-  { id: 'sector-cantarrana', name: 'Cantarrana', city: 'Maracay', lat: 10.2812, lng: -67.5726, radiusKm: 0.70, tier: 'urbanizacion' },
-  { id: 'sector-el-toro', name: 'El Toro', city: 'Maracay', lat: 10.2885, lng: -67.5668, radiusKm: 0.75, tier: 'urbanizacion' },
-  { id: 'sector-la-esperanza', name: 'La Esperanza', city: 'Maracay', lat: 10.2593, lng: -67.6045, radiusKm: 0.78, tier: 'urbanizacion' },
-  { id: 'sector-la-democracia', name: 'La Democracia', city: 'Maracay', lat: 10.2565, lng: -67.6085, radiusKm: 0.65, tier: 'urbanizacion' },
-  { id: 'sector-la-cooperativa', name: 'La Cooperativa', city: 'Maracay', lat: 10.2627, lng: -67.5798, radiusKm: 0.80, tier: 'urbanizacion' },
-  { id: 'sector-la-placera', name: 'La Placera', city: 'Maracay', lat: 10.2430, lng: -67.5720, radiusKm: 0.68, tier: 'urbanizacion' },
-  { id: 'sector-san-jacinto', name: 'San Jacinto', city: 'Maracay', lat: 10.2415, lng: -67.5615, radiusKm: 1.05, tier: 'urbanizacion' },
-  {
-    id: 'sector-montana-fresca',
-    name: 'Montaña Fresca',
-    city: 'Maracay',
-    lat: 10.2448,
-    lng: -67.5540,
-    radiusKm: 1.20,
-    tier: 'urbanizacion',
-    polygon: [
-      [10.2532, -67.5645],
-      [10.2535, -67.5475],
-      [10.2445, -67.5435],
-      [10.2372, -67.5448],
-      [10.2368, -67.5565],
-      [10.2415, -67.5640],
-    ],
-  },
-  { id: 'sector-la-barraca', name: 'La Barraca', city: 'Maracay', lat: 10.2463, lng: -67.5821, radiusKm: 0.75, tier: 'urbanizacion' },
-  { id: 'sector-san-agustin', name: 'San Agustín', city: 'Maracay', lat: 10.2457, lng: -67.5866, radiusKm: 0.60, tier: 'urbanizacion' },
-  { id: 'sector-centro-maracay', name: 'Centro de Maracay', city: 'Maracay', lat: 10.2485, lng: -67.5945, radiusKm: 0.85, tier: 'urbanizacion' },
-  { id: 'sector-urb-bermudez', name: 'Urb Bermúdez', city: 'Maracay', lat: 10.2400, lng: -67.5919, radiusKm: 0.60, tier: 'urbanizacion' },
-  { id: 'sector-santa-rosa', name: 'Santa Rosa', city: 'Maracay', lat: 10.2415, lng: -67.6045, radiusKm: 0.85, tier: 'urbanizacion' },
-  { id: 'sector-urb-san-miguel', name: 'Urb San Miguel', city: 'Maracay', lat: 10.2371, lng: -67.6063, radiusKm: 0.70, tier: 'urbanizacion' },
-  { id: 'sector-campo-alegre', name: 'Campo Alegre', city: 'Maracay', lat: 10.2285, lng: -67.6055, radiusKm: 0.90, tier: 'urbanizacion' },
-  { id: 'sector-fundacion-mendoza', name: 'Fundación Mendoza', city: 'Maracay', lat: 10.2334, lng: -67.5896, radiusKm: 0.75, tier: 'urbanizacion' },
-  { id: 'sector-las-acacias', name: 'Las Acacias', city: 'Maracay', lat: 10.2335, lng: -67.5838, radiusKm: 0.75, tier: 'urbanizacion' },
-  { id: 'sector-pinonal', name: 'Piñonal', city: 'Maracay', lat: 10.2335, lng: -67.5735, radiusKm: 0.85, tier: 'urbanizacion' },
-  { id: 'sector-los-samanes', name: 'Los Samanes', city: 'Maracay', lat: 10.2215, lng: -67.5720, radiusKm: 1.35, tier: 'urbanizacion' },
-  { id: 'sector-mata-redonda', name: 'Mata Redonda', city: 'Maracay', lat: 10.2185, lng: -67.5840, radiusKm: 0.95, tier: 'urbanizacion' },
-  { id: 'sector-la-romana', name: 'La Romana', city: 'Maracay', lat: 10.2543, lng: -67.6176, radiusKm: 0.85, tier: 'urbanizacion' },
-  { id: 'sector-23-de-enero', name: '23 de Enero', city: 'Maracay', lat: 10.2474, lng: -67.6201, radiusKm: 0.85, tier: 'urbanizacion' },
-  { id: 'sector-la-coromoto', name: 'La Coromoto', city: 'Maracay', lat: 10.2610, lng: -67.6223, radiusKm: 0.85, tier: 'urbanizacion' },
-  { id: 'sector-san-vicente', name: 'San Vicente', city: 'Maracay', lat: 10.2395, lng: -67.6335, radiusKm: 1.85, tier: 'urbanizacion' },
-  { id: 'sector-brisas-del-lago', name: 'Brisas del Lago', city: 'Maracay', lat: 10.2246, lng: -67.6182, radiusKm: 1.15, tier: 'urbanizacion' },
-  { id: 'sector-urb-madre-maria', name: 'Urb Madre María', city: 'Maracay', lat: 10.2236, lng: -67.5964, radiusKm: 0.60, tier: 'urbanizacion' },
-  { id: 'sector-la-mulera', name: 'La Mulera', city: 'Maracay', lat: 10.2226, lng: -67.5936, radiusKm: 0.60, tier: 'urbanizacion' },
-  { id: 'sector-urb-araguama-country', name: 'Urb Araguama Country', city: 'Maracay', lat: 10.2132, lng: -67.5916, radiusKm: 0.65, tier: 'urbanizacion' },
-  { id: 'sector-paraparal', name: 'Paraparal', city: 'Maracay', lat: 10.2021, lng: -67.5854, radiusKm: 1.25, tier: 'urbanizacion' },
-  { id: 'sector-cana-de-azucar', name: 'Caña de Azúcar', city: 'El Limón', lat: 10.2755, lng: -67.6305, radiusKm: 1.55, tier: 'urbanizacion' },
-  { id: 'sector-base-sucre', name: 'Base Sucre', city: 'Maracay', lat: 10.2583, lng: -67.6528, radiusKm: 1.25, tier: 'urbanizacion' },
-  {
-    id: 'sector-la-morita',
-    name: 'La Morita',
-    city: 'Aragua',
-    lat: 10.2235,
-    lng: -67.5375,
-    radiusKm: 1.65,
-    tier: 'urbanizacion',
-    polygon: [
-      [10.2355, -67.5515],
-      [10.2355, -67.5235],
-      [10.2130, -67.5210],
-      [10.2105, -67.5390],
-      [10.2175, -67.5540],
-    ],
-  },
-  { id: 'sector-corinsa', name: 'Corinsa', city: 'Cagua', lat: 10.1668, lng: -67.4598, radiusKm: 1.20, tier: 'urbanizacion' },
-
-  // Corredores / sectores amplios
-  { id: 'sector-las-delicias', name: 'Las Delicias', city: 'Maracay', lat: 10.2880, lng: -67.5715, radiusKm: 1.85, tier: 'sector' },
-
-  // Ciudades / localidades satélite del área metropolitana
-  { id: 'sector-el-limon', name: 'El Limón', city: 'Aragua', lat: 10.2960, lng: -67.6340, radiusKm: 2.60, tier: 'ciudad' },
-  { id: 'sector-santa-rita', name: 'Santa Rita', city: 'Aragua', lat: 10.2070, lng: -67.5560, radiusKm: 2.50, tier: 'ciudad' },
-  { id: 'sector-palo-negro', name: 'Palo Negro', city: 'Aragua', lat: 10.1630, lng: -67.5534, radiusKm: 2.60, tier: 'ciudad' },
-  { id: 'sector-turmero', name: 'Turmero', city: 'Aragua', lat: 10.2217, lng: -67.4866, radiusKm: 2.80, tier: 'ciudad' },
-  { id: 'sector-cagua', name: 'Cagua', city: 'Aragua', lat: 10.1797, lng: -67.4607, radiusKm: 2.80, tier: 'ciudad' },
-  { id: 'sector-santa-cruz', name: 'Santa Cruz', city: 'Aragua', lat: 10.1790, lng: -67.5115, radiusKm: 2.10, tier: 'ciudad' },
-];
-
-function circleToPolygon(lat: number, lng: number, radiusKm: number, sides: number = 8): number[][] {
-  const pts: number[][] = [];
-  const degPerKmLat = 1 / 111.32;
-  const degPerKmLng = 1 / (111.32 * Math.cos((lat * Math.PI) / 180));
-  for (let i = 0; i < sides; i++) {
-    const angle = (2 * Math.PI * i) / sides;
-    const pLat = Math.round((lat + Math.sin(angle) * radiusKm * degPerKmLat) * 1e6) / 1e6;
-    const pLng = Math.round((lng + Math.cos(angle) * radiusKm * degPerKmLng) * 1e6) / 1e6;
-    pts.push([pLat, pLng]);
-  }
-  return pts;
-}
-
-function boxToPolygon(box: { minLat: number; maxLat: number; minLng: number; maxLng: number }): number[][] {
-  return [
-    [box.maxLat, box.minLng],
-    [box.maxLat, box.maxLng],
-    [box.minLat, box.maxLng],
-    [box.minLat, box.minLng],
-  ];
-}
-
-function defaultPriorityForTier(tier: AddressSector['tier']): number {
-  if (tier === 'urbanizacion') return 30;
-  if (tier === 'sector') return 20;
-  return 10;
-}
-
-const SEED_SECTOR_IDS = new Set(KNOWN_ARAGUA_ZONES_SEED.map((z) => z.id));
-
-export function getDefaultAddressSectors(): AddressSector[] {
-  return KNOWN_ARAGUA_ZONES_SEED.map((z, idx) => {
-    const polygon = z.polygon
-      ? z.polygon.map(([la, ln]) => [Number(la), Number(ln)])
-      : z.box
-        ? boxToPolygon(z.box)
-        : circleToPolygon(z.lat, z.lng, z.radiusKm, 8);
-    return {
-      id: z.id,
-      name: z.name,
-      city: z.city,
-      tier: z.tier,
-      color: SECTOR_PALETTE[idx % SECTOR_PALETTE.length],
-      polygon,
-      is_active: true,
-      priority: defaultPriorityForTier(z.tier),
-      is_custom: false,
-    };
-  });
-}
-
-let activeAddressSectors: AddressSector[] = getDefaultAddressSectors();
-
-export function getAddressSectors(): AddressSector[] {
-  return activeAddressSectors;
-}
-
-export function setAddressSectors(sectors: AddressSector[]): AddressSector[] {
-  if (!Array.isArray(sectors)) return activeAddressSectors;
-  const cleaned: AddressSector[] = [];
-  for (const s of sectors) {
-    if (!s || typeof s !== 'object') continue;
-    const name = String(s.name || '').trim();
-    const polygon = Array.isArray(s.polygon)
-      ? s.polygon
-          .filter((pt) => Array.isArray(pt) && pt.length >= 2 && isValidLatLng(Number(pt[0]), Number(pt[1])))
-          .map((pt) => [Math.round(Number(pt[0]) * 1e6) / 1e6, Math.round(Number(pt[1]) * 1e6) / 1e6])
-      : [];
-    if (!name || polygon.length < 3) continue;
-    const tier: AddressSector['tier'] =
-      s.tier === 'ciudad' || s.tier === 'sector' || s.tier === 'urbanizacion' ? s.tier : 'urbanizacion';
-    const sectorId = String(s.id || `sector-${cleaned.length + 1}`);
-    const isCustom =
-      typeof s.is_custom === 'boolean' ? s.is_custom : !SEED_SECTOR_IDS.has(sectorId);
-    cleaned.push({
-      id: sectorId,
-      name,
-      city: String(s.city || 'Maracay').trim() || 'Maracay',
-      tier,
-      color: String(s.color || '#501122'),
-      polygon,
-      is_active: s.is_active !== false,
-      priority: s.priority != null && !isNaN(Number(s.priority)) ? Number(s.priority) : defaultPriorityForTier(tier),
-      is_custom: isCustom,
-    });
-  }
-  activeAddressSectors = cleaned;
-  reverseGeocodeCache.clear();
-  placeSearchCache.clear();
-  return activeAddressSectors;
-}
-
-function polygonAreaApprox(polygon: number[][]): number {
-  const n = polygon.length;
-  if (n < 3) return Infinity;
-  let area = 0;
-  for (let i = 0; i < n; i++) {
-    const [x1, y1] = polygon[i];
-    const [x2, y2] = polygon[(i + 1) % n];
-    area += x1 * y2 - x2 * y1;
-  }
-  return Math.abs(area) / 2;
-}
-
-function polygonCentroid(polygon: number[][]): [number, number] {
-  const n = polygon.length;
-  if (n === 0) return [0, 0];
-  let latSum = 0;
-  let lngSum = 0;
-  for (const [lat, lng] of polygon) {
-    latSum += lat;
-    lngSum += lng;
-  }
-  return [latSum / n, lngSum / n];
-}
-
-function quickKmBetween(lat1: number, lng1: number, lat2: number, lng2: number): number {
-  const dLat = (lat2 - lat1) * 111.32;
-  const dLng = (lng2 - lng1) * 111.32 * Math.cos((lat1 * Math.PI) / 180);
-  return Math.sqrt(dLat * dLat + dLng * dLng);
-}
 
 export function isLandmarkName(name?: string | null): boolean {
   if (!name || typeof name !== 'string') return false;
@@ -731,6 +496,77 @@ export function isStreetOrMicroZoneLabel(text?: string | null): boolean {
   if (STREET_PATTERNS.test(first)) return true;
   if (isObscureMicroZone(first)) return true;
   return false;
+}
+
+const CANONICAL_ZONE_NAMES: Record<string, string> = {
+  'base aragua': 'Base Aragua',
+  'calicanto': 'Calicanto',
+  'la soledad': 'La Soledad',
+  'san isidro': 'San Isidro',
+  'la floresta': 'La Floresta',
+  'el bosque': 'El Bosque',
+  'los olivos': 'Los Olivos',
+  'andres bello': 'Andrés Bello',
+  'san jacinto': 'San Jacinto',
+  'la placera': 'La Placera',
+  'las delicias': 'Las Delicias',
+  'el toro': 'El Toro',
+  'cantarrana': 'Cantarrana',
+  'la arboleda': 'La Arboleda',
+  'la esperanza': 'La Esperanza',
+  'la democracia': 'La Democracia',
+  'la cooperativa': 'La Cooperativa',
+  'urb los naranjos': 'Urb Los Naranjos',
+  'la barraca': 'La Barraca',
+  'san agustin': 'San Agustín',
+  'centro de maracay': 'Centro de Maracay',
+  'fundacion mendoza': 'Fundación Mendoza',
+  'las acacias': 'Las Acacias',
+  'los samanes': 'Los Samanes',
+  'campo alegre': 'Campo Alegre',
+  'la romana': 'La Romana',
+  '23 de enero': '23 de Enero',
+  'la coromoto': 'La Coromoto',
+  'san vicente': 'San Vicente',
+  'brisas del lago': 'Brisas del Lago',
+  'urb madre maria': 'Urb Madre María',
+  'la mulera': 'La Mulera',
+  'urb bermudez': 'Urb Bermúdez',
+  'urb san miguel': 'Urb San Miguel',
+  'mata redonda': 'Mata Redonda',
+  'urb araguama country': 'Urb Araguama Country',
+  'paraparal': 'Paraparal',
+  'montana fresca': 'Montaña Fresca',
+  'guasimal': 'Guasimal',
+  'pinonal': 'Piñonal',
+  'santa rosa': 'Santa Rosa',
+  'el hipodromo': 'El Hipódromo',
+  'la pedrera': 'La Pedrera',
+  'el limon': 'El Limón',
+  'mata seca': 'Mata Seca',
+  'la candelaria': 'La Candelaria',
+  'cana de azucar': 'Caña de Azúcar',
+  'base sucre': 'Base Sucre',
+  'santa rita': 'Santa Rita',
+  'la morita': 'La Morita',
+  'el macaro': 'El Mácaro',
+  'la encrucijada': 'La Encrucijada',
+  'los hornos': 'Los Hornos',
+  'corinsa': 'Corinsa',
+  'turmero': 'Turmero',
+  'cagua': 'Cagua',
+  'palo negro': 'Palo Negro',
+  'santa cruz': 'Santa Cruz',
+  'parque aragua': 'Parque Aragua',
+};
+
+function canonicalZoneLookupKey(str: string): string {
+  return str
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
 export function normalizeKnownZoneLabel(name?: string | null): string {
@@ -791,9 +627,17 @@ export function normalizeKnownZoneLabel(name?: string | null): string {
   if (/^(?:C\.?\s*C\.?|Centro\s+Comercial)\s+Parque\s+Aragua$/i.test(cleaned)) {
     return 'Parque Aragua';
   }
+  const canonicalDirect = CANONICAL_ZONE_NAMES[canonicalZoneLookupKey(cleaned)];
+  if (canonicalDirect) {
+    return canonicalDirect;
+  }
   const stripPrefixMatch = cleaned.match(/^(?:Urb|Barrio|Sector)\s+(.+)$/i);
   if (stripPrefixMatch) {
     const inner = stripPrefixMatch[1].trim();
+    const canonicalInner = CANONICAL_ZONE_NAMES[canonicalZoneLookupKey(inner)];
+    if (canonicalInner) {
+      return canonicalInner;
+    }
     if (
       WELL_KNOWN_ZONES_REGEX.test(inner) &&
       !/^(?:El\s+Casta[nñ]o|Los\s+Naranjos|Berm[uú]dez|San\s+Miguel|Madre\s+Mar[ií]a|Araguama\s+Country|El\s+Centro|Antonio\s+Jos[eé]\s+de\s+Sucre)$/i.test(
@@ -804,54 +648,6 @@ export function normalizeKnownZoneLabel(name?: string | null): string {
     }
   }
   return cleaned;
-}
-
-export function resolveKnownZoneForCoords(
-  lat?: number | null,
-  lng?: number | null,
-  options?: { customOnly?: boolean }
-): { id: string; name: string; city: string; tier: AddressSector['tier']; is_custom: boolean; formatted_address: string; short_address: string } | null {
-  if (lat == null || lng == null || !isValidLatLng(Number(lat), Number(lng))) return null;
-  const nLat = Number(lat);
-  const nLng = Number(lng);
-  const customOnly = Boolean(options?.customOnly);
-
-  const matches: Array<{ sector: AddressSector; area: number; distKm: number }> = [];
-  for (const s of activeAddressSectors) {
-    if (!s || s.is_active === false || !Array.isArray(s.polygon) || s.polygon.length < 3) continue;
-    if (customOnly && !s.is_custom) continue;
-    if (pointInPolygon(nLat, nLng, s.polygon)) {
-      const [cLat, cLng] = polygonCentroid(s.polygon);
-      matches.push({
-        sector: s,
-        area: polygonAreaApprox(s.polygon),
-        distKm: quickKmBetween(nLat, nLng, cLat, cLng),
-      });
-    }
-  }
-
-  if (matches.length === 0) return null;
-
-  matches.sort((a, b) => {
-    const customDiff = (b.sector.is_custom ? 1 : 0) - (a.sector.is_custom ? 1 : 0);
-    if (customDiff !== 0) return customDiff;
-    const pDiff = (b.sector.priority || 0) - (a.sector.priority || 0);
-    if (pDiff !== 0) return pDiff;
-    const areaDiff = a.area - b.area;
-    if (Math.abs(areaDiff) > 1e-10) return areaDiff;
-    return a.distKm - b.distKm;
-  });
-
-  const winner = matches[0].sector;
-  return {
-    id: winner.id,
-    name: winner.name,
-    city: winner.city,
-    tier: winner.tier,
-    is_custom: Boolean(winner.is_custom),
-    formatted_address: winner.name,
-    short_address: winner.name,
-  };
 }
 
 export function abbreviateAddressTerms(text?: string | null): string {
@@ -1075,20 +871,12 @@ export function resolveCleanOrderLocation(
   // 2. Always resolve the clean location name for the coordinates (independent of customer reference)
   const cleanedText =
     !isPlaceholderText && !textIsManualCustomerRef ? cleanFormattedAddress(strippedText) : '';
-  const knownZone = nLat != null && nLng != null ? resolveKnownZoneForCoords(nLat, nLng) : null;
 
-  let chosenLabel = cleanedText;
-
+  let chosenLabel = '';
   if (cleanedText && LANDMARK_PATTERNS.test(cleanedText)) {
-    // Explicit landmarks like "Terminal de Maracay", "CC Las Américas", "CC Global", "Hospital Central de Maracay" win
     chosenLabel = cleanedText;
-  } else if (knownZone) {
-    // Coordinates fall inside an active sector polygon: drawn sector polygon ALWAYS beats stale/mismatched labels
-    chosenLabel = knownZone.name;
   } else if (cleanedText && !/^Maracay$/i.test(cleanedText)) {
     chosenLabel = cleanedText;
-  } else {
-    chosenLabel = '';
   }
 
   // 3. Determine customer-written reference to show as a separate note (suppress only if identical to chosenLabel)
@@ -1122,6 +910,155 @@ export function resolveCleanOrderLocation(
   };
 }
 
+interface GoogleGeocodeAddressComponent {
+  longText?: string;
+  shortText?: string;
+  types?: string[];
+}
+
+interface GoogleGeocodeV4Result {
+  placeId?: string;
+  formattedAddress?: string;
+  addressComponents?: GoogleGeocodeAddressComponent[];
+  types?: string[];
+  location?: { latitude?: number; longitude?: number };
+}
+
+function cleanGoogleComponentText(raw?: string | null): string {
+  if (!raw || typeof raw !== 'string') return '';
+  let text = abbreviateAddressTerms(raw.trim().replace(/\.+$/, ''));
+  text = text.replace(/^[2-9CFGHJMPQRVWX]{4}(?:\+|\s+)[2-9CFGHJMPQRVWX]{2,3}\b\s*/i, '').trim();
+  if (!text || /^\d{4}$/.test(text)) return '';
+  if (PARISH_ADMIN_REGEX.test(text)) return '';
+  if (/^(?:Unnamed Road|Carretera sin nombre|Venezuela|Aragua|Estado Aragua)$/i.test(text)) return '';
+  return normalizeKnownZoneLabel(text);
+}
+
+async function reverseGeocodeWithGoogleV4(
+  lat: number,
+  lng: number,
+  apiKey: string
+): Promise<{ label: string; specificity: 'landmark' | 'zone' | 'town' | 'street' | 'city' } | null> {
+  if (!apiKey || Date.now() < googleGeocodingCooldownUntil) return null;
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 3800);
+  try {
+    const url = `https://geocode.googleapis.com/v4/geocode/location/${lat},${lng}?languageCode=es`;
+    const res = await fetch(url, {
+      method: 'GET',
+      signal: controller.signal,
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Goog-Api-Key': apiKey,
+        'X-Goog-FieldMask': 'results.placeId,results.formattedAddress,results.addressComponents,results.types',
+        'X-Goog-Maps-Solution-ID': 'gmp_mcp_codeassist_v1_aistudio',
+      },
+    });
+
+    if (res.status === 429 || res.status === 403 || res.status === 400) {
+      googleGeocodingCooldownUntil = Date.now() + GOOGLE_ERROR_COOLDOWN_MS;
+      console.warn(`[Google Geocoding v4] HTTP ${res.status}, cooldown activated.`);
+      return null;
+    }
+
+    if (!res.ok) {
+      return null;
+    }
+
+    const data = await res.json();
+    const results: GoogleGeocodeV4Result[] = Array.isArray(data?.results) ? data.results : [];
+    if (results.length === 0) return null;
+
+    // 1. Notable Landmarks (Terminal de Maracay, Centros Comerciales, Hospitales, etc.)
+    for (const item of results) {
+      const comps = Array.isArray(item.addressComponents) ? item.addressComponents : [];
+      for (const comp of comps) {
+        const types = Array.isArray(comp.types) ? comp.types : [];
+        const isPlaceComp =
+          types.includes('establishment') ||
+          types.includes('point_of_interest') ||
+          types.includes('premise') ||
+          types.includes('bus_station') ||
+          types.includes('transit_station');
+        if (!isPlaceComp || types.includes('plus_code') || types.includes('route') || types.includes('street_number')) {
+          continue;
+        }
+        const candidate = cleanGoogleComponentText(comp.longText || comp.shortText);
+        if (candidate && LANDMARK_PATTERNS.test(candidate)) {
+          return { label: candidate, specificity: 'landmark' };
+        }
+      }
+    }
+
+    // 2. Google Maps Sublocality / Neighborhood (e.g. "Urb. Montaña Fresca", "La Soledad", "Barrio El Carmen", "La Morita")
+    const zoneCandidates: string[] = [];
+    const townCandidates: string[] = [];
+    const streetCandidates: string[] = [];
+    let sawMaracay = false;
+
+    for (const item of results) {
+      const comps = Array.isArray(item.addressComponents) ? item.addressComponents : [];
+      for (const comp of comps) {
+        const types = Array.isArray(comp.types) ? comp.types : [];
+        if (types.includes('plus_code') || types.includes('postal_code') || types.includes('country') || types.includes('administrative_area_level_1')) {
+          continue;
+        }
+        const rawText = String(comp.shortText || comp.longText || '').trim();
+        if (!rawText) continue;
+
+        if (types.includes('sublocality_level_1') || types.includes('sublocality') || types.includes('neighborhood')) {
+          const cleaned = cleanGoogleComponentText(comp.shortText || comp.longText);
+          if (cleaned && !REDUNDANT_LOCAL_PATTERNS.test(cleaned)) {
+            zoneCandidates.push(cleaned);
+          }
+        } else if (types.includes('locality')) {
+          const cleaned = cleanGoogleComponentText(comp.longText || comp.shortText);
+          if (/^Maracay$/i.test(cleaned)) {
+            sawMaracay = true;
+          } else if (cleaned) {
+            townCandidates.push(cleaned);
+          }
+        } else if (types.includes('administrative_area_level_3')) {
+          const stripped = rawText.replace(/^(?:Parroquia|Municipio)\s+/i, '').trim();
+          if (KNOWN_PARISH_TOWNS.test(stripped) && !/^Las Delicias$/i.test(stripped)) {
+            const normalized = normalizeKnownZoneLabel(stripped);
+            if (normalized) townCandidates.push(normalized);
+          }
+        } else if (types.includes('route')) {
+          const cleanedRoad = abbreviateAddressTerms(rawText.replace(/\.+$/, ''));
+          if (cleanedRoad && !/^(?:Unnamed Road|Carretera sin nombre)$/i.test(cleanedRoad)) {
+            streetCandidates.push(cleanedRoad);
+          }
+        }
+      }
+    }
+
+    if (zoneCandidates.length > 0) {
+      const preferredKnown = zoneCandidates.find((z) => WELL_KNOWN_ZONES_REGEX.test(z));
+      return { label: preferredKnown || zoneCandidates[0], specificity: 'zone' };
+    }
+
+    if (townCandidates.length > 0) {
+      return { label: townCandidates[0], specificity: 'town' };
+    }
+
+    if (streetCandidates.length > 0) {
+      return { label: streetCandidates[0], specificity: 'street' };
+    }
+
+    if (sawMaracay) {
+      return { label: 'Maracay', specificity: 'city' };
+    }
+  } catch (err) {
+    console.warn('[Google Geocoding v4] warning:', err);
+  } finally {
+    clearTimeout(timeoutId);
+  }
+
+  return null;
+}
+
 export async function reverseGeocodeCoords(
   lat: number,
   lng: number,
@@ -1129,8 +1066,7 @@ export async function reverseGeocodeCoords(
 ): Promise<{
   formatted_address: string;
   short_address: string;
-  source?: 'sector_polygon' | 'osm' | 'fallback';
-  matched_sector?: string;
+  source?: ReverseGeocodeSource;
 } | null> {
   if (!isValidLatLng(Number(lat), Number(lng))) return null;
   const nLat = Number(lat);
@@ -1138,34 +1074,52 @@ export async function reverseGeocodeCoords(
   const cacheKey = `${nLat.toFixed(4)},${nLng.toFixed(4)}`;
 
   const cached = reverseGeocodeCache.get(cacheKey);
+  if (cached && Date.now() - cached.cachedAt < MAX_GEOCODE_CACHE_AGE_MS) {
+    return {
+      formatted_address: cached.formatted_address,
+      short_address: cached.short_address,
+      source: cached.source,
+    };
+  }
   if (cached) {
-    return cached;
+    reverseGeocodeCache.delete(cacheKey);
   }
 
-  const knownLocalZone = resolveKnownZoneForCoords(nLat, nLng);
+  const googleApiKey = getGoogleMapsServerKey();
 
   const storeAndReturn = (
     formatted: string,
     shortAddr?: string,
-    source: 'sector_polygon' | 'osm' | 'fallback' = 'osm',
-    matchedSector?: string
+    source: ReverseGeocodeSource = 'osm'
   ) => {
     const cleanFmt = formatted.replace(/\.+$/, '').trim();
-    const cleanShort = (shortAddr || buildShortAddressFromText(cleanFmt)).replace(/\.+$/, '').trim();
+    const rawShort = shortAddr || buildShortAddressFromText(cleanFmt) || cleanFmt;
+    const cleanShort = (rawShort.length > 48 ? `${rawShort.slice(0, 45).trim()}...` : rawShort).replace(/\.+$/, '').trim();
     const resultObj = {
       formatted_address: cleanFmt,
       short_address: cleanShort || cleanFmt,
       source,
-      ...(matchedSector ? { matched_sector: matchedSector } : {}),
     };
     if (reverseGeocodeCache.size >= MAX_GEOCODE_CACHE_SIZE) {
       const firstKey = reverseGeocodeCache.keys().next().value;
       if (firstKey) reverseGeocodeCache.delete(firstKey);
     }
-    reverseGeocodeCache.set(cacheKey, resultObj);
+    reverseGeocodeCache.set(cacheKey, {
+      ...resultObj,
+      cachedAt: Date.now(),
+    });
     return resultObj;
   };
 
+  // 1. Primary: Google Maps Geocoding API v4 (lugares definidos oficialmente por Google Maps)
+  if (googleApiKey) {
+    const googleMatch = await reverseGeocodeWithGoogleV4(nLat, nLng, googleApiKey);
+    if (googleMatch) {
+      return storeAndReturn(googleMatch.label, googleMatch.label, 'google');
+    }
+  }
+
+  // 2. Fallback ($0.00): OpenStreetMap Nominatim / Photon (solo si Google no respondió)
   const buildZoneFirstFromOsm = (params: {
     suburb?: string;
     quarter?: string;
@@ -1181,12 +1135,7 @@ export async function reverseGeocodeCoords(
   }) => {
     const cleanPremise = normalizeKnownZoneLabel(abbreviateAddressTerms((params.premise || '').trim()));
     if (cleanPremise && LANDMARK_PATTERNS.test(cleanPremise)) {
-      return storeAndReturn(cleanPremise, cleanPremise, 'osm', knownLocalZone?.name);
-    }
-
-    // Si el punto cae dentro de un sector/urbanización poligonal configurado, ese sector tiene prioridad directa
-    if (knownLocalZone) {
-      return storeAndReturn(knownLocalZone.formatted_address, knownLocalZone.short_address, 'sector_polygon', knownLocalZone.name);
+      return storeAndReturn(cleanPremise, cleanPremise, 'osm');
     }
 
     const rawParishClean = abbreviateAddressTerms(
@@ -1252,11 +1201,9 @@ export async function reverseGeocodeCoords(
     return null;
   };
 
-  // 2. Free ($0.00): OpenStreetMap Nominatim Reverse Geocoding (with fast timeout when a sector polygon already matched)
   try {
     const controller = new AbortController();
-    const timeoutMs = knownLocalZone ? 1600 : 4000;
-    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+    const timeoutId = setTimeout(() => controller.abort(), 4000);
     const nominatimUrl = `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${nLat}&lon=${nLng}&zoom=18&addressdetails=1&accept-language=es`;
     const res = await fetch(nominatimUrl, {
       signal: controller.signal,
@@ -1284,17 +1231,9 @@ export async function reverseGeocodeCoords(
       if (built) return built;
     }
   } catch (err) {
-    if (!knownLocalZone) {
-      console.warn('[Nominatim Reverse Geocode] warning:', err);
-    }
+    console.warn('[Nominatim Reverse Geocode] warning:', err);
   }
 
-  // If inside a configured sector polygon and Nominatim didn't return a landmark (or timed out), return the sector directly
-  if (knownLocalZone) {
-    return storeAndReturn(knownLocalZone.formatted_address, knownLocalZone.short_address, 'sector_polygon', knownLocalZone.name);
-  }
-
-  // 3. Secondary ($0.00): Photon Komoot Reverse Geocoding (only outside configured polygons)
   try {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 3500);
@@ -1323,7 +1262,6 @@ export async function reverseGeocodeCoords(
     console.warn('[Photon Reverse Geocode] warning:', err);
   }
 
-  // 4. Fallback to cleaned route destination_address if provided
   if (fallbackRouteAddress) {
     const cleaned = cleanFormattedAddress(fallbackRouteAddress);
     if (cleaned) {
@@ -1344,7 +1282,7 @@ export interface PlaceSearchResult {
   maps_url: string;
 }
 
-const placeSearchCache = new Map<string, PlaceSearchResult[]>();
+const placeSearchCache = new Map<string, { results: PlaceSearchResult[]; cachedAt: number }>();
 const MAX_PLACE_SEARCH_CACHE_SIZE = 400;
 
 export async function searchPlacesByText(
@@ -1361,8 +1299,11 @@ export async function searchPlacesByText(
   const cacheKey = `${cleanQuery.toLowerCase()}|${biasLat.toFixed(2)},${biasLng.toFixed(2)}`;
 
   const cached = placeSearchCache.get(cacheKey);
+  if (cached && Date.now() - cached.cachedAt < MAX_GEOCODE_CACHE_AGE_MS) {
+    return cached.results;
+  }
   if (cached) {
-    return cached;
+    placeSearchCache.delete(cacheKey);
   }
 
   const results: PlaceSearchResult[] = [];
@@ -1388,63 +1329,189 @@ export async function searchPlacesByText(
 
   const mentionsExternalCity = /\b(valencia|naguanagua|san diego|guacara|caracas|los teques|charallave|turmero|cagua|el lim[oó]n|palo negro|la victoria|santa rita|santa cruz)\b/i.test(cleanQuery);
   const effectiveQuery = mentionsExternalCity ? cleanQuery : `${cleanQuery}, Maracay, Aragua`;
+  const googleApiKey = getGoogleMapsServerKey();
 
-  // 1. Primary ($0.00): OpenStreetMap Nominatim Search
-  try {
-    const viewbox = `${(biasLng - 0.35).toFixed(4)},${(biasLat + 0.35).toFixed(4)},${(biasLng + 0.35).toFixed(4)},${(biasLat - 0.35).toFixed(4)}`;
-    const nominatimUrl = `https://nominatim.openstreetmap.org/search?format=jsonv2&addressdetails=1&countrycodes=ve&limit=6&accept-language=es&viewbox=${encodeURIComponent(viewbox)}&q=${encodeURIComponent(effectiveQuery)}`;
-    const res = await fetch(nominatimUrl, {
-      headers: {
-        'User-Agent': OSM_USER_AGENT,
-        'Accept-Language': 'es',
-      },
-    });
+  // 1. Primary (when GOOGLE_MAPS_KEY configured): Google Places API (New) Text Search
+  if (googleApiKey && Date.now() >= googlePlacesCooldownUntil) {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 4000);
+    try {
+      const res = await fetch('https://places.googleapis.com/v1/places:searchText', {
+        method: 'POST',
+        signal: controller.signal,
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Goog-Api-Key': googleApiKey,
+          'X-Goog-FieldMask': 'places.id,places.displayName,places.formattedAddress,places.location,places.addressComponents',
+          'X-Goog-Maps-Solution-ID': 'gmp_mcp_codeassist_v1_aistudio',
+        },
+        body: JSON.stringify({
+          textQuery: cleanQuery,
+          languageCode: 'es',
+          regionCode: 'VE',
+          pageSize: 6,
+          locationBias: {
+            rectangle: {
+              low: { latitude: biasLat - 0.18, longitude: biasLng - 0.18 },
+              high: { latitude: biasLat + 0.18, longitude: biasLng + 0.18 },
+            },
+          },
+        }),
+      });
 
-    if (res.ok) {
-      const data = await res.json();
-      if (Array.isArray(data)) {
-        for (const item of data) {
-          const lat = Number(item.lat);
-          const lng = Number(item.lon);
+      if (res.status === 429 || res.status === 403 || res.status === 400) {
+        googlePlacesCooldownUntil = Date.now() + GOOGLE_ERROR_COOLDOWN_MS;
+        console.warn(`[Google Places Search] HTTP ${res.status}, cooldown activated.`);
+      } else if (res.ok) {
+        const data = await res.json();
+        const places = Array.isArray(data?.places) ? data.places : [];
+        for (const p of places) {
+          const lat = Number(p?.location?.latitude);
+          const lng = Number(p?.location?.longitude);
           if (!isValidLatLng(lat, lng)) continue;
           const coordKey = `${lat.toFixed(4)},${lng.toFixed(4)}`;
           if (seenCoords.has(coordKey)) continue;
           seenCoords.add(coordKey);
 
-          const addr = item.address || {};
-          const knownZone = resolveKnownZoneForCoords(lat, lng);
-          const sector = addr.suburb || addr.quarter || addr.city_district || knownZone?.name || '';
-          const parish = String(addr.municipality || '').replace(/^(?:Parroquia|Municipio)\s+/i, '').trim();
-          const city = (addr.city || addr.town || (KNOWN_PARISH_TOWNS.test(parish) ? parish : '') || '').replace(/^(?:Parroquia|Municipio)\s+/i, '');
-          const rawItemName = item.name && !STREET_PATTERNS.test(item.name) && !REDUNDANT_LOCAL_PATTERNS.test(item.name) ? item.name : '';
-          const rawName = rawItemName || sector || knownZone?.name || (!REDUNDANT_LOCAL_PATTERNS.test(city) ? city : '') || cleanQuery;
-          const rawAddr = [sector, !REDUNDANT_LOCAL_PATTERNS.test(city) ? city : ''].filter(Boolean).join(', ') || item.display_name || '';
+          const rawDisplayName = String(p?.displayName?.text || '').trim();
+          const comps: GoogleGeocodeAddressComponent[] = Array.isArray(p?.addressComponents) ? p.addressComponents : [];
+          const subComp = comps.find((c) => {
+            const t = Array.isArray(c.types) ? c.types : [];
+            return t.includes('sublocality_level_1') || t.includes('sublocality') || t.includes('neighborhood');
+          });
+          const locComp = comps.find((c) => Array.isArray(c.types) && c.types.includes('locality'));
+          const sectorLabel = cleanGoogleComponentText(subComp?.shortText || subComp?.longText);
+          const localityLabel = cleanGoogleComponentText(locComp?.longText || locComp?.shortText);
+          const normalizedDisplayName = normalizeKnownZoneLabel(abbreviateAddressTerms(rawDisplayName));
+          const displayName = normalizedDisplayName || sectorLabel || localityLabel || cleanQuery;
+          const subLineParts = [sectorLabel, localityLabel && !REDUNDANT_LOCAL_PATTERNS.test(localityLabel) ? localityLabel : '']
+            .filter((part, i, arr) => part && part.toLowerCase() !== displayName.toLowerCase() && arr.indexOf(part) === i);
+          const formatted = subLineParts.join(', ') || cleanFormattedAddress(p?.formattedAddress) || displayName;
 
-          const { name, formatted, display } = buildDisplayLabel(rawName, rawAddr);
-          const placeItem: PlaceSearchResult = {
-            id: String(item.place_id || coordKey),
-            name,
+          results.push({
+            id: String(p?.id || coordKey),
+            name: displayName,
             formatted_address: formatted,
-            display_label: display,
+            display_label: displayName,
             lat: Math.round(lat * 1e6) / 1e6,
             lng: Math.round(lng * 1e6) / 1e6,
             maps_url: buildCanonicalMapsUrl(lat, lng),
-          };
-          results.push(placeItem);
-
-          reverseGeocodeCache.set(coordKey, {
-            formatted_address: display,
-            short_address: name.length > 48 ? `${name.slice(0, 45).trim()}...` : name,
           });
         }
       }
+    } catch (err) {
+      console.warn('[Google Places Search] warning:', err);
+    } finally {
+      clearTimeout(timeoutId);
     }
-  } catch (err) {
-    console.warn('[Nominatim Search] warning:', err);
   }
 
-  // 2. Complement / Fallback ($0.00): Photon Komoot Search (fast fuzzy place search on OpenStreetMap data)
-  if (results.length < 5) {
+  // 1b. Secondary Google fallback: Geocoding API v4 Forward Address (if Places returned empty or was in cooldown)
+  if (results.length === 0 && googleApiKey && Date.now() >= googleGeocodingCooldownUntil) {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 3800);
+    try {
+      const url = `https://geocode.googleapis.com/v4/geocode/address/${encodeURIComponent(effectiveQuery)}?regionCode=ve&languageCode=es&locationBias.rectangle.low.latitude=${(biasLat - 0.18).toFixed(4)}&locationBias.rectangle.low.longitude=${(biasLng - 0.18).toFixed(4)}&locationBias.rectangle.high.latitude=${(biasLat + 0.18).toFixed(4)}&locationBias.rectangle.high.longitude=${(biasLng + 0.18).toFixed(4)}`;
+      const res = await fetch(url, {
+        method: 'GET',
+        signal: controller.signal,
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Goog-Api-Key': googleApiKey,
+          'X-Goog-FieldMask': 'results.placeId,results.formattedAddress,results.location,results.addressComponents',
+          'X-Goog-Maps-Solution-ID': 'gmp_mcp_codeassist_v1_aistudio',
+        },
+      });
+      if (res.status === 429 || res.status === 403 || res.status === 400) {
+        googleGeocodingCooldownUntil = Date.now() + GOOGLE_ERROR_COOLDOWN_MS;
+      } else if (res.ok) {
+        const data = await res.json();
+        const items: GoogleGeocodeV4Result[] = Array.isArray(data?.results) ? data.results : [];
+        for (const item of items.slice(0, 5)) {
+          const lat = Number(item?.location?.latitude);
+          const lng = Number(item?.location?.longitude);
+          if (!isValidLatLng(lat, lng)) continue;
+          const coordKey = `${lat.toFixed(4)},${lng.toFixed(4)}`;
+          if (seenCoords.has(coordKey)) continue;
+          seenCoords.add(coordKey);
+          const clean = cleanFormattedAddress(item?.formattedAddress) || cleanQuery;
+          results.push({
+            id: String(item?.placeId || coordKey),
+            name: clean,
+            formatted_address: clean,
+            display_label: clean,
+            lat: Math.round(lat * 1e6) / 1e6,
+            lng: Math.round(lng * 1e6) / 1e6,
+            maps_url: buildCanonicalMapsUrl(lat, lng),
+          });
+        }
+      }
+    } catch (err) {
+      console.warn('[Google Forward Geocoding v4] warning:', err);
+    } finally {
+      clearTimeout(timeoutId);
+    }
+  }
+
+  // 2. Free Fallback ($0.00): OpenStreetMap Nominatim Search (only if Google returned no results)
+  if (results.length === 0) {
+    try {
+      const viewbox = `${(biasLng - 0.35).toFixed(4)},${(biasLat + 0.35).toFixed(4)},${(biasLng + 0.35).toFixed(4)},${(biasLat - 0.35).toFixed(4)}`;
+      const nominatimUrl = `https://nominatim.openstreetmap.org/search?format=jsonv2&addressdetails=1&countrycodes=ve&limit=6&accept-language=es&viewbox=${encodeURIComponent(viewbox)}&q=${encodeURIComponent(effectiveQuery)}`;
+      const res = await fetch(nominatimUrl, {
+        headers: {
+          'User-Agent': OSM_USER_AGENT,
+          'Accept-Language': 'es',
+        },
+      });
+
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data)) {
+          for (const item of data) {
+            const lat = Number(item.lat);
+            const lng = Number(item.lon);
+            if (!isValidLatLng(lat, lng)) continue;
+            const coordKey = `${lat.toFixed(4)},${lng.toFixed(4)}`;
+            if (seenCoords.has(coordKey)) continue;
+            seenCoords.add(coordKey);
+
+            const addr = item.address || {};
+            const sector = addr.suburb || addr.quarter || addr.city_district || '';
+            const parish = String(addr.municipality || '').replace(/^(?:Parroquia|Municipio)\s+/i, '').trim();
+            const city = (addr.city || addr.town || (KNOWN_PARISH_TOWNS.test(parish) ? parish : '') || '').replace(/^(?:Parroquia|Municipio)\s+/i, '');
+            const rawItemName = item.name && !STREET_PATTERNS.test(item.name) && !REDUNDANT_LOCAL_PATTERNS.test(item.name) ? item.name : '';
+            const rawName = rawItemName || sector || (!REDUNDANT_LOCAL_PATTERNS.test(city) ? city : '') || cleanQuery;
+            const rawAddr = [sector, !REDUNDANT_LOCAL_PATTERNS.test(city) ? city : ''].filter(Boolean).join(', ') || item.display_name || '';
+
+            const { name, formatted, display } = buildDisplayLabel(rawName, rawAddr);
+            const placeItem: PlaceSearchResult = {
+              id: String(item.place_id || coordKey),
+              name,
+              formatted_address: formatted,
+              display_label: display,
+              lat: Math.round(lat * 1e6) / 1e6,
+              lng: Math.round(lng * 1e6) / 1e6,
+              maps_url: buildCanonicalMapsUrl(lat, lng),
+            };
+            results.push(placeItem);
+
+            reverseGeocodeCache.set(coordKey, {
+              formatted_address: display,
+              short_address: name.length > 48 ? `${name.slice(0, 45).trim()}...` : name,
+              source: 'osm',
+              cachedAt: Date.now(),
+            });
+          }
+        }
+      }
+    } catch (err) {
+      console.warn('[Nominatim Search] warning:', err);
+    }
+  }
+
+  // 3. Complement / Fallback ($0.00): Photon Komoot Search (only if still < 5 and no Google results)
+  if (results.length === 0) {
     try {
       const photonUrl = `https://photon.komoot.io/api/?q=${encodeURIComponent(effectiveQuery)}&lat=${biasLat}&lon=${biasLng}&limit=6`;
       const res = await fetch(photonUrl, {
@@ -1467,11 +1534,10 @@ export async function searchPlacesByText(
           if (seenCoords.has(coordKey)) continue;
           seenCoords.add(coordKey);
 
-          const knownZone = resolveKnownZoneForCoords(lat, lng);
           const city = (props.city || props.county || '').replace(/^(?:Parroquia|Municipio)\s+/i, '');
-          const sector = props.district || (!isObscureMicroZone(props.locality) ? props.locality : '') || knownZone?.name || '';
+          const sector = props.district || (!isObscureMicroZone(props.locality) ? props.locality : '') || '';
           const rawItemName = props.name && !STREET_PATTERNS.test(props.name) && !REDUNDANT_LOCAL_PATTERNS.test(props.name) ? props.name : '';
-          const rawName = rawItemName || sector || knownZone?.name || (!REDUNDANT_LOCAL_PATTERNS.test(city) ? city : '') || cleanQuery;
+          const rawName = rawItemName || sector || (!REDUNDANT_LOCAL_PATTERNS.test(city) ? city : '') || cleanQuery;
           const rawAddr = [sector, !REDUNDANT_LOCAL_PATTERNS.test(city) ? city : ''].filter(Boolean).join(', ');
           const { name, formatted, display } = buildDisplayLabel(rawName, rawAddr);
 
@@ -1489,6 +1555,8 @@ export async function searchPlacesByText(
           reverseGeocodeCache.set(coordKey, {
             formatted_address: display,
             short_address: name.length > 48 ? `${name.slice(0, 45).trim()}...` : name,
+            source: 'osm',
+            cachedAt: Date.now(),
           });
         }
       }
@@ -1502,7 +1570,7 @@ export async function searchPlacesByText(
       const firstKey = placeSearchCache.keys().next().value;
       if (firstKey) placeSearchCache.delete(firstKey);
     }
-    placeSearchCache.set(cacheKey, results);
+    placeSearchCache.set(cacheKey, { results, cachedAt: Date.now() });
   }
 
   return results;

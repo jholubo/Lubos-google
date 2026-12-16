@@ -25,8 +25,7 @@ export function preloadGoogleMapsScript() {
   if (typeof window === 'undefined') return;
   if (window.google?.maps?.Map) return;
 
-  const cachedKey = getLocalCache('maps_key', BUILD_TIME_KEY);
-  if (!cachedKey && !isFetchingMapsKey) {
+  if (!isFetchingMapsKey) {
     isFetchingMapsKey = true;
     fetch('/api/public/maps-key')
       .then(res => (res.ok ? res.json() : null))
@@ -55,9 +54,9 @@ function InternalLoader({ apiKey, children }) {
 }
 
 export function SafeMapsLoader({ children }) {
-  const initialKey = getLocalCache('maps_key') || BUILD_TIME_KEY || '';
-  const [apiKey, setApiKey] = useState(initialKey);
-  const [loadingKey, setLoadingKey] = useState(!initialKey);
+  const cachedOrBuildKey = getLocalCache('maps_key') || BUILD_TIME_KEY || '';
+  const [apiKey, setApiKey] = useState('');
+  const [loadingKey, setLoadingKey] = useState(true);
   const [fetchError, setFetchError] = useState(null);
   const loadedExternallyRef = useRef(
     typeof window !== 'undefined' && Boolean(window.google?.maps?.Map)
@@ -69,30 +68,38 @@ export function SafeMapsLoader({ children }) {
       return;
     }
 
-    if (initialKey) {
-      setLoadingKey(false);
-    }
-
-    // Background refresh/fetch key
+    let cancelled = false;
     fetch('/api/public/maps-key')
       .then(res => {
         if (!res.ok) throw new Error('Failed to fetch maps key');
         return res.json();
       })
       .then(data => {
+        if (cancelled) return;
         if (data && data.key) {
           setLocalCache('maps_key', data.key);
-          setApiKey((prev) => prev || data.key);
-        } else if (!initialKey) {
+          setApiKey(data.key);
+        } else if (cachedOrBuildKey) {
+          setApiKey(cachedOrBuildKey);
+        } else {
           setFetchError(new Error('GOOGLE_MAPS_KEY_MISSING'));
         }
         setLoadingKey(false);
       })
       .catch(() => {
-        if (!initialKey) setFetchError(new Error('GOOGLE_MAPS_KEY_MISSING'));
+        if (cancelled) return;
+        if (cachedOrBuildKey) {
+          setApiKey(cachedOrBuildKey);
+        } else {
+          setFetchError(new Error('GOOGLE_MAPS_KEY_MISSING'));
+        }
         setLoadingKey(false);
       });
-  }, [initialKey]);
+
+    return () => {
+      cancelled = true;
+    };
+  }, [cachedOrBuildKey]);
 
   if (loadedExternallyRef.current) {
     return children({ isLoaded: true, loadError: null });
