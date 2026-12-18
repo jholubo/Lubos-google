@@ -63,12 +63,20 @@ import {
   isObscureMicroZone,
   isStreetOrMicroZoneLabel,
   isLandmarkName,
+  isPublicInstitutionName,
+  extractPlaceNameFromGoogleUrl,
   hasGoogleMapsServerKey,
   searchPlacesByText,
   fetchDirectionsPolyline,
   fetchRoadRouteCoordinates,
   isZoneTimeActive,
   evaluateZoneAlgorithm,
+  getAddressSectors,
+  setAddressSectors,
+  resolveAddressSectorForCoords,
+  resolvePublicInstitutionForCoords,
+  initPublicInstitutionsCache,
+  type AddressSector,
 } from './server/geo.ts';
 
 import {
@@ -1146,10 +1154,183 @@ function hasSavedLocationChanged(rawLoc: any, normalized: SavedCustomerLocation)
   );
 }
 
+const ADDRESS_SECTORS_FILE = path.join(process.cwd(), 'custom_address_polygons.json');
+
+function sanitizePolygonPoints(raw: any): number[][] {
+  if (!Array.isArray(raw)) return [];
+  const pts: number[][] = [];
+  for (const pt of raw) {
+    let lat: number;
+    let lng: number;
+    if (Array.isArray(pt) && pt.length >= 2) {
+      lat = Number(pt[0]);
+      lng = Number(pt[1]);
+    } else if (pt && typeof pt === 'object' && pt.lat != null && pt.lng != null) {
+      lat = Number(pt.lat);
+      lng = Number(pt.lng);
+    } else {
+      continue;
+    }
+    if (!isNaN(lat) && !isNaN(lng) && lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180) {
+      pts.push([Math.round(lat * 1e6) / 1e6, Math.round(lng * 1e6) / 1e6]);
+    }
+  }
+  return pts;
+}
+
+function normalizeAddressSector(raw: any): AddressSector | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const name = String(raw.name || '').trim();
+  const polygon = sanitizePolygonPoints(raw.polygon);
+  if (!name || polygon.length < 3) return null;
+  return {
+    id: String(raw.id || `sector-${uuidv4().slice(0, 8)}`),
+    name,
+    color: String(raw.color || '#501122'),
+    polygon,
+    is_active: raw.is_active !== false,
+    priority: Number.isFinite(Number(raw.priority)) ? parseInt(String(raw.priority), 10) : 1,
+    description: raw.description ? String(raw.description).trim() : null,
+    created_at: raw.created_at || new Date().toISOString(),
+  };
+}
+
+function persistAddressSectorsToFile(sectors: AddressSector[]) {
+  try {
+    fs.writeFileSync(ADDRESS_SECTORS_FILE, JSON.stringify(sectors, null, 2), 'utf-8');
+  } catch {
+    // ignore file write errors
+  }
+}
+
+let addressSectorsLoadedFromDb = false;
+let addressSectorsInitPromise: Promise<void> | null = null;
+
+async function saveAddressSectorsStore(sectors: AddressSector[]): Promise<AddressSector[]> {
+  const normalized = sectors
+    .map(normalizeAddressSector)
+    .filter((s): s is AddressSector => Boolean(s));
+  setAddressSectors(normalized);
+  persistAddressSectorsToFile(normalized);
+  try {
+    await prisma.appSettings.upsert({
+      where: { key: 'custom_address_polygons' },
+      update: { sales_web_config: normalized as any },
+      create: { key: 'custom_address_polygons', sales_web_config: normalized as any },
+    });
+    addressSectorsLoadedFromDb = true;
+  } catch (err) {
+    console.error('[AddressSectors] Error guardando en PostgreSQL:', err);
+    throw err;
+  }
+  return normalized;
+}
+
+export async function initAddressSectorsStore() {
+  let fileList: AddressSector[] = [];
+  if (fs.existsSync(ADDRESS_SECTORS_FILE)) {
+    try {
+      const raw = JSON.parse(fs.readFileSync(ADDRESS_SECTORS_FILE, 'utf-8'));
+      if (Array.isArray(raw)) {
+        fileList = raw.map(normalizeAddressSector).filter((s): s is AddressSector => Boolean(s));
+      }
+    } catch {
+      // ignore corrupted file
+    }
+  }
+
+  let dbList: AddressSector[] | null = null;
+  let dbReached = false;
+  try {
+    const row = await prisma.appSettings.findUnique({
+      where: { key: 'custom_address_polygons' },
+      select: { sales_web_config: true },
+    });
+    dbReached = true;
+    if (Array.isArray(row?.sales_web_config)) {
+      dbList = (row.sales_web_config as any[])
+        .map(normalizeAddressSector)
+        .filter((s): s is AddressSector => Boolean(s));
+    }
+  } catch {
+    // DB unavailable fallback
+  }
+
+  if (dbList !== null) {
+    setAddressSectors(dbList);
+    persistAddressSectorsToFile(dbList);
+    addressSectorsLoadedFromDb = true;
+  } else if (fileList.length > 0) {
+    setAddressSectors(fileList);
+    try {
+      await saveAddressSectorsStore(fileList);
+    } catch {
+      // keep local list in memory until DB is reachable
+    }
+  } else {
+    setAddressSectors([]);
+    if (dbReached) {
+      addressSectorsLoadedFromDb = true;
+    }
+  }
+}
+
+export async function ensureAddressSectorsLoaded(): Promise<void> {
+  if (addressSectorsLoadedFromDb) return;
+  if (!addressSectorsInitPromise) {
+    addressSectorsInitPromise = initAddressSectorsStore().finally(() => {
+      addressSectorsInitPromise = null;
+    });
+  }
+  await addressSectorsInitPromise;
+}
+
 function normalizeSavedLocationItem(loc: any): SavedCustomerLocation {
   const cleanLat = Math.round(Number(loc.lat) * 1e6) / 1e6;
   const cleanLng = Math.round(Number(loc.lng) * 1e6) / 1e6;
   const canonicalUrl = loc.url || loc.maps_url || buildCanonicalMapsUrl(cleanLat, cleanLng);
+
+  const rawFullCandidate = String(loc.full_address || loc.formatted_address || loc.label || loc.short_address || '').trim();
+  const matchedPublicOrg = resolvePublicInstitutionForCoords(cleanLat, cleanLng);
+  if (matchedPublicOrg?.name || isPublicInstitutionName(rawFullCandidate)) {
+    const orgName = isPublicInstitutionName(rawFullCandidate)
+      ? cleanFormattedAddress(rawFullCandidate) || rawFullCandidate
+      : matchedPublicOrg!.name.trim();
+    const shortOrg = orgName.length > 48 ? `${orgName.slice(0, 45).trim()}...` : orgName;
+    return {
+      id: loc.id || `loc-${cleanLat}-${cleanLng}`,
+      url: canonicalUrl,
+      maps_url: canonicalUrl,
+      lat: cleanLat,
+      lng: cleanLng,
+      label: orgName,
+      short_address: shortOrg,
+      full_address: orgName,
+      formatted_address: orgName,
+      used_count: loc.used_count || 1,
+      last_used_at: loc.last_used_at || new Date().toISOString(),
+    };
+  }
+
+  const matchedSector = resolveAddressSectorForCoords(cleanLat, cleanLng);
+  if (matchedSector?.name) {
+    const sectorName = matchedSector.name.trim();
+    const shortSector = sectorName.length > 48 ? `${sectorName.slice(0, 45).trim()}...` : sectorName;
+    return {
+      id: loc.id || `loc-${cleanLat}-${cleanLng}`,
+      url: canonicalUrl,
+      maps_url: canonicalUrl,
+      lat: cleanLat,
+      lng: cleanLng,
+      label: sectorName,
+      short_address: shortSector,
+      full_address: sectorName,
+      formatted_address: sectorName,
+      used_count: loc.used_count || 1,
+      last_used_at: loc.last_used_at || new Date().toISOString(),
+    };
+  }
+
   const rawFull = loc.full_address || loc.formatted_address || loc.label || loc.short_address || '';
   let cleanedFull = !isCoordOnlyLabel(rawFull)
     ? cleanFormattedAddress(rawFull) || abbreviateAddressTerms(rawFull)
@@ -1528,6 +1709,24 @@ async function buildCleanDeliveryAddressForStorage(
     return resolved.normalizedDeliveryAddress;
   }
 
+  await ensureAddressSectorsLoaded();
+
+  const urlPlaceName = extractPlaceNameFromGoogleUrl(trimmed);
+  const clientPublicName =
+    [clientFormattedAddress, clientShortAddress, urlPlaceName].find((candidate) => isPublicInstitutionName(candidate)) || '';
+  const matchedPublicOrg = resolvePublicInstitutionForCoords(coords[0], coords[1]);
+  if (clientPublicName || matchedPublicOrg?.name) {
+    const orgName = clientPublicName
+      ? cleanFormattedAddress(clientPublicName) || clientPublicName.trim()
+      : matchedPublicOrg!.name.trim();
+    return `${orgName} (${buildCanonicalMapsUrl(coords[0], coords[1])})`;
+  }
+
+  const matchedSector = resolveAddressSectorForCoords(coords[0], coords[1]);
+  if (matchedSector?.name) {
+    return `${matchedSector.name.trim()} (${buildCanonicalMapsUrl(coords[0], coords[1])})`;
+  }
+
   const rawWithoutUrl = trimmed.replace(/https?:\/\/[^\s)"'<>]+/gi, '').replace(/[()]/g, '').trim();
   let label = resolved.displayRef;
   if ((!label || (clientFormattedAddress && isLandmarkName(clientFormattedAddress)) || (clientFormattedAddress && hasGoogleMapsServerKey())) && (clientFormattedAddress || clientShortAddress)) {
@@ -1588,6 +1787,24 @@ export async function saveCustomerDeliveryLocation(
   const cleanLat = Math.round(Number(lat) * 1e6) / 1e6;
   const cleanLng = Math.round(Number(lng) * 1e6) / 1e6;
   const canonicalUrl = buildCanonicalMapsUrl(cleanLat, cleanLng);
+
+  await ensureAddressSectorsLoaded();
+
+  const matchedPublicOrg = resolvePublicInstitutionForCoords(cleanLat, cleanLng);
+  if (isPublicInstitutionName(preResolvedFullAddress) || matchedPublicOrg?.name) {
+    const orgName = isPublicInstitutionName(preResolvedFullAddress)
+      ? cleanFormattedAddress(preResolvedFullAddress) || String(preResolvedFullAddress).trim()
+      : matchedPublicOrg!.name.trim();
+    preResolvedFullAddress = orgName;
+    preResolvedShortAddress = orgName.length > 48 ? `${orgName.slice(0, 45).trim()}...` : orgName;
+  } else {
+    const matchedSector = resolveAddressSectorForCoords(cleanLat, cleanLng);
+    if (matchedSector?.name) {
+      const sectorName = matchedSector.name.trim();
+      preResolvedFullAddress = sectorName;
+      preResolvedShortAddress = sectorName.length > 48 ? `${sectorName.slice(0, 45).trim()}...` : sectorName;
+    }
+  }
 
   let fullAddr = cleanFormattedAddress(preResolvedFullAddress);
   let shortAddr = abbreviateAddressTerms((preResolvedShortAddress || '').trim());
@@ -2073,6 +2290,153 @@ app.get('/api/customers/:customer_id/orders', requireRoles('admin', 'vendedor'),
   } catch (err: any) {
     console.error('Error getting customer orders:', err);
     res.status(500).json({ detail: 'Error al obtener pedidos del cliente' });
+  }
+});
+
+async function resequenceCustomerNumbersByFirstOrder(): Promise<{
+  totalCustomers: number;
+  withOrdersCount: number;
+  withoutOrdersCount: number;
+  updatedCount: number;
+  firstTen: Array<{ customer_number: number; name: string; first_order_at: string | null }>;
+  lastFive: Array<{ customer_number: number; name: string; first_order_at: string | null }>;
+}> {
+  const allCustomers = await prisma.customer.findMany({
+    select: {
+      id: true,
+      name: true,
+      phone: true,
+      customer_number: true,
+      created_at: true,
+    },
+  });
+
+  const phoneMap = new Map<string, string>();
+  const validCustomerIds = new Set<string>();
+  for (const c of allCustomers) {
+    validCustomerIds.add(c.id);
+    const digits = String(c.phone || '').replace(/[^0-9]/g, '');
+    if (digits.length >= 7) {
+      const last10 = digits.slice(-10);
+      if (!phoneMap.has(last10)) {
+        phoneMap.set(last10, c.id);
+      }
+    }
+  }
+
+  const allOrders = await prisma.order.findMany({
+    where: {
+      is_quote: false,
+      status: { notIn: ['cotizacion'] },
+    },
+    select: {
+      customer_id: true,
+      customer_phone: true,
+      created_at: true,
+    },
+  });
+
+  const firstOrderByCustomer = new Map<string, number>();
+  for (const ord of allOrders) {
+    const ts = ord.created_at ? new Date(ord.created_at).getTime() : NaN;
+    if (isNaN(ts)) continue;
+    let cId = ord.customer_id && validCustomerIds.has(ord.customer_id) ? ord.customer_id : null;
+    if (!cId && ord.customer_phone) {
+      const oDigits = String(ord.customer_phone).replace(/[^0-9]/g, '');
+      if (oDigits.length >= 7) {
+        cId = phoneMap.get(oDigits.slice(-10)) || null;
+      }
+    }
+    if (!cId) continue;
+    const prev = firstOrderByCustomer.get(cId);
+    if (prev == null || ts < prev) {
+      firstOrderByCustomer.set(cId, ts);
+    }
+  }
+
+  const ranked = allCustomers.map((c: any) => ({
+    id: String(c.id),
+    name: String(c.name || ''),
+    oldNum: c.customer_number != null ? Number(c.customer_number) : null,
+    firstOrderTs: firstOrderByCustomer.get(c.id) ?? null,
+    createdTs: c.created_at ? new Date(c.created_at).getTime() : 0,
+  }));
+
+  ranked.sort((a, b) => {
+    const aHas = a.firstOrderTs != null;
+    const bHas = b.firstOrderTs != null;
+    if (aHas !== bHas) return aHas ? -1 : 1; // Customers with orders first, without orders last
+    if (aHas && bHas && a.firstOrderTs !== b.firstOrderTs) {
+      return (a.firstOrderTs as number) - (b.firstOrderTs as number);
+    }
+    if (a.createdTs !== b.createdTs) return a.createdTs - b.createdTs;
+    return a.id.localeCompare(b.id);
+  });
+
+  const assignments = ranked.map((c, idx) => ({
+    id: c.id,
+    num: idx + 1,
+  }));
+
+  const changedCount = ranked.filter((c, idx) => c.oldNum !== idx + 1).length;
+
+  try {
+    await prisma.$transaction(async (tx: any) => {
+      await tx.$executeRawUnsafe('UPDATE "Customer" SET "customer_number" = NULL');
+      await tx.$executeRawUnsafe(
+        `UPDATE "Customer" AS c
+         SET "customer_number" = x.num
+         FROM jsonb_to_recordset($1::jsonb) AS x(id text, num integer)
+         WHERE c.id = x.id`,
+        JSON.stringify(assignments)
+      );
+    });
+  } catch (rawErr) {
+    // Fallback for local memory store mode when PostgreSQL is unavailable
+    for (const a of assignments) {
+      await prisma.customer.update({
+        where: { id: a.id },
+        data: { customer_number: null },
+      });
+    }
+    for (const a of assignments) {
+      await prisma.customer.update({
+        where: { id: a.id },
+        data: { customer_number: a.num },
+      });
+    }
+  }
+
+  broadcastEvent('customers_changed');
+
+  const withOrdersCount = ranked.filter((c) => c.firstOrderTs != null).length;
+  const withoutOrdersCount = ranked.length - withOrdersCount;
+
+  return {
+    totalCustomers: ranked.length,
+    withOrdersCount,
+    withoutOrdersCount,
+    updatedCount: changedCount,
+    firstTen: ranked.slice(0, 10).map((c, i) => ({
+      customer_number: i + 1,
+      name: c.name,
+      first_order_at: c.firstOrderTs != null ? new Date(c.firstOrderTs).toISOString() : null,
+    })),
+    lastFive: ranked.slice(-5).map((c, i) => ({
+      customer_number: ranked.length - Math.min(5, ranked.length) + i + 1,
+      name: c.name,
+      first_order_at: c.firstOrderTs != null ? new Date(c.firstOrderTs).toISOString() : null,
+    })),
+  };
+}
+
+app.post('/api/customers/resequence-numbers', requireRoles('admin'), async (_req: Request, res: Response) => {
+  try {
+    const result = await resequenceCustomerNumbersByFirstOrder();
+    res.json({ ok: true, ...result });
+  } catch (err: any) {
+    console.error('Error resequencing customer numbers:', err);
+    res.status(500).json({ detail: 'Error al reordenar los números de clientes' });
   }
 });
 
@@ -11531,6 +11895,7 @@ async function handleZonesCheckRequest(req: Request, res: Response) {
   try {
     let { lat, lng, url, mode, target_time, target_date, formatted_address: clientFormattedAddress, short_address: clientShortAddress } = req.body || {};
     let resolvedUrl: string | undefined = undefined;
+    let resolvedUrlPlaceName: string = url ? extractPlaceNameFromGoogleUrl(String(url)) : '';
     let resolvedWrittenAddress: string | undefined = clientFormattedAddress ? String(clientFormattedAddress).trim() : undefined;
     let resolvedShortAddress: string | undefined = clientShortAddress ? String(clientShortAddress).trim() : undefined;
     if ((lat == null || lng == null) && url) {
@@ -11538,6 +11903,9 @@ async function handleZonesCheckRequest(req: Request, res: Response) {
       if (resolved) {
         [lat, lng] = resolved.coords;
         resolvedUrl = resolved.expandedUrl;
+        if (resolved.placeName) {
+          resolvedUrlPlaceName = resolved.placeName;
+        }
       } else if (typeof url === 'string' && url.trim().length >= 3) {
         const textMatches = await searchPlacesByText(url.trim());
         if (textMatches.length > 0) {
@@ -11586,30 +11954,58 @@ async function handleZonesCheckRequest(req: Request, res: Response) {
       response.central_point = { lat: cpLat, lng: cpLng };
     }
 
-    // Resolve written address via Google Maps Geocoding v4 (fallback OSM)
+    // Resolve written address:
+    // 1) Public Institutions / Official Agencies (Palacio de Justicia, SAIME, SENIAT, Alcaldías, etc. — $0.00 locally)
+    // 2) User-drawn polygons from Config > Mapa > Direcciones ($0.00, 0 Google API calls)
+    // 3) Outside all user polygons -> Pre-resolved clean client address OR Google Maps Geocoding API v4
+    await ensureAddressSectorsLoaded();
     const useGoogleNames = hasGoogleMapsServerKey();
-    const cleanedClient = resolvedWrittenAddress
-      ? cleanFormattedAddress(resolvedWrittenAddress) || abbreviateAddressTerms(resolvedWrittenAddress.replace(/\.+$/, '').trim())
-      : '';
-    const shouldUpgradeClientAddress = Boolean(
-      !cleanedClient ||
-      isStreetOrMicroZoneLabel(cleanedClient)
-    );
-    if (cleanedClient && !shouldUpgradeClientAddress) {
-      response.formatted_address = cleanedClient;
-      response.short_address = buildShortAddressFromText(cleanedClient) || cleanedClient;
-      if (useGoogleNames) {
-        response.address_source = 'google';
+    const explicitPublicName =
+      [resolvedWrittenAddress, resolvedUrlPlaceName].find((candidate) => isPublicInstitutionName(candidate)) || '';
+    const matchedPublicOrg = resolvePublicInstitutionForCoords(Number(lat), Number(lng));
+    const matchedAddressSector = resolveAddressSectorForCoords(Number(lat), Number(lng));
+
+    if (explicitPublicName || matchedPublicOrg?.name) {
+      const orgName = explicitPublicName
+        ? cleanFormattedAddress(explicitPublicName) || explicitPublicName.trim()
+        : matchedPublicOrg!.name.trim();
+      response.formatted_address = orgName;
+      response.short_address = orgName.length > 48 ? `${orgName.slice(0, 45).trim()}...` : orgName;
+      response.address_source = 'public_institution';
+      response.matched_public_institution = orgName;
+      if (matchedAddressSector?.name) {
+        response.matched_address_sector = matchedAddressSector.name.trim();
       }
+    } else if (matchedAddressSector && matchedAddressSector.name) {
+      const sectorName = matchedAddressSector.name.trim();
+      response.formatted_address = sectorName;
+      response.short_address = sectorName.length > 48 ? `${sectorName.slice(0, 45).trim()}...` : sectorName;
+      response.address_source = 'sector_polygon';
+      response.matched_address_sector = sectorName;
     } else {
-      const geocoded = await reverseGeocodeCoords(lat, lng, routeDestAddress);
-      if (geocoded) {
-        response.formatted_address = geocoded.formatted_address;
-        response.short_address = geocoded.short_address;
-        response.address_source = geocoded.source || (useGoogleNames ? 'google' : 'osm');
-      } else if (cleanedClient) {
+      const cleanedClient = resolvedWrittenAddress
+        ? cleanFormattedAddress(resolvedWrittenAddress) || abbreviateAddressTerms(resolvedWrittenAddress.replace(/\.+$/, '').trim())
+        : '';
+      const shouldUpgradeClientAddress = Boolean(
+        !cleanedClient ||
+        isStreetOrMicroZoneLabel(cleanedClient)
+      );
+      if (cleanedClient && !shouldUpgradeClientAddress) {
         response.formatted_address = cleanedClient;
         response.short_address = buildShortAddressFromText(cleanedClient) || cleanedClient;
+        if (useGoogleNames) {
+          response.address_source = 'google';
+        }
+      } else {
+        const geocoded = await reverseGeocodeCoords(lat, lng, routeDestAddress);
+        if (geocoded) {
+          response.formatted_address = geocoded.formatted_address;
+          response.short_address = geocoded.short_address;
+          response.address_source = geocoded.source || (useGoogleNames ? 'google' : 'osm');
+        } else if (cleanedClient) {
+          response.formatted_address = cleanedClient;
+          response.short_address = buildShortAddressFromText(cleanedClient) || cleanedClient;
+        }
       }
     }
 
@@ -11713,6 +12109,7 @@ app.post('/api/public/zones/check', handleZonesCheckRequest);
 
 app.post('/api/public/locations/normalize', async (req: Request, res: Response) => {
   try {
+    await ensureAddressSectorsLoaded();
     const rawList = Array.isArray(req.body?.locations) ? req.body.locations.slice(0, 10) : [];
     const results: any[] = [];
     let liveLookups = 0;
@@ -11722,10 +12119,15 @@ app.post('/api/public/locations/normalize', async (req: Request, res: Response) 
         continue;
       }
       let normalized = normalizeSavedLocationItem(loc);
+      const matchedPublicOrg = resolvePublicInstitutionForCoords(normalized.lat, normalized.lng);
+      const matchedPoly = resolveAddressSectorForCoords(normalized.lat, normalized.lng);
       const needsLookup =
-        isCoordOnlyLabel(normalized.full_address) ||
-        normalized.full_address === 'Ubicación guardada' ||
-        isStreetOrMicroZoneLabel(normalized.full_address);
+        !matchedPublicOrg &&
+        !matchedPoly &&
+        !isPublicInstitutionName(normalized.full_address) &&
+        (isCoordOnlyLabel(normalized.full_address) ||
+          normalized.full_address === 'Ubicación guardada' ||
+          isStreetOrMicroZoneLabel(normalized.full_address));
 
       if (needsLookup && liveLookups < 3) {
         liveLookups++;
@@ -12020,6 +12422,314 @@ app.post('/api/zones/regeocode-all', requireRoles('admin'), async (_req: Request
   } catch (err: any) {
     console.error('Error re-geocoding stored locations:', err);
     res.status(500).json({ detail: err?.message || 'Error al actualizar direcciones con Google Maps' });
+  }
+});
+
+// ── CUSTOM ADDRESS SECTORS (Config > Mapa > Direcciones — 0 Google API calls inside drawn polygons) ──
+
+app.get('/api/address-sectors', requireRoles('admin', 'vendedor'), async (_req: Request, res: Response) => {
+  try {
+    await ensureAddressSectorsLoaded();
+    res.json(getAddressSectors());
+  } catch (err: any) {
+    console.error('Error fetching address sectors:', err);
+    res.status(500).json({ detail: 'Error al obtener áreas de direcciones' });
+  }
+});
+
+app.post('/api/address-sectors', requireRoles('admin'), async (req: Request, res: Response) => {
+  try {
+    await ensureAddressSectorsLoaded();
+    const { name, color, polygon, is_active, priority, description } = req.body || {};
+    const cleanName = String(name || '').trim();
+    const pts = sanitizePolygonPoints(polygon);
+    if (!cleanName) {
+      res.status(400).json({ detail: 'El nombre de la ubicación es obligatorio' });
+      return;
+    }
+    if (pts.length < 3) {
+      res.status(400).json({ detail: 'El polígono requiere al menos 3 puntos' });
+      return;
+    }
+
+    const existing = [...getAddressSectors()];
+    const newSector: AddressSector = {
+      id: `sector-${uuidv4().slice(0, 8)}`,
+      name: cleanName,
+      color: String(color || '#501122'),
+      polygon: pts,
+      is_active: is_active !== false,
+      priority: Number.isFinite(Number(priority)) ? parseInt(String(priority), 10) : existing.length + 1,
+      description: description ? String(description).trim() : null,
+      created_at: new Date().toISOString(),
+    };
+
+    const saved = await saveAddressSectorsStore([...existing, newSector]);
+    const created = saved.find((s) => s.id === newSector.id) || newSector;
+    res.status(201).json(created);
+  } catch (err: any) {
+    console.error('Error creating address sector:', err);
+    res.status(500).json({ detail: 'Error al guardar área de dirección' });
+  }
+});
+
+app.put('/api/address-sectors/:sector_id', requireRoles('admin'), async (req: Request, res: Response) => {
+  try {
+    await ensureAddressSectorsLoaded();
+    const { sector_id } = req.params;
+    const existing = [...getAddressSectors()];
+    const idx = existing.findIndex((s) => s.id === sector_id);
+    if (idx === -1) {
+      res.status(404).json({ detail: 'Área no encontrada' });
+      return;
+    }
+
+    const cur = existing[idx];
+    const body = req.body || {};
+    const nextPolygon = body.polygon !== undefined ? sanitizePolygonPoints(body.polygon) : cur.polygon;
+    if (nextPolygon.length < 3) {
+      res.status(400).json({ detail: 'El polígono requiere al menos 3 puntos' });
+      return;
+    }
+    const nextName = body.name !== undefined ? String(body.name || '').trim() : cur.name;
+    if (!nextName) {
+      res.status(400).json({ detail: 'El nombre de la ubicación es obligatorio' });
+      return;
+    }
+
+    const updatedSector: AddressSector = {
+      ...cur,
+      name: nextName,
+      color: body.color !== undefined ? String(body.color) : cur.color,
+      polygon: nextPolygon,
+      is_active: body.is_active !== undefined ? Boolean(body.is_active) : cur.is_active,
+      priority: body.priority !== undefined ? (parseInt(String(body.priority), 10) || 0) : cur.priority,
+      description: body.description !== undefined ? (body.description ? String(body.description).trim() : null) : cur.description,
+    };
+
+    existing[idx] = updatedSector;
+    const saved = await saveAddressSectorsStore(existing);
+    const persisted = saved.find((s) => s.id === sector_id) || updatedSector;
+    res.json(persisted);
+  } catch (err: any) {
+    console.error('Error updating address sector:', err);
+    res.status(500).json({ detail: 'Error al actualizar área de dirección' });
+  }
+});
+
+app.delete('/api/address-sectors/:sector_id', requireRoles('admin'), async (req: Request, res: Response) => {
+  try {
+    await ensureAddressSectorsLoaded();
+    const { sector_id } = req.params;
+    const existing = getAddressSectors();
+    if (!existing.some((s) => s.id === sector_id)) {
+      res.status(404).json({ detail: 'Área no encontrada' });
+      return;
+    }
+    await saveAddressSectorsStore(existing.filter((s) => s.id !== sector_id));
+    res.json({ message: 'Área eliminada' });
+  } catch (err: any) {
+    console.error('Error deleting address sector:', err);
+    res.status(500).json({ detail: 'Error al eliminar área de dirección' });
+  }
+});
+
+app.post('/api/address-sectors/test', requireRoles('admin', 'vendedor'), async (req: Request, res: Response) => {
+  try {
+    await ensureAddressSectorsLoaded();
+    const lat = Number(req.body?.lat);
+    const lng = Number(req.body?.lng);
+    if (isNaN(lat) || isNaN(lng)) {
+      res.status(400).json({ detail: 'Coordenadas inválidas' });
+      return;
+    }
+
+    const matchedPublicOrg = resolvePublicInstitutionForCoords(lat, lng);
+    const matchedSector = resolveAddressSectorForCoords(lat, lng);
+
+    if (matchedPublicOrg && matchedPublicOrg.name) {
+      const orgName = matchedPublicOrg.name.trim();
+      res.json({
+        lat,
+        lng,
+        matched: true,
+        public_institution: {
+          name: orgName,
+          category: matchedPublicOrg.category || 'government',
+        },
+        sector: matchedSector
+          ? {
+              id: matchedSector.id,
+              name: matchedSector.name,
+              color: matchedSector.color,
+              priority: matchedSector.priority,
+            }
+          : null,
+        formatted_address: orgName,
+        short_address: orgName.length > 48 ? `${orgName.slice(0, 45).trim()}...` : orgName,
+        source: 'public_institution',
+        google_api_saved: true,
+      });
+      return;
+    }
+
+    if (matchedSector && matchedSector.name) {
+      const sectorName = matchedSector.name.trim();
+      res.json({
+        lat,
+        lng,
+        matched: true,
+        sector: {
+          id: matchedSector.id,
+          name: matchedSector.name,
+          color: matchedSector.color,
+          priority: matchedSector.priority,
+        },
+        formatted_address: sectorName,
+        short_address: sectorName.length > 48 ? `${sectorName.slice(0, 45).trim()}...` : sectorName,
+        source: 'sector_polygon',
+        google_api_saved: true,
+      });
+      return;
+    }
+
+    const geocoded = await reverseGeocodeCoords(lat, lng);
+    res.json({
+      lat,
+      lng,
+      matched: false,
+      sector: null,
+      formatted_address: geocoded?.formatted_address || 'Sin dirección detectada',
+      short_address: geocoded?.short_address || geocoded?.formatted_address || 'Sin dirección detectada',
+      source: geocoded?.source || (hasGoogleMapsServerKey() ? 'google' : 'osm'),
+      google_api_saved: false,
+    });
+  } catch (err: any) {
+    console.error('Error testing address sector:', err);
+    res.status(500).json({ detail: 'Error al probar ubicación' });
+  }
+});
+
+app.post('/api/address-sectors/reapply-orders', requireRoles('admin'), async (_req: Request, res: Response) => {
+  try {
+    await ensureAddressSectorsLoaded();
+    const activeSectors = getAddressSectors().filter((s) => s.is_active !== false);
+    if (activeSectors.length === 0) {
+      res.json({ ok: true, updatedOrders: 0, updatedCustomers: 0, updatedSavedLocations: 0 });
+      return;
+    }
+
+    let updatedOrders = 0;
+    let updatedCustomers = 0;
+    let updatedSavedLocations = 0;
+
+    // 1. Update matching delivery orders ($0.00 — purely local point-in-polygon)
+    const orderRows: Array<{
+      id: string;
+      delivery_address: string | null;
+      quote_description: string | null;
+      lat: number | null;
+      lng: number | null;
+    }> = await prisma.$queryRawUnsafe(`
+      SELECT id, delivery_address, quote_description, lat, lng
+      FROM "Order"
+      WHERE order_type = 'delivery'
+      ORDER BY created_at DESC
+    `);
+
+    if (Array.isArray(orderRows)) {
+      for (const row of orderRows) {
+        if (!row?.id) continue;
+        const currentAddr = String(row.delivery_address || '').trim();
+        let nLat = typeof row.lat === 'number' ? row.lat : row.lat != null ? Number(row.lat) : null;
+        let nLng = typeof row.lng === 'number' ? row.lng : row.lng != null ? Number(row.lng) : null;
+        if ((nLat == null || nLng == null || isNaN(nLat) || isNaN(nLng)) && currentAddr) {
+          const parsed = parseCoordsFromUrl(currentAddr);
+          if (parsed) [nLat, nLng] = parsed;
+        }
+        if (nLat == null || nLng == null || isNaN(nLat) || isNaN(nLng)) continue;
+
+        const matchedPublicOrg = resolvePublicInstitutionForCoords(nLat, nLng);
+        const matchedSector = resolveAddressSectorForCoords(nLat, nLng);
+        const cleaned = resolveCleanOrderLocation(currentAddr, row.quote_description, nLat, nLng);
+        if (cleaned.isManualRef) continue;
+
+        const targetLabel =
+          matchedPublicOrg?.name?.trim() ||
+          (isPublicInstitutionName(cleaned.displayRef) ? cleaned.displayRef : '') ||
+          matchedSector?.name?.trim() ||
+          '';
+        if (!targetLabel) continue;
+
+        const nextAddr = `${targetLabel} (${buildCanonicalMapsUrl(nLat, nLng)})`;
+        if (nextAddr !== currentAddr) {
+          await prisma.$executeRawUnsafe(
+            'UPDATE "Order" SET "delivery_address" = $1, "lat" = COALESCE("lat", $2), "lng" = COALESCE("lng", $3) WHERE id = $4',
+            nextAddr,
+            nLat,
+            nLng,
+            row.id
+          ).catch(() => {});
+          updatedOrders++;
+        }
+      }
+    }
+
+    // 2. Update matching customer saved_locations ($0.00)
+    const custRows: Array<{ id: string; saved_locations: any }> = await prisma.$queryRawUnsafe(
+      'SELECT id, saved_locations FROM "Customer" WHERE saved_locations IS NOT NULL'
+    );
+    const mergedCustomers = new Map<string, any[]>();
+    if (Array.isArray(custRows)) {
+      for (const r of custRows) {
+        if (!r?.id) continue;
+        let parsed: any[] = [];
+        if (Array.isArray(r.saved_locations)) parsed = r.saved_locations;
+        else if (typeof r.saved_locations === 'string') {
+          try { parsed = JSON.parse(r.saved_locations); } catch {}
+        }
+        if (Array.isArray(parsed) && parsed.length > 0) mergedCustomers.set(String(r.id), parsed);
+      }
+    }
+    for (const [cid, locs] of customerLocationsMap.entries()) {
+      if (!mergedCustomers.has(cid) && Array.isArray(locs) && locs.length > 0) {
+        mergedCustomers.set(cid, locs);
+      }
+    }
+
+    let fileChanged = false;
+    for (const [cid, locs] of mergedCustomers.entries()) {
+      let custChanged = false;
+      const nextLocs: SavedCustomerLocation[] = [];
+      for (const rawLoc of locs) {
+        if (!rawLoc || typeof rawLoc !== 'object') continue;
+        const normalized = normalizeSavedLocationItem(rawLoc);
+        if (hasSavedLocationChanged(rawLoc, normalized)) {
+          custChanged = true;
+          updatedSavedLocations++;
+        }
+        nextLocs.push(normalized);
+      }
+      if (custChanged && nextLocs.length > 0) {
+        customerLocationsMap.set(cid, nextLocs);
+        fileChanged = true;
+        await prisma.$executeRawUnsafe(
+          'UPDATE "Customer" SET "saved_locations" = $1::jsonb WHERE id = $2',
+          JSON.stringify(nextLocs),
+          cid
+        ).catch(() => {});
+        updatedCustomers++;
+      }
+    }
+
+    if (fileChanged) persistCustomerLocationsToFile();
+    if (updatedOrders > 0) broadcastEvent('orders_changed', { action: 'locations_normalized' });
+    if (updatedCustomers > 0) broadcastEvent('customers_changed');
+
+    res.json({ ok: true, updatedOrders, updatedCustomers, updatedSavedLocations });
+  } catch (err: any) {
+    console.error('Error reapplying address sectors:', err);
+    res.status(500).json({ detail: 'Error al aplicar áreas a pedidos guardados' });
   }
 });
 
@@ -14159,6 +14869,13 @@ async function startServer() {
       }
 
 
+
+      try {
+        await ensureAddressSectorsLoaded();
+        void initPublicInstitutionsCache();
+      } catch (err) {
+        console.error('Error initializing address sectors store:', err);
+      }
 
       try {
         await initCustomerLocationsStore();

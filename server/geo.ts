@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import path from 'node:path';
+
 function isValidLatLng(lat: number, lng: number): boolean {
   return (
     typeof lat === 'number' &&
@@ -127,8 +130,21 @@ export function parseCoordsFromUrl(input: string): [number, number] | null {
 }
 
 // In-memory LRU cache for resolved short links so we never query Google twice for the same link
-const resolvedUrlCache = new Map<string, { coords: [number, number]; expandedUrl: string }>();
+const resolvedUrlCache = new Map<string, { coords: [number, number]; expandedUrl: string; placeName?: string }>();
 const MAX_URL_CACHE_SIZE = 500;
+
+export function extractPlaceNameFromGoogleUrl(input?: string | null): string {
+  if (!input || typeof input !== 'string') return '';
+  try {
+    const m = input.match(/\/maps\/place\/([^/@?#]+)/i);
+    if (!m?.[1]) return '';
+    const decoded = decodeURIComponent(m[1].replace(/\+/g, ' ')).trim();
+    if (!decoded || /^-?\d+\.\d+/.test(decoded)) return '';
+    return decoded;
+  } catch {
+    return '';
+  }
+}
 
 function extractCandidateUrl(input: string): string | null {
   if (!input || typeof input !== 'string') return null;
@@ -171,8 +187,10 @@ export function normalizeDeliveryAddressWithCoords(
 
 export async function resolveCoordsFromUrl(
   input: string
-): Promise<{ coords: [number, number]; expandedUrl?: string } | null> {
+): Promise<{ coords: [number, number]; expandedUrl?: string; placeName?: string } | null> {
   if (!input || typeof input !== 'string') return null;
+
+  const directPlaceName = extractPlaceNameFromGoogleUrl(input);
 
   // 1. Try fast synchronous extraction first (0 network requests)
   const syncCoords = parseCoordsFromUrl(input);
@@ -180,6 +198,7 @@ export async function resolveCoordsFromUrl(
     return {
       coords: syncCoords,
       expandedUrl: buildCanonicalMapsUrl(syncCoords[0], syncCoords[1]),
+      ...(directPlaceName ? { placeName: directPlaceName } : {}),
     };
   }
 
@@ -236,10 +255,13 @@ export async function resolveCoordsFromUrl(
       }
     }
 
+    const expandedPlaceName = extractPlaceNameFromGoogleUrl(finalUrl) || directPlaceName;
+
     if (coords) {
       const result = {
         coords,
         expandedUrl: buildCanonicalMapsUrl(coords[0], coords[1]),
+        ...(expandedPlaceName ? { placeName: expandedPlaceName } : {}),
       };
       if (resolvedUrlCache.size >= MAX_URL_CACHE_SIZE) {
         const firstKey = resolvedUrlCache.keys().next().value;
@@ -421,8 +443,268 @@ export async function fetchRoadRouteCoordinates(
   return [];
 }
 
+export interface AddressSector {
+  id: string;
+  name: string;
+  color: string;
+  polygon: number[][];
+  is_active: boolean;
+  priority: number;
+  description?: string | null;
+  created_at?: string;
+}
+
+let activeAddressSectors: AddressSector[] = [];
+
+export function getAddressSectors(): AddressSector[] {
+  return activeAddressSectors;
+}
+
+function computePolygonApproxArea(polygon: number[][]): number {
+  if (!Array.isArray(polygon) || polygon.length < 3) return Infinity;
+  let area = 0;
+  for (let i = 0; i < polygon.length; i++) {
+    const [x1, y1] = polygon[i];
+    const [x2, y2] = polygon[(i + 1) % polygon.length];
+    area += x1 * y2 - x2 * y1;
+  }
+  return Math.abs(area) / 2;
+}
+
+function computePolygonCentroidDistSq(lat: number, lng: number, polygon: number[][]): number {
+  if (!Array.isArray(polygon) || polygon.length === 0) return Infinity;
+  let sLat = 0;
+  let sLng = 0;
+  for (const pt of polygon) {
+    sLat += pt[0];
+    sLng += pt[1];
+  }
+  const cLat = sLat / polygon.length;
+  const cLng = sLng / polygon.length;
+  return (lat - cLat) ** 2 + (lng - cLng) ** 2;
+}
+
+export function resolveAddressSectorForCoords(lat: number, lng: number): AddressSector | null {
+  if (!isValidLatLng(Number(lat), Number(lng))) return null;
+  const nLat = Number(lat);
+  const nLng = Number(lng);
+  const matches = activeAddressSectors.filter(
+    (s) =>
+      s &&
+      s.is_active !== false &&
+      Array.isArray(s.polygon) &&
+      s.polygon.length >= 3 &&
+      pointInPolygon(nLat, nLng, s.polygon)
+  );
+  if (matches.length === 0) return null;
+  if (matches.length === 1) return matches[0];
+
+  matches.sort((a, b) => {
+    const pDiff = (Number(b.priority) || 0) - (Number(a.priority) || 0);
+    if (pDiff !== 0) return pDiff;
+    const areaDiff = computePolygonApproxArea(a.polygon) - computePolygonApproxArea(b.polygon);
+    if (Math.abs(areaDiff) > 1e-10) return areaDiff;
+    return computePolygonCentroidDistSq(nLat, nLng, a.polygon) - computePolygonCentroidDistSq(nLat, nLng, b.polygon);
+  });
+  return matches[0];
+}
+
+export interface PublicInstitutionEntry {
+  name: string;
+  lat: number;
+  lng: number;
+  radiusMeters: number;
+  category?: string;
+}
+
+const ARAGUA_PUBLIC_INSTITUTIONS_BASELINE: PublicInstitutionEntry[] = [
+  // Poder Judicial, Gobierno, Alcaldías y Organismos Públicos principales de Maracay / Aragua
+  { name: 'Palacio de Justicia de Maracay', lat: 10.25435, lng: -67.59360, radiusMeters: 95, category: 'courthouse' },
+  { name: 'Gobernación del Estado Aragua', lat: 10.25395, lng: -67.59235, radiusMeters: 75, category: 'government' },
+  { name: 'Palacio de Gobierno del Estado Aragua', lat: 10.24872, lng: -67.59414, radiusMeters: 75, category: 'government' },
+  { name: 'Alcaldía del Municipio Girardot', lat: 10.25555, lng: -67.59276, radiusMeters: 80, category: 'townhall' },
+  { name: 'SAIME El Limón', lat: 10.28419, lng: -67.62165, radiusMeters: 75, category: 'government' },
+  { name: 'SAIME Maracay', lat: 10.19750, lng: -67.57365, radiusMeters: 85, category: 'government' },
+  { name: 'SAIME Cagua', lat: 10.18713, lng: -67.46198, radiusMeters: 65, category: 'government' },
+  { name: 'SAIME Mariara', lat: 10.29062, lng: -67.71865, radiusMeters: 65, category: 'government' },
+  { name: 'SENIAT Maracay', lat: 10.29072, lng: -67.56490, radiusMeters: 85, category: 'government' },
+  { name: 'INTT Maracay', lat: 10.24383, lng: -67.58946, radiusMeters: 70, category: 'government' },
+  { name: 'IVSS Oficina Regional Maracay', lat: 10.25148, lng: -67.61095, radiusMeters: 70, category: 'government' },
+  { name: 'Ministerio Público (Fiscalía) Maracay', lat: 10.25054, lng: -67.60799, radiusMeters: 70, category: 'government' },
+  { name: 'Defensoría Pública del Estado Aragua', lat: 10.25535, lng: -67.60430, radiusMeters: 65, category: 'government' },
+  { name: 'Contraloría del Estado Aragua', lat: 10.24802, lng: -67.59497, radiusMeters: 65, category: 'government' },
+  { name: 'Consejo Legislativo del Estado Aragua', lat: 10.24787, lng: -67.59403, radiusMeters: 65, category: 'government' },
+  { name: 'SETA Servicio Tributario de Aragua', lat: 10.24763, lng: -67.59787, radiusMeters: 60, category: 'government' },
+  { name: 'Registro Principal del Estado Aragua (SAREN)', lat: 10.25082, lng: -67.59624, radiusMeters: 65, category: 'government' },
+  { name: 'Registro Público Primer Circuito (SAREN)', lat: 10.24208, lng: -67.59280, radiusMeters: 60, category: 'government' },
+  { name: 'Registro Mercantil Primero de Aragua', lat: 10.24850, lng: -67.59078, radiusMeters: 60, category: 'government' },
+  { name: 'Registro Mercantil (Av. Bolívar)', lat: 10.25091, lng: -67.60005, radiusMeters: 55, category: 'government' },
+  { name: 'Registro Mercantil (Las Acacias)', lat: 10.23254, lng: -67.58458, radiusMeters: 55, category: 'government' },
+  { name: 'Notaría Pública Primera de Maracay', lat: 10.25620, lng: -67.60403, radiusMeters: 55, category: 'government' },
+  { name: 'CNE Aragua (Consejo Nacional Electoral)', lat: 10.24548, lng: -67.56684, radiusMeters: 75, category: 'government' },
+  { name: 'CICPC Aragua (Caña de Azúcar)', lat: 10.27433, lng: -67.62110, radiusMeters: 90, category: 'police' },
+  { name: 'CICPC Turmero', lat: 10.21821, lng: -67.47003, radiusMeters: 75, category: 'police' },
+  { name: 'Casa de la Moneda de Venezuela', lat: 10.25474, lng: -67.56726, radiusMeters: 90, category: 'public_building' },
+  { name: 'Ministerio de Agricultura y Tierras', lat: 10.25012, lng: -67.61212, radiusMeters: 70, category: 'government' },
+  { name: 'Hospital Central de Maracay', lat: 10.27449, lng: -67.58955, radiusMeters: 120, category: 'hospital' },
+  { name: 'Hospital Militar de Maracay', lat: 10.24725, lng: -67.57385, radiusMeters: 110, category: 'hospital' },
+  { name: 'Hospital Seguro Social Carabaño Tosta', lat: 10.24296, lng: -67.58520, radiusMeters: 105, category: 'hospital' },
+  { name: 'Hospital de Los Samanes', lat: 10.21940, lng: -67.59301, radiusMeters: 90, category: 'hospital' },
+  { name: 'Hospital de Cagua', lat: 10.17772, lng: -67.45130, radiusMeters: 85, category: 'hospital' },
+  { name: 'Maternidad La Floresta', lat: 10.26805, lng: -67.58785, radiusMeters: 80, category: 'hospital' },
+  { name: 'Seguro Social de El Limón', lat: 10.28906, lng: -67.62667, radiusMeters: 75, category: 'hospital' },
+  { name: 'Seguro Social La Ovallera', lat: 10.17114, lng: -67.57691, radiusMeters: 75, category: 'hospital' },
+  { name: 'Seguro Social de Cagua', lat: 10.15404, lng: -67.45991, radiusMeters: 75, category: 'hospital' },
+  { name: 'IPASME Maracay', lat: 10.27456, lng: -67.58741, radiusMeters: 65, category: 'hospital' },
+  { name: 'Corposalud Aragua', lat: 10.27112, lng: -67.58266, radiusMeters: 75, category: 'hospital' },
+  { name: 'Ambulatorio del Norte', lat: 10.26853, lng: -67.58127, radiusMeters: 65, category: 'hospital' },
+  { name: 'Ambulatorio de Palo Negro', lat: 10.16678, lng: -67.55765, radiusMeters: 65, category: 'hospital' },
+  { name: 'Ambulatorio de Paraparal', lat: 10.20102, lng: -67.58208, radiusMeters: 65, category: 'hospital' },
+  { name: 'CANTV Central Maracay', lat: 10.25040, lng: -67.59990, radiusMeters: 60, category: 'government' },
+  { name: 'CANTV Av. Bolívar Este', lat: 10.24756, lng: -67.58217, radiusMeters: 60, category: 'government' },
+  { name: 'Corpoelec Maracay II', lat: 10.25619, lng: -67.60403, radiusMeters: 55, category: 'government' },
+  { name: 'Corpoelec Maracay III', lat: 10.24918, lng: -67.58542, radiusMeters: 55, category: 'government' },
+  { name: 'Corpoelec Maracay IV', lat: 10.24511, lng: -67.57728, radiusMeters: 55, category: 'government' },
+  { name: 'Alcaldía de Palo Negro', lat: 10.17086, lng: -67.54678, radiusMeters: 65, category: 'townhall' },
+  { name: 'Prefectura de Palo Negro', lat: 10.17021, lng: -67.54715, radiusMeters: 55, category: 'government' },
+  { name: 'Alcaldía de Cagua', lat: 10.18755, lng: -67.46147, radiusMeters: 65, category: 'townhall' },
+  { name: 'Alcaldía de Turmero (Santiago Mariño)', lat: 10.22307, lng: -67.47530, radiusMeters: 70, category: 'townhall' },
+  { name: 'PoliAragua', lat: 10.23611, lng: -67.56477, radiusMeters: 80, category: 'police' },
+  { name: 'Cruz Roja Aragua', lat: 10.25091, lng: -67.60128, radiusMeters: 60, category: 'hospital' },
+];
+
+const PUBLIC_INSTITUTIONS_CACHE_FILE = path.join(process.cwd(), 'aragua_public_institutions.json');
+const PUBLIC_INSTITUTIONS_CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+let dynamicPublicInstitutions: PublicInstitutionEntry[] = [...ARAGUA_PUBLIC_INSTITUTIONS_BASELINE];
+
+function mergePublicInstitutionsLists(extra: PublicInstitutionEntry[]): PublicInstitutionEntry[] {
+  const merged: PublicInstitutionEntry[] = [...ARAGUA_PUBLIC_INSTITUTIONS_BASELINE];
+  for (const item of extra) {
+    if (!item || !item.name || !isValidLatLng(item.lat, item.lng)) continue;
+    const cleanName = item.name.trim();
+    if (!cleanName || /^(?:Comisaría|Policía|Módulo|Ambulatorio|Registro|Alcaldía|Prefectura)$/i.test(cleanName)) {
+      // Keep baseline entries or descriptive names (avoid overly generic single-word names if baseline already nearby)
+      const nearExisting = merged.some((m) => haversineKm(m.lat, m.lng, item.lat, item.lng) * 1000 < 90);
+      if (nearExisting) continue;
+    }
+    const duplicate = merged.some(
+      (m) =>
+        m.name.toLowerCase() === cleanName.toLowerCase() &&
+        haversineKm(m.lat, m.lng, item.lat, item.lng) * 1000 < 120
+    );
+    if (!duplicate) {
+      merged.push({
+        name: cleanName,
+        lat: item.lat,
+        lng: item.lng,
+        radiusMeters: item.radiusMeters || 65,
+        category: item.category || 'government',
+      });
+    }
+  }
+  return merged;
+}
+
+export async function initPublicInstitutionsCache(): Promise<void> {
+  // 1. Load local cache immediately ($0.00)
+  let cacheFresh = false;
+  if (fs.existsSync(PUBLIC_INSTITUTIONS_CACHE_FILE)) {
+    try {
+      const raw = JSON.parse(fs.readFileSync(PUBLIC_INSTITUTIONS_CACHE_FILE, 'utf-8'));
+      if (Array.isArray(raw?.items)) {
+        dynamicPublicInstitutions = mergePublicInstitutionsLists(raw.items);
+        if (raw.updatedAt && Date.now() - Number(raw.updatedAt) < PUBLIC_INSTITUTIONS_CACHE_TTL_MS) {
+          cacheFresh = true;
+        }
+      }
+    } catch {
+      // ignore corrupted cache
+    }
+  }
+  if (cacheFresh) return;
+
+  // 2. Background refresh from OpenStreetMap Overpass ($0.00, 0 Google API calls)
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 12000);
+  try {
+    const q = `[out:json][timeout:12];
+    (
+      node(10.12,-67.72,10.35,-67.40)["office"="government"];
+      way(10.12,-67.72,10.35,-67.40)["office"="government"];
+      node(10.12,-67.72,10.35,-67.40)["amenity"~"courthouse|townhall|public_building|police|hospital"];
+      way(10.12,-67.72,10.35,-67.40)["amenity"~"courthouse|townhall|public_building|police|hospital"];
+      node(10.12,-67.72,10.35,-67.40)["name"~"SAIME|SENIAT|Palacio de Justicia|Tribunal|Alcald|Gobernaci|Registro|Notar|IVSS|INTT|CNE|CICPC|Fiscal|Contralor|Defensor|Saren|Corpoelec|Seguro Social|Hospital Central|IPASME|CANTV",i];
+      way(10.12,-67.72,10.35,-67.40)["name"~"SAIME|SENIAT|Palacio de Justicia|Tribunal|Alcald|Gobernaci|Registro|Notar|IVSS|INTT|CNE|CICPC|Fiscal|Contralor|Defensor|Saren|Corpoelec|Seguro Social|Hospital Central|IPASME|CANTV",i];
+    );
+    out center tags;`;
+    const res = await fetch('https://overpass-api.de/api/interpreter', {
+      method: 'POST',
+      signal: controller.signal,
+      body: `data=${encodeURIComponent(q)}`,
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'User-Agent': OSM_USER_AGENT,
+      },
+    });
+    if (!res.ok) return;
+    const data = await res.json();
+    const elements = Array.isArray(data?.elements) ? data.elements : [];
+    const parsed: PublicInstitutionEntry[] = [];
+    for (const el of elements) {
+      const tags = el?.tags || {};
+      const name = String(tags.name || '').trim();
+      if (!name || STREET_PATTERNS.test(name)) continue;
+      const isStrictGovOrPublic =
+        tags.office === 'government' ||
+        /^(courthouse|townhall|public_building|police|hospital)$/i.test(String(tags.amenity || '')) ||
+        PUBLIC_INSTITUTION_PATTERNS.test(name);
+      if (!isStrictGovOrPublic) continue;
+      const lat = Number(el.lat ?? el.center?.lat);
+      const lng = Number(el.lon ?? el.center?.lon);
+      if (!isValidLatLng(lat, lng)) continue;
+      const cat = String(tags.office || tags.amenity || 'government');
+      const radiusMeters = cat === 'hospital' ? 95 : cat === 'courthouse' || cat === 'townhall' ? 80 : 65;
+      parsed.push({ name, lat, lng, radiusMeters, category: cat });
+    }
+    if (parsed.length > 0) {
+      dynamicPublicInstitutions = mergePublicInstitutionsLists(parsed);
+      try {
+        fs.writeFileSync(
+          PUBLIC_INSTITUTIONS_CACHE_FILE,
+          JSON.stringify({ updatedAt: Date.now(), items: parsed }, null, 2),
+          'utf-8'
+        );
+      } catch {
+        // ignore file write issues
+      }
+    }
+  } catch {
+    // non-fatal background enrichment
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
+export function resolvePublicInstitutionForCoords(lat: number, lng: number): PublicInstitutionEntry | null {
+  if (!isValidLatLng(Number(lat), Number(lng))) return null;
+  const nLat = Number(lat);
+  const nLng = Number(lng);
+  let best: PublicInstitutionEntry | null = null;
+  let bestDistMeters = Infinity;
+  for (const inst of dynamicPublicInstitutions) {
+    // Fast bounding precheck (~0.002 deg ~ 220m)
+    if (Math.abs(nLat - inst.lat) > 0.0022 || Math.abs(nLng - inst.lng) > 0.0022) continue;
+    const distMeters = haversineKm(nLat, nLng, inst.lat, inst.lng) * 1000;
+    if (distMeters <= inst.radiusMeters && distMeters < bestDistMeters) {
+      best = inst;
+      bestDistMeters = distMeters;
+    }
+  }
+  return best;
+}
+
 // In-memory LRU cache for Reverse Geocoding (<= 7 days, strictly under Google Maps 30-day ToS cache limit)
-export type ReverseGeocodeSource = 'google' | 'osm' | 'fallback';
+export type ReverseGeocodeSource = 'public_institution' | 'sector_polygon' | 'google' | 'osm' | 'fallback';
 
 const MAX_GEOCODE_CACHE_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 
@@ -466,22 +748,28 @@ const WELL_KNOWN_ZONES_REGEX = /^(Terminal(?:\s+Central)?\s+de\s+Maracay|Base Ar
 
 const LANDMARK_PATTERNS = /^(?:Terminal\b|C\.?C\.?(?=\s|$)|Centro Comercial\b|Hospital\b|Cl[ií]nica\b|Universidad\b|Aeropuerto\b|Hotel\b|Estadio\b|Cuartel\b|Ambulatorio\b|Polideportivo\b|Maestranza\b|Obelisco\b|Hyper\s*Jumbo\b|Unicentro\b|Las\s+Am[eé]ricas\b)/i;
 
+const PUBLIC_INSTITUTION_PATTERNS = /\b(?:Palacio\s+de\s+Justicia|Palacio\s+de\s+Gobierno|SAIME|SENIAT|IVSS|INTT|SAREN|SETA|C\.?N\.?E\.?|Consejo\s+Nacional\s+Electoral|CICPC|C\.I\.C\.P\.C\.?|SEBIN|DIGECIM|GNB|Guardia\s+Nacional|Poli(?:c[ií]a|Aragua)|Alcald[ií]a|Gobernaci[oó]n|Prefectura|Ministerio\s+P[uú]blico|Ministerio\s+de|Fiscal[ií]a|Tribunal(?:es)?|Juzgado|Defensor[ií]a|Contralor[ií]a|Procuradur[ií]a|Consejo\s+Legislativo|Registro\s+(?:Principal|P[uú]blico|Civil|Mercantil|Inmobiliario|SAREN)|Notar[ií]a|Seguro\s+Social|Hospital(?:\s+(?:Central|Militar|del|de))?|Ambulatorio|CDI\b|IPASME|Corposalud|Corpoelec|CANTV|Hidrocentro|Ipostel|SUNDDE|SUNAGRO|Casa\s+de\s+la\s+Moneda|Bomberos|Protecci[oó]n\s+Civil|Cruz\s+Roja|Cuartel|Base\s+A[eé]rea|Banco\s+(?:de\s+Venezuela|Bicentenario|del\s+Tesoro|Central))\b/i;
+
 const REDUNDANT_LOCAL_PATTERNS = /^(?:Maracay|Aragua|Estado\s+Aragua)$/i;
 
 const OBSCURE_MICRO_ZONE_REGEX = /^(?:Barrio|Sector|Parcelamiento|Callej[oó]n|Vereda|Pasaje|Conjunto(?:\s+Residencial(?:\s+y\s+Comercial)?)?|Residencias|Res\.?|Condominio|Edificio|Bloque|Manzana|Poligonal|Antiguo|Etapa|Zona Industrial|R[ií]o|Quebrada|Ca[nñ]o)(?=\s|$)|\b(?:C\.?\s*A\.?|S\.?\s*A\.?|S\.?\s*R\.?\s*L\.?)$/i;
 
-
+export function isPublicInstitutionName(name?: string | null): boolean {
+  if (!name || typeof name !== 'string') return false;
+  return PUBLIC_INSTITUTION_PATTERNS.test(name.trim());
+}
 
 export function isLandmarkName(name?: string | null): boolean {
   if (!name || typeof name !== 'string') return false;
-  return LANDMARK_PATTERNS.test(name.trim());
+  const s = name.trim();
+  return LANDMARK_PATTERNS.test(s) || PUBLIC_INSTITUTION_PATTERNS.test(s);
 }
 
 export function isObscureMicroZone(name?: string | null): boolean {
   if (!name || typeof name !== 'string') return false;
   const s = name.trim();
   if (!s) return true;
-  if (WELL_KNOWN_ZONES_REGEX.test(s) || LANDMARK_PATTERNS.test(s)) return false;
+  if (WELL_KNOWN_ZONES_REGEX.test(s) || LANDMARK_PATTERNS.test(s) || PUBLIC_INSTITUTION_PATTERNS.test(s)) return false;
   if (OBSCURE_MICRO_ZONE_REGEX.test(s)) return true;
   return false;
 }
@@ -724,7 +1012,7 @@ export function cleanFormattedAddress(raw?: string | null): string {
       externalStates.push(part.replace(/^Estado\s+/i, ''));
     } else if (STREET_PATTERNS.test(part)) {
       streets.push(part);
-    } else if (LANDMARK_PATTERNS.test(part)) {
+    } else if (LANDMARK_PATTERNS.test(part) || PUBLIC_INSTITUTION_PATTERNS.test(part)) {
       landmarks.push(part);
     } else if (WELL_KNOWN_ZONES_REGEX.test(part)) {
       knownSectors.push(part);
@@ -869,11 +1157,22 @@ export function resolveCleanOrderLocation(
   );
 
   // 2. Always resolve the clean location name for the coordinates (independent of customer reference)
+  const matchedPublicOrg =
+    nLat != null && nLng != null ? resolvePublicInstitutionForCoords(nLat, nLng) : null;
+  const matchedSector =
+    nLat != null && nLng != null ? resolveAddressSectorForCoords(nLat, nLng) : null;
+
   const cleanedText =
     !isPlaceholderText && !textIsManualCustomerRef ? cleanFormattedAddress(strippedText) : '';
 
   let chosenLabel = '';
-  if (cleanedText && LANDMARK_PATTERNS.test(cleanedText)) {
+  if (cleanedText && PUBLIC_INSTITUTION_PATTERNS.test(cleanedText)) {
+    chosenLabel = cleanedText;
+  } else if (matchedPublicOrg?.name) {
+    chosenLabel = matchedPublicOrg.name.trim();
+  } else if (matchedSector?.name) {
+    chosenLabel = matchedSector.name.trim();
+  } else if (cleanedText && (LANDMARK_PATTERNS.test(cleanedText) || PUBLIC_INSTITUTION_PATTERNS.test(cleanedText))) {
     chosenLabel = cleanedText;
   } else if (cleanedText && !/^Maracay$/i.test(cleanedText)) {
     chosenLabel = cleanedText;
@@ -970,7 +1269,7 @@ async function reverseGeocodeWithGoogleV4(
     const results: GoogleGeocodeV4Result[] = Array.isArray(data?.results) ? data.results : [];
     if (results.length === 0) return null;
 
-    // 1. Notable Landmarks (Terminal de Maracay, Centros Comerciales, Hospitales, etc.)
+    // 1. Notable Landmarks & Public Institutions (Palacio de Justicia, SAIME, SENIAT, Terminal, Hospitales, etc.)
     for (const item of results) {
       const comps = Array.isArray(item.addressComponents) ? item.addressComponents : [];
       for (const comp of comps) {
@@ -979,13 +1278,20 @@ async function reverseGeocodeWithGoogleV4(
           types.includes('establishment') ||
           types.includes('point_of_interest') ||
           types.includes('premise') ||
+          types.includes('local_government_office') ||
+          types.includes('courthouse') ||
+          types.includes('city_hall') ||
+          types.includes('police') ||
+          types.includes('hospital') ||
+          types.includes('embassy') ||
+          types.includes('post_office') ||
           types.includes('bus_station') ||
           types.includes('transit_station');
         if (!isPlaceComp || types.includes('plus_code') || types.includes('route') || types.includes('street_number')) {
           continue;
         }
         const candidate = cleanGoogleComponentText(comp.longText || comp.shortText);
-        if (candidate && LANDMARK_PATTERNS.test(candidate)) {
+        if (candidate && (LANDMARK_PATTERNS.test(candidate) || PUBLIC_INSTITUTION_PATTERNS.test(candidate))) {
           return { label: candidate, specificity: 'landmark' };
         }
       }
@@ -1067,10 +1373,39 @@ export async function reverseGeocodeCoords(
   formatted_address: string;
   short_address: string;
   source?: ReverseGeocodeSource;
+  matched_sector?: string;
+  matched_public_institution?: string;
 } | null> {
   if (!isValidLatLng(Number(lat), Number(lng))) return null;
   const nLat = Number(lat);
   const nLng = Number(lng);
+
+  // 0a. Public Institutions / Government Buildings ($0.00, 0 Google API calls — takes priority even inside sector polygons)
+  const matchedPublicOrg = resolvePublicInstitutionForCoords(nLat, nLng);
+  if (matchedPublicOrg && matchedPublicOrg.name) {
+    const orgName = matchedPublicOrg.name.trim();
+    const shortOrg = orgName.length > 48 ? `${orgName.slice(0, 45).trim()}...` : orgName;
+    return {
+      formatted_address: orgName,
+      short_address: shortOrg,
+      source: 'public_institution',
+      matched_public_institution: orgName,
+    };
+  }
+
+  // 0b. User-drawn polygons from Config > Mapa > Direcciones ($0.00, 0 Google API calls)
+  const matchedSector = resolveAddressSectorForCoords(nLat, nLng);
+  if (matchedSector && matchedSector.name) {
+    const sectorName = matchedSector.name.trim();
+    const shortSector = sectorName.length > 48 ? `${sectorName.slice(0, 45).trim()}...` : sectorName;
+    return {
+      formatted_address: sectorName,
+      short_address: shortSector,
+      source: 'sector_polygon',
+      matched_sector: sectorName,
+    };
+  }
+
   const cacheKey = `${nLat.toFixed(4)},${nLng.toFixed(4)}`;
 
   const cached = reverseGeocodeCache.get(cacheKey);
@@ -1284,6 +1619,12 @@ export interface PlaceSearchResult {
 
 const placeSearchCache = new Map<string, { results: PlaceSearchResult[]; cachedAt: number }>();
 const MAX_PLACE_SEARCH_CACHE_SIZE = 400;
+
+export function setAddressSectors(sectors: AddressSector[]): void {
+  activeAddressSectors = Array.isArray(sectors) ? sectors : [];
+  reverseGeocodeCache.clear();
+  placeSearchCache.clear();
+}
 
 export async function searchPlacesByText(
   query: string,

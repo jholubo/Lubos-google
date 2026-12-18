@@ -127,6 +127,8 @@ function DeliveryMapRulesInner({ isLoaded, loadError }) {
 
   // Map reference
   const mapRef = useRef(null);
+  const drawingPolylineRef = useRef(null);
+  const drawingPolygonRef = useRef(null);
 
   // Fetch zones and app settings
   const fetchZones = useCallback(async () => {
@@ -247,6 +249,36 @@ function DeliveryMapRulesInner({ isLoaded, loadError }) {
   // Undo Last Point in Drawing
   const undoLastPoint = () => {
     setDrawingPoints((prev) => prev.slice(0, -1));
+  };
+
+  const handleDrawingVertexDrag = (index, e) => {
+    if (!e || !e.latLng) return;
+    const lat = typeof e.latLng.lat === 'function' ? e.latLng.lat() : e.latLng.lat;
+    const lng = typeof e.latLng.lng === 'function' ? e.latLng.lng() : e.latLng.lng;
+    if (typeof lat !== 'number' || typeof lng !== 'number') return;
+    const livePath = drawingPoints.map(([pLat, pLng], i) =>
+      i === index ? { lat, lng } : { lat: pLat, lng: pLng }
+    );
+    try { drawingPolylineRef.current?.setPath?.(livePath); } catch {}
+    try { if (livePath.length >= 3) drawingPolygonRef.current?.setPath?.(livePath); } catch {}
+  };
+
+  const handleDrawingVertexDragEnd = (index, e) => {
+    if (!e || !e.latLng) return;
+    const lat = typeof e.latLng.lat === 'function' ? e.latLng.lat() : e.latLng.lat;
+    const lng = typeof e.latLng.lng === 'function' ? e.latLng.lng() : e.latLng.lng;
+    if (typeof lat !== 'number' || typeof lng !== 'number') return;
+    setDrawingPoints((prev) => {
+      const next = [...prev];
+      next[index] = [lat, lng];
+      return next;
+    });
+  };
+
+  const handleDeleteDrawingVertex = (index, e) => {
+    e?.stopPropagation?.();
+    setDrawingPoints((prev) => prev.filter((_, i) => i !== index));
+    toast.info(`Punto ${index + 1} eliminado`);
   };
 
   // Start Editing Polygon Vertices on the map for an existing zone
@@ -833,8 +865,10 @@ function DeliveryMapRulesInner({ isLoaded, loadError }) {
                     {computePolygonCenter(zone.polygon) && (
                       <Marker
                         position={computePolygonCenter(zone.polygon)}
+                        clickable={activeMode === 'view' || activeMode === 'simulating'}
+                        zIndex={50}
                         onClick={(e) => {
-                          if (activeMode === 'simulating' || activeMode === 'drawing' || activeMode === 'editing_polygon') {
+                          if (activeMode === 'simulating') {
                             handleMapClick(e);
                           } else {
                             setSelectedZone(zone);
@@ -937,17 +971,20 @@ function DeliveryMapRulesInner({ isLoaded, loadError }) {
                 <>
                   {drawingPoints.length >= 2 && (
                     <Polyline
+                      onLoad={(inst) => { drawingPolylineRef.current = inst; }}
                       path={drawingPoints.map(([lat, lng]) => ({ lat, lng }))}
                       options={{
                         strokeColor: selectedColor,
                         strokeWeight: 2.5,
                         strokeOpacity: 0.9,
+                        clickable: false,
                       }}
                     />
                   )}
 
                   {drawingPoints.length >= 3 && (
                     <Polygon
+                      onLoad={(inst) => { drawingPolygonRef.current = inst; }}
                       paths={drawingPoints.map(([lat, lng]) => ({ lat, lng }))}
                       options={{
                         fillColor: selectedColor,
@@ -955,7 +992,9 @@ function DeliveryMapRulesInner({ isLoaded, loadError }) {
                         strokeColor: selectedColor,
                         strokeWeight: 2,
                         strokeOpacity: 0.8,
+                        clickable: true,
                       }}
+                      onClick={handleMapClick}
                     />
                   )}
 
@@ -963,6 +1002,13 @@ function DeliveryMapRulesInner({ isLoaded, loadError }) {
                     <Marker
                       key={`pt-${idx}`}
                       position={{ lat, lng }}
+                      draggable={true}
+                      raiseOnDrag={true}
+                      zIndex={1000 + idx}
+                      cursor="grab"
+                      onDrag={(e) => handleDrawingVertexDrag(idx, e)}
+                      onDragEnd={(e) => handleDrawingVertexDragEnd(idx, e)}
+                      onRightClick={(e) => handleDeleteDrawingVertex(idx, e)}
                       label={{
                         text: String(idx + 1),
                         color: '#ffffff',
@@ -973,7 +1019,7 @@ function DeliveryMapRulesInner({ isLoaded, loadError }) {
                         window.google
                           ? {
                               path: window.google.maps.SymbolPath.CIRCLE,
-                              scale: 10,
+                              scale: 11,
                               fillColor: selectedColor,
                               fillOpacity: 1,
                               strokeColor: '#ffffff',
@@ -981,6 +1027,7 @@ function DeliveryMapRulesInner({ isLoaded, loadError }) {
                             }
                           : undefined
                       }
+                      title={`Punto ${idx + 1} (Mantén presionado para mover / Clic derecho para borrar)`}
                     />
                   ))}
                 </>
