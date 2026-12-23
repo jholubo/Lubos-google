@@ -96,15 +96,28 @@
       "maps_url": "https://www.google.com/maps?q=10.253188,-67.583194",
       "lat": 10.253188,
       "lng": -67.583194,
-      "label": "Unicentro",
-      "short_address": "Unicentro",
-      "full_address": "Unicentro",
-      "formatted_address": "Unicentro",
+      "label": "CC Unicentro",
+      "short_address": "CC Unicentro",
+      "full_address": "CC Unicentro",
+      "formatted_address": "CC Unicentro",
       "used_count": 1,
       "last_used_at": "2026-12-11T18:58:14.191Z"
     }
   ],
   "d20b0898-6e6e-41ba-a8b9-8210e2f84217": [
+    {
+      "id": "loc-1797795132676-crk6",
+      "url": "https://www.google.com/maps?q=10.229877,-67.57462",
+      "maps_url": "https://www.google.com/maps?q=10.229877,-67.57462",
+      "lat": 10.229877,
+      "lng": -67.57462,
+      "label": "Piñonal",
+      "short_address": "Piñonal",
+      "full_address": "Piñonal",
+      "formatted_address": "Piñonal",
+      "used_count": 1,
+      "last_used_at": "2026-12-20T19:32:12.676Z"
+    },
     {
       "id": "loc-1796927189873-yr87",
       "url": "https://www.google.com/maps?q=10.254741,-67.591106",
@@ -121,15 +134,28 @@
   ],
   "098bca47-f74a-4982-8634-aa7fb2edf7dc": [
     {
+      "id": "loc-1797717805503",
+      "url": "https://www.google.com/maps?q=10.239317,-67.560066",
+      "maps_url": "https://www.google.com/maps?q=10.239317,-67.560066",
+      "lat": 10.239317,
+      "lng": -67.560066,
+      "label": "San Jacinto",
+      "short_address": "San Jacinto",
+      "full_address": "San Jacinto",
+      "formatted_address": "San Jacinto",
+      "used_count": 1,
+      "last_used_at": "2026-12-19T22:03:25.492Z"
+    },
+    {
       "id": "loc-10.256187--67.648437",
       "url": "https://www.google.com/maps?q=10.256187,-67.648437",
       "maps_url": "https://www.google.com/maps?q=10.256187,-67.648437",
       "lat": 10.256187,
       "lng": -67.648437,
-      "label": "San Vicente",
-      "short_address": "San Vicente",
-      "full_address": "San Vicente",
-      "formatted_address": "San Vicente",
+      "label": "Base Sucre",
+      "short_address": "Base Sucre",
+      "full_address": "Base Sucre",
+      "formatted_address": "Base Sucre",
       "used_count": 1,
       "last_used_at": "2026-12-14T01:02:15.104Z"
     },
@@ -199,10 +225,10 @@
       "maps_url": "https://www.google.com/maps?q=10.254098,-67.583507",
       "lat": 10.254098,
       "lng": -67.583507,
-      "label": "Unicentro",
-      "short_address": "Unicentro",
-      "full_address": "Unicentro",
-      "formatted_address": "Unicentro",
+      "label": "CC Unicentro",
+      "short_address": "CC Unicentro",
+      "full_address": "CC Unicentro",
+      "formatted_address": "CC Unicentro",
       "used_count": 1,
       "last_used_at": "2026-12-11T21:58:36.432Z"
     }
@@ -973,10 +999,10 @@
       "maps_url": "https://www.google.com/maps?q=10.231698,-67.582413",
       "lat": 10.231698,
       "lng": -67.582413,
-      "label": "Las Acasias",
-      "short_address": "Las Acasias",
-      "full_address": "Las Acasias",
-      "formatted_address": "Las Acasias",
+      "label": "Módulo Las Acacias",
+      "short_address": "Módulo Las Acacias",
+      "full_address": "Módulo Las Acacias",
+      "formatted_address": "Módulo Las Acacias",
       "used_count": 1,
       "last_used_at": "2026-12-14T01:02:15.079Z"
     }
@@ -1241,10 +1267,10 @@
       "maps_url": "https://www.google.com/maps?q=10.254083,-67.584577",
       "lat": 10.254083,
       "lng": -67.584577,
-      "label": "Hyper Jumbo",
-      "short_address": "Hyper Jumbo",
-      "full_address": "Hyper Jumbo",
-      "formatted_address": "Hyper Jumbo",
+      "label": "CC Hyper Jumbo",
+      "short_address": "CC Hyper Jumbo",
+      "full_address": "CC Hyper Jumbo",
+      "formatted_address": "CC Hyper Jumbo",
       "used_count": 1,
       "last_used_at": "2026-12-14T01:04:40.601Z"
     }
@@ -1331,10 +1357,10 @@
       "maps_url": "https://www.google.com/maps?q=10.256515,-67.645855",
       "lat": 10.256515,
       "lng": -67.645855,
-      "label": "San Vicente",
-      "short_address": "San Vicente",
-      "full_address": "San Vicente",
-      "formatted_address": "San Vicente",
+      "label": "Base Sucre",
+      "short_address": "Base Sucre",
+      "full_address": "Base Sucre",
+      "formatted_address": "Base Sucre",
       "used_count": 1,
       "last_used_at": "2026-12-14T01:02:15.081Z"
     }
@@ -1552,10 +1578,10 @@
       "maps_url": "https://www.google.com/maps?q=10.254981,-67.583084",
       "lat": 10.254981,
       "lng": -67.583084,
-      "label": "Unicentro",
-      "short_address": "Unicentro",
-      "full_address": "Unicentro",
-      "formatted_address": "Unicentro",
+      "label": "CC Unicentro",
+      "short_address": "CC Unicentro",
+      "full_address": "CC Unicentro",
+      "formatted_address": "CC Unicentro",
       "used_count": 1,
       "last_used_at": "2026-12-14T01:02:15.081Z"
     }
@@ -1777,10 +1803,10 @@
       "maps_url": "https://www.google.com/maps?q=10.253254,-67.583337",
       "lat": 10.253254,
       "lng": -67.583337,
-      "label": "Unicentro",
-      "short_address": "Unicentro",
-      "full_address": "Unicentro",
-      "formatted_address": "Unicentro",
+      "label": "CC Unicentro",
+      "short_address": "CC Unicentro",
+      "full_address": "CC Unicentro",
+      "formatted_address": "CC Unicentro",
       "used_count": 1,
       "last_used_at": "2026-12-14T01:02:15.086Z"
     }
@@ -2450,8 +2476,8 @@
       "short_address": "Andrés Bello",
       "full_address": "Andrés Bello",
       "formatted_address": "Andrés Bello",
-      "used_count": 1,
-      "last_used_at": "2026-12-14T01:02:15.090Z"
+      "used_count": 2,
+      "last_used_at": "2026-12-19T17:03:13.579Z"
     }
   ],
   "1a549425-3f8f-452d-ba11-c5f69e08a87c": [
@@ -2495,8 +2521,8 @@
       "short_address": "La Candelaria, El limón",
       "full_address": "La Candelaria, El limón",
       "formatted_address": "La Candelaria, El limón",
-      "used_count": 1,
-      "last_used_at": "2026-12-14T01:04:40.622Z"
+      "used_count": 2,
+      "last_used_at": "2026-12-22T15:25:14.438Z"
     }
   ],
   "1a95bd32-ce9b-4f82-aede-a0f5cb7f9e6f": [
@@ -2581,10 +2607,10 @@
       "maps_url": "https://www.google.com/maps?q=10.253304,-67.583816",
       "lat": 10.253304,
       "lng": -67.583816,
-      "label": "Unicentro",
-      "short_address": "Unicentro",
-      "full_address": "Unicentro",
-      "formatted_address": "Unicentro",
+      "label": "CC Unicentro",
+      "short_address": "CC Unicentro",
+      "full_address": "CC Unicentro",
+      "formatted_address": "CC Unicentro",
       "used_count": 1,
       "last_used_at": "2026-12-14T01:04:40.622Z"
     }
@@ -3048,8 +3074,8 @@
       "short_address": "La Romana",
       "full_address": "La Romana",
       "formatted_address": "La Romana",
-      "used_count": 1,
-      "last_used_at": "2026-12-14T01:02:15.092Z"
+      "used_count": 2,
+      "last_used_at": "2026-12-20T18:49:18.273Z"
     }
   ],
   "0d68951a-59d7-40c1-af16-a58301774e4d": [
@@ -3149,10 +3175,10 @@
       "maps_url": "https://www.google.com/maps?q=10.25568,-67.630592",
       "lat": 10.25568,
       "lng": -67.630592,
-      "label": "San Vicente",
-      "short_address": "San Vicente",
-      "full_address": "San Vicente",
-      "formatted_address": "San Vicente",
+      "label": "Base Sucre",
+      "short_address": "Base Sucre",
+      "full_address": "Base Sucre",
+      "formatted_address": "Base Sucre",
       "used_count": 1,
       "last_used_at": "2026-12-14T01:04:40.628Z"
     }
@@ -3605,6 +3631,19 @@
   ],
   "1dbf4389-81ea-409f-ab2c-60ea478bc461": [
     {
+      "id": "loc-10.219013--67.57814",
+      "url": "https://www.google.com/maps?q=10.219133,-67.578049",
+      "maps_url": "https://www.google.com/maps?q=10.219133,-67.578049",
+      "lat": 10.219133,
+      "lng": -67.578049,
+      "label": "Los Samanes",
+      "short_address": "Los Samanes",
+      "full_address": "Los Samanes",
+      "formatted_address": "Los Samanes",
+      "used_count": 2,
+      "last_used_at": "2026-12-22T18:29:45.478Z"
+    },
+    {
       "id": "loc-10.222367--67.538864",
       "url": "https://www.google.com/maps?q=10.222367,-67.538864",
       "maps_url": "https://www.google.com/maps?q=10.222367,-67.538864",
@@ -3614,19 +3653,6 @@
       "short_address": "La Morita",
       "full_address": "La Morita",
       "formatted_address": "La Morita",
-      "used_count": 1,
-      "last_used_at": "2026-12-14T01:04:40.604Z"
-    },
-    {
-      "id": "loc-10.219013--67.57814",
-      "url": "https://www.google.com/maps?q=10.219013,-67.57814",
-      "maps_url": "https://www.google.com/maps?q=10.219013,-67.57814",
-      "lat": 10.219013,
-      "lng": -67.57814,
-      "label": "Los Samanes",
-      "short_address": "Los Samanes",
-      "full_address": "Los Samanes",
-      "formatted_address": "Los Samanes",
       "used_count": 1,
       "last_used_at": "2026-12-14T01:04:40.604Z"
     }
@@ -4035,10 +4061,10 @@
       "maps_url": "https://www.google.com/maps?q=10.254948,-67.583908",
       "lat": 10.254948,
       "lng": -67.583908,
-      "label": "Hyper Jumbo",
-      "short_address": "Hyper Jumbo",
-      "full_address": "Hyper Jumbo",
-      "formatted_address": "Hyper Jumbo",
+      "label": "CC Hyper Jumbo",
+      "short_address": "CC Hyper Jumbo",
+      "full_address": "CC Hyper Jumbo",
+      "formatted_address": "CC Hyper Jumbo",
       "used_count": 1,
       "last_used_at": "2026-12-14T01:04:40.623Z"
     }
@@ -4123,10 +4149,10 @@
       "maps_url": "https://www.google.com/maps?q=10.256874,-67.648064",
       "lat": 10.256874,
       "lng": -67.648064,
-      "label": "San Vicente",
-      "short_address": "San Vicente",
-      "full_address": "San Vicente",
-      "formatted_address": "San Vicente",
+      "label": "Base Sucre",
+      "short_address": "Base Sucre",
+      "full_address": "Base Sucre",
+      "formatted_address": "Base Sucre",
       "used_count": 1,
       "last_used_at": "2026-12-14T01:04:40.625Z"
     }
@@ -5006,10 +5032,10 @@
       "maps_url": "https://www.google.com/maps?q=10.252845,-67.597534",
       "lat": 10.252845,
       "lng": -67.597534,
-      "label": "Calicanto",
-      "short_address": "Calicanto",
-      "full_address": "Calicanto",
-      "formatted_address": "Calicanto",
+      "label": "Comisaria 19 de Abril",
+      "short_address": "Comisaria 19 de Abril",
+      "full_address": "Comisaria 19 de Abril",
+      "formatted_address": "Comisaria 19 de Abril",
       "used_count": 1,
       "last_used_at": "2026-12-12T22:37:32.931Z"
     }
@@ -5036,10 +5062,10 @@
       "maps_url": "https://www.google.com/maps?q=10.254113,-67.584597",
       "lat": 10.254113,
       "lng": -67.584597,
-      "label": "Hyper Jumbo",
-      "short_address": "Hyper Jumbo",
-      "full_address": "Hyper Jumbo",
-      "formatted_address": "Hyper Jumbo",
+      "label": "CC Hyper Jumbo",
+      "short_address": "CC Hyper Jumbo",
+      "full_address": "CC Hyper Jumbo",
+      "formatted_address": "CC Hyper Jumbo",
       "used_count": 1,
       "last_used_at": "2026-12-12T22:37:34.407Z"
     }
@@ -5277,10 +5303,10 @@
       "maps_url": "https://www.google.com/maps?q=10.252461,-67.59821",
       "lat": 10.252461,
       "lng": -67.59821,
-      "label": "La Democracia",
-      "short_address": "La Democracia",
-      "full_address": "La Democracia",
-      "formatted_address": "La Democracia",
+      "label": "Comisaria 19 de Abril",
+      "short_address": "Comisaria 19 de Abril",
+      "full_address": "Comisaria 19 de Abril",
+      "formatted_address": "Comisaria 19 de Abril",
       "used_count": 1,
       "last_used_at": "2026-12-12T22:37:50.477Z"
     }
@@ -5783,8 +5809,8 @@
       "short_address": "La Morita",
       "full_address": "La Morita",
       "formatted_address": "La Morita",
-      "used_count": 4,
-      "last_used_at": "2026-12-12T22:38:28.969Z"
+      "used_count": 5,
+      "last_used_at": "2026-12-22T19:37:56.841Z"
     }
   ],
   "2f6b066d-9077-4592-8ede-9eb0e7828c14": [
@@ -6116,16 +6142,16 @@
   "417ba483-64c3-4b35-9ef5-b065cca9ca65": [
     {
       "id": "loc-1797115484679-janb",
-      "url": "https://www.google.com/maps?q=10.245202,-67.561828",
-      "maps_url": "https://www.google.com/maps?q=10.245202,-67.561828",
-      "lat": 10.245202,
-      "lng": -67.561828,
+      "url": "https://www.google.com/maps?q=10.245184,-67.561856",
+      "maps_url": "https://www.google.com/maps?q=10.245184,-67.561856",
+      "lat": 10.245184,
+      "lng": -67.561856,
       "label": "Montaña Fresca",
       "short_address": "Montaña Fresca",
       "full_address": "Montaña Fresca",
       "formatted_address": "Montaña Fresca",
-      "used_count": 2,
-      "last_used_at": "2026-12-12T22:44:45.579Z"
+      "used_count": 3,
+      "last_used_at": "2026-12-18T22:18:49.078Z"
     }
   ],
   "3e354b21-fb6a-4215-b780-a7b43b1897d3": [
@@ -7191,10 +7217,10 @@
       "maps_url": "https://www.google.com/maps?q=10.25348,-67.583763",
       "lat": 10.25348,
       "lng": -67.583763,
-      "label": "Unicentro",
-      "short_address": "Unicentro",
-      "full_address": "Unicentro",
-      "formatted_address": "Unicentro",
+      "label": "CC Unicentro",
+      "short_address": "CC Unicentro",
+      "full_address": "CC Unicentro",
+      "formatted_address": "CC Unicentro",
       "used_count": 1,
       "last_used_at": "2026-12-12T22:39:46.734Z"
     }
@@ -7276,6 +7302,19 @@
   ],
   "45f56a90-5b93-401e-828a-701a752a423c": [
     {
+      "id": "loc-1797115622978-jhzs",
+      "url": "https://www.google.com/maps?q=10.2455,-67.60231",
+      "maps_url": "https://www.google.com/maps?q=10.2455,-67.60231",
+      "lat": 10.2455,
+      "lng": -67.60231,
+      "label": "Barrio la Libertad",
+      "short_address": "Barrio la Libertad",
+      "full_address": "Barrio la Libertad",
+      "formatted_address": "Barrio la Libertad",
+      "used_count": 3,
+      "last_used_at": "2026-12-22T19:58:50.566Z"
+    },
+    {
       "id": "loc-1797115629780-xws3",
       "url": "https://www.google.com/maps?q=10.259968,-67.591314",
       "maps_url": "https://www.google.com/maps?q=10.259968,-67.591314",
@@ -7287,19 +7326,6 @@
       "formatted_address": "La Soledad",
       "used_count": 1,
       "last_used_at": "2026-12-12T22:47:09.780Z"
-    },
-    {
-      "id": "loc-1797115622978-jhzs",
-      "url": "https://www.google.com/maps?q=10.2455,-67.60231",
-      "maps_url": "https://www.google.com/maps?q=10.2455,-67.60231",
-      "lat": 10.2455,
-      "lng": -67.60231,
-      "label": "Barrio la Libertad",
-      "short_address": "Barrio la Libertad",
-      "full_address": "Barrio la Libertad",
-      "formatted_address": "Barrio la Libertad",
-      "used_count": 2,
-      "last_used_at": "2026-12-12T22:47:06.278Z"
     }
   ],
   "3aaeb9c2-ef98-408a-bae1-c7afbfbf7ded": [
@@ -7416,8 +7442,8 @@
       "short_address": "San José",
       "full_address": "San José",
       "formatted_address": "San José",
-      "used_count": 6,
-      "last_used_at": "2026-12-12T22:39:34.121Z"
+      "used_count": 7,
+      "last_used_at": "2026-12-19T20:48:34.261Z"
     }
   ],
   "3ba4e85b-4a1a-4cab-81da-ffede88d5c59": [
@@ -7781,10 +7807,10 @@
       "maps_url": "https://www.google.com/maps?q=10.254637,-67.582077",
       "lat": 10.254637,
       "lng": -67.582077,
-      "label": "Unicentro",
-      "short_address": "Unicentro",
-      "full_address": "Unicentro",
-      "formatted_address": "Unicentro",
+      "label": "CC Unicentro",
+      "short_address": "CC Unicentro",
+      "full_address": "CC Unicentro",
+      "formatted_address": "CC Unicentro",
       "used_count": 1,
       "last_used_at": "2026-12-12T22:40:02.740Z"
     }
@@ -8049,8 +8075,8 @@
       "short_address": "Cagua",
       "full_address": "Cagua",
       "formatted_address": "Cagua",
-      "used_count": 9,
-      "last_used_at": "2026-12-12T22:44:22.178Z"
+      "used_count": 10,
+      "last_used_at": "2026-12-19T15:59:42.065Z"
     }
   ],
   "3b56efca-06d0-430f-905e-28deca1e1ad0": [
@@ -8075,10 +8101,10 @@
       "maps_url": "https://www.google.com/maps?q=10.148687,-67.560056",
       "lat": 10.148687,
       "lng": -67.560056,
-      "label": "Palo Negro",
-      "short_address": "Palo Negro",
-      "full_address": "Palo Negro",
-      "formatted_address": "Palo Negro",
+      "label": "Módulo de Residencias Palo Negro",
+      "short_address": "Módulo de Residencias Palo Negro",
+      "full_address": "Módulo de Residencias Palo Negro",
+      "formatted_address": "Módulo de Residencias Palo Negro",
       "used_count": 1,
       "last_used_at": "2026-12-12T22:40:51.731Z"
     }
@@ -8360,10 +8386,10 @@
       "maps_url": "https://www.google.com/maps?q=10.254637,-67.582077",
       "lat": 10.254637,
       "lng": -67.582077,
-      "label": "Unicentro",
-      "short_address": "Unicentro",
-      "full_address": "Unicentro",
-      "formatted_address": "Unicentro",
+      "label": "CC Unicentro",
+      "short_address": "CC Unicentro",
+      "full_address": "CC Unicentro",
+      "formatted_address": "CC Unicentro",
       "used_count": 2,
       "last_used_at": "2026-12-12T22:46:29.978Z"
     }
@@ -9035,6 +9061,19 @@
   ],
   "48631c37-fca1-42fa-8824-0dda6bae041c": [
     {
+      "id": "loc-1797629860304-tzss",
+      "url": "https://www.google.com/maps?q=10.270804,-67.621011",
+      "maps_url": "https://www.google.com/maps?q=10.270804,-67.621011",
+      "lat": 10.270804,
+      "lng": -67.621011,
+      "label": "Caña de azucar, El Limón",
+      "short_address": "Caña de azucar, El Limón",
+      "full_address": "Caña de azucar, El Limón",
+      "formatted_address": "Caña de azucar, El Limón",
+      "used_count": 1,
+      "last_used_at": "2026-12-18T21:37:40.304Z"
+    },
+    {
       "id": "loc-1797115873335-k5z9",
       "url": "https://www.google.com/maps?q=10.238406,-67.605807",
       "maps_url": "https://www.google.com/maps?q=10.238406,-67.605807",
@@ -9068,10 +9107,10 @@
       "maps_url": "https://www.google.com/maps?q=10.252905,-67.598441",
       "lat": 10.252905,
       "lng": -67.598441,
-      "label": "La Democracia",
-      "short_address": "La Democracia",
-      "full_address": "La Democracia",
-      "formatted_address": "La Democracia",
+      "label": "Comisaria 19 de Abril",
+      "short_address": "Comisaria 19 de Abril",
+      "full_address": "Comisaria 19 de Abril",
+      "formatted_address": "Comisaria 19 de Abril",
       "used_count": 1,
       "last_used_at": "2026-12-12T22:51:14.361Z"
     }
@@ -10012,10 +10051,10 @@
       "maps_url": "https://www.google.com/maps?q=10.253633,-67.583446",
       "lat": 10.253633,
       "lng": -67.583446,
-      "label": "Unicentro",
-      "short_address": "Unicentro",
-      "full_address": "Unicentro",
-      "formatted_address": "Unicentro",
+      "label": "CC Unicentro",
+      "short_address": "CC Unicentro",
+      "full_address": "CC Unicentro",
+      "formatted_address": "CC Unicentro",
       "used_count": 1,
       "last_used_at": "2026-12-12T22:52:23.345Z"
     },
@@ -10175,10 +10214,10 @@
       "maps_url": "https://www.google.com/maps?q=10.254869,-67.645529",
       "lat": 10.254869,
       "lng": -67.645529,
-      "label": "San Vicente",
-      "short_address": "San Vicente",
-      "full_address": "San Vicente",
-      "formatted_address": "San Vicente",
+      "label": "Base Sucre",
+      "short_address": "Base Sucre",
+      "full_address": "Base Sucre",
+      "formatted_address": "Base Sucre",
       "used_count": 1,
       "last_used_at": "2026-12-12T22:52:33.335Z"
     }
@@ -10366,10 +10405,10 @@
       "maps_url": "https://www.google.com/maps?q=10.254603,-67.581457",
       "lat": 10.254603,
       "lng": -67.581457,
-      "label": "Unicentro",
-      "short_address": "Unicentro",
-      "full_address": "Unicentro",
-      "formatted_address": "Unicentro",
+      "label": "CC Unicentro",
+      "short_address": "CC Unicentro",
+      "full_address": "CC Unicentro",
+      "formatted_address": "CC Unicentro",
       "used_count": 1,
       "last_used_at": "2026-12-12T23:03:45.719Z"
     }
@@ -10660,10 +10699,10 @@
       "maps_url": "https://www.google.com/maps?q=10.254083,-67.584577",
       "lat": 10.254083,
       "lng": -67.584577,
-      "label": "Hyper Jumbo",
-      "short_address": "Hyper Jumbo",
-      "full_address": "Hyper Jumbo",
-      "formatted_address": "Hyper Jumbo",
+      "label": "CC Hyper Jumbo",
+      "short_address": "CC Hyper Jumbo",
+      "full_address": "CC Hyper Jumbo",
+      "formatted_address": "CC Hyper Jumbo",
       "used_count": 1,
       "last_used_at": "2026-12-12T23:04:00.491Z"
     }
@@ -10896,16 +10935,16 @@
   "567d2244-3007-47c1-b21b-a6927dadec1f": [
     {
       "id": "loc-1797116656485-1hrr",
-      "url": "https://www.google.com/maps?q=10.241756,-67.560745",
-      "maps_url": "https://www.google.com/maps?q=10.241756,-67.560745",
-      "lat": 10.241756,
-      "lng": -67.560745,
+      "url": "https://www.google.com/maps?q=10.242014,-67.560899",
+      "maps_url": "https://www.google.com/maps?q=10.242014,-67.560899",
+      "lat": 10.242014,
+      "lng": -67.560899,
       "label": "San Jacinto",
       "short_address": "San Jacinto",
       "full_address": "San Jacinto",
       "formatted_address": "San Jacinto",
-      "used_count": 1,
-      "last_used_at": "2026-12-12T23:04:16.485Z"
+      "used_count": 2,
+      "last_used_at": "2026-12-20T21:03:43.237Z"
     }
   ],
   "569342de-ab33-4f2e-917a-2c6c55fcbe03": [
@@ -11633,6 +11672,19 @@
   ],
   "85f9e68a-3814-4fc1-8a9b-b405df131aa7": [
     {
+      "id": "loc-1797807237430",
+      "url": "https://www.google.com/maps?q=10.253849,-67.583717",
+      "maps_url": "https://www.google.com/maps?q=10.253849,-67.583717",
+      "lat": 10.253849,
+      "lng": -67.583717,
+      "label": "CC Unicentro",
+      "short_address": "CC Unicentro",
+      "full_address": "CC Unicentro",
+      "formatted_address": "CC Unicentro",
+      "used_count": 1,
+      "last_used_at": "2026-12-20T22:53:57.415Z"
+    },
+    {
       "id": "loc-1797186183947-drgf",
       "url": "https://www.google.com/maps?q=10.21959,-67.481481",
       "maps_url": "https://www.google.com/maps?q=10.21959,-67.481481",
@@ -12077,8 +12129,8 @@
       "short_address": "La Morita",
       "full_address": "La Morita",
       "formatted_address": "La Morita",
-      "used_count": 1,
-      "last_used_at": "2026-12-12T23:09:15.845Z"
+      "used_count": 2,
+      "last_used_at": "2026-12-22T18:35:46.123Z"
     }
   ],
   "7c4dbb7b-bbee-4510-98a6-4f7fc00a1736": [
@@ -12403,10 +12455,10 @@
       "maps_url": "https://www.google.com/maps?q=10.253953,-67.583588",
       "lat": 10.253953,
       "lng": -67.583588,
-      "label": "Unicentro",
-      "short_address": "Unicentro",
-      "full_address": "Unicentro",
-      "formatted_address": "Unicentro",
+      "label": "CC Unicentro",
+      "short_address": "CC Unicentro",
+      "full_address": "CC Unicentro",
+      "formatted_address": "CC Unicentro",
       "used_count": 1,
       "last_used_at": "2026-12-13T17:56:01.876Z"
     }
@@ -13318,8 +13370,8 @@
       "short_address": "Fundación Mendoza",
       "full_address": "Fundación Mendoza",
       "formatted_address": "Fundación Mendoza",
-      "used_count": 3,
-      "last_used_at": "2026-12-13T17:58:55.826Z"
+      "used_count": 4,
+      "last_used_at": "2026-12-19T21:39:29.663Z"
     }
   ],
   "88a612b3-4e39-4818-ab97-7d0bc34465d8": [
@@ -13704,10 +13756,10 @@
       "maps_url": "https://www.google.com/maps?q=10.254749,-67.582703",
       "lat": 10.254749,
       "lng": -67.582703,
-      "label": "Unicentro",
-      "short_address": "Unicentro",
-      "full_address": "Unicentro",
-      "formatted_address": "Unicentro",
+      "label": "CC Unicentro",
+      "short_address": "CC Unicentro",
+      "full_address": "CC Unicentro",
+      "formatted_address": "CC Unicentro",
       "used_count": 1,
       "last_used_at": "2026-12-13T17:59:49.025Z"
     }
@@ -13719,10 +13771,10 @@
       "maps_url": "https://www.google.com/maps?q=10.254637,-67.582077",
       "lat": 10.254637,
       "lng": -67.582077,
-      "label": "Unicentro",
-      "short_address": "Unicentro",
-      "full_address": "Unicentro",
-      "formatted_address": "Unicentro",
+      "label": "CC Unicentro",
+      "short_address": "CC Unicentro",
+      "full_address": "CC Unicentro",
+      "formatted_address": "CC Unicentro",
       "used_count": 1,
       "last_used_at": "2026-12-13T18:00:14.758Z"
     }
@@ -14154,10 +14206,10 @@
       "maps_url": "https://www.google.com/maps?q=10.231505,-67.582655",
       "lat": 10.231505,
       "lng": -67.582655,
-      "label": "Las Acasias",
-      "short_address": "Las Acasias",
-      "full_address": "Las Acasias",
-      "formatted_address": "Las Acasias",
+      "label": "Módulo Las Acacias",
+      "short_address": "Módulo Las Acacias",
+      "full_address": "Módulo Las Acacias",
+      "formatted_address": "Módulo Las Acacias",
       "used_count": 1,
       "last_used_at": "2026-12-13T17:56:04.058Z"
     }
@@ -14366,8 +14418,8 @@
       "short_address": "La Barraca",
       "full_address": "La Barraca",
       "formatted_address": "La Barraca",
-      "used_count": 1,
-      "last_used_at": "2026-12-13T18:46:35.088Z"
+      "used_count": 2,
+      "last_used_at": "2026-12-19T18:29:52.425Z"
     }
   ],
   "599e21e6-bc07-4386-bb0e-fcf5cf0d6309": [
@@ -14714,16 +14766,16 @@
   "5aeb743a-2a1c-4268-9fe1-492ec413e13e": [
     {
       "id": "loc-1797116706486-90jx",
-      "url": "https://www.google.com/maps?q=10.246429,-67.581384",
-      "maps_url": "https://www.google.com/maps?q=10.246429,-67.581384",
-      "lat": 10.246429,
-      "lng": -67.581384,
+      "url": "https://www.google.com/maps?q=10.246451,-67.581429",
+      "maps_url": "https://www.google.com/maps?q=10.246451,-67.581429",
+      "lat": 10.246451,
+      "lng": -67.581429,
       "label": "La Barraca",
       "short_address": "La Barraca",
       "full_address": "La Barraca",
       "formatted_address": "La Barraca",
-      "used_count": 5,
-      "last_used_at": "2026-12-12T23:05:08.494Z"
+      "used_count": 6,
+      "last_used_at": "2026-12-20T20:30:59.620Z"
     },
     {
       "id": "loc-1797116707496-1yo6",
@@ -14746,10 +14798,10 @@
       "maps_url": "https://www.google.com/maps?q=10.254045,-67.582868",
       "lat": 10.254045,
       "lng": -67.582868,
-      "label": "Unicentro",
-      "short_address": "Unicentro",
-      "full_address": "Unicentro",
-      "formatted_address": "Unicentro",
+      "label": "CC Unicentro",
+      "short_address": "CC Unicentro",
+      "full_address": "CC Unicentro",
+      "formatted_address": "CC Unicentro",
       "used_count": 1,
       "last_used_at": "2026-12-12T23:08:38.840Z"
     }
@@ -14866,10 +14918,10 @@
       "maps_url": "https://www.google.com/maps?q=10.254846,-67.583359",
       "lat": 10.254846,
       "lng": -67.583359,
-      "label": "Unicentro",
-      "short_address": "Unicentro",
-      "full_address": "Unicentro",
-      "formatted_address": "Unicentro",
+      "label": "CC Unicentro",
+      "short_address": "CC Unicentro",
+      "full_address": "CC Unicentro",
+      "formatted_address": "CC Unicentro",
       "used_count": 1,
       "last_used_at": "2026-12-13T18:28:42.236Z"
     }
@@ -15059,10 +15111,10 @@
       "maps_url": "https://www.google.com/maps?q=10.253018,-67.600698",
       "lat": 10.253018,
       "lng": -67.600698,
-      "label": "La Democracia",
-      "short_address": "La Democracia",
-      "full_address": "La Democracia",
-      "formatted_address": "La Democracia",
+      "label": "Hospital Central",
+      "short_address": "Hospital Central",
+      "full_address": "Hospital Central",
+      "formatted_address": "Hospital Central",
       "used_count": 1,
       "last_used_at": "2026-12-13T18:46:23.089Z"
     },
@@ -15143,10 +15195,10 @@
       "maps_url": "https://www.google.com/maps?q=10.252798,-67.583969",
       "lat": 10.252798,
       "lng": -67.583969,
-      "label": "Hyper Jumbo",
-      "short_address": "Hyper Jumbo",
-      "full_address": "Hyper Jumbo",
-      "formatted_address": "Hyper Jumbo",
+      "label": "CC Hyper Jumbo",
+      "short_address": "CC Hyper Jumbo",
+      "full_address": "CC Hyper Jumbo",
+      "formatted_address": "CC Hyper Jumbo",
       "used_count": 1,
       "last_used_at": "2026-12-12T23:09:05.835Z"
     }
@@ -15227,6 +15279,19 @@
     }
   ],
   "5f9401ac-f9e4-454d-9bd3-b951bf4330ad": [
+    {
+      "id": "loc-1797689940830",
+      "url": "https://www.google.com/maps?q=10.233677,-67.625113",
+      "maps_url": "https://www.google.com/maps?q=10.233677,-67.625113",
+      "lat": 10.233677,
+      "lng": -67.625113,
+      "label": "San Vicente",
+      "short_address": "San Vicente",
+      "full_address": "San Vicente",
+      "formatted_address": "San Vicente",
+      "used_count": 1,
+      "last_used_at": "2026-12-19T14:19:00.820Z"
+    },
     {
       "id": "loc-1797116957853-mk1j",
       "url": "https://www.google.com/maps?q=10.257998,-67.592203",
@@ -15509,6 +15574,19 @@
   ],
   "63bf0f3a-2284-45fd-8a56-29e4f26ab0f8": [
     {
+      "id": "loc-1797116987837-3irh",
+      "url": "https://www.google.com/maps?q=10.223605,-67.544447",
+      "maps_url": "https://www.google.com/maps?q=10.223605,-67.544447",
+      "lat": 10.223605,
+      "lng": -67.544447,
+      "label": "La Morita",
+      "short_address": "La Morita",
+      "full_address": "La Morita",
+      "formatted_address": "La Morita",
+      "used_count": 4,
+      "last_used_at": "2026-12-22T18:53:47.567Z"
+    },
+    {
       "id": "loc-1797116989864-1o45",
       "url": "https://www.google.com/maps?q=10.22096,-67.544978",
       "maps_url": "https://www.google.com/maps?q=10.22096,-67.544978",
@@ -15520,19 +15598,6 @@
       "formatted_address": "La Morita",
       "used_count": 1,
       "last_used_at": "2026-12-12T23:09:49.864Z"
-    },
-    {
-      "id": "loc-1797116987837-3irh",
-      "url": "https://www.google.com/maps?q=10.223522,-67.544466",
-      "maps_url": "https://www.google.com/maps?q=10.223522,-67.544466",
-      "lat": 10.223522,
-      "lng": -67.544466,
-      "label": "La Morita",
-      "short_address": "La Morita",
-      "full_address": "La Morita",
-      "formatted_address": "La Morita",
-      "used_count": 2,
-      "last_used_at": "2026-12-12T23:09:48.837Z"
     }
   ],
   "64176e27-9390-4135-a8da-5d147264ce35": [
@@ -15600,10 +15665,10 @@
       "maps_url": "https://www.google.com/maps?q=10.256076,-67.60347",
       "lat": 10.256076,
       "lng": -67.60347,
-      "label": "La Democracia",
-      "short_address": "La Democracia",
-      "full_address": "La Democracia",
-      "formatted_address": "La Democracia",
+      "label": "Notaría Pública Primera",
+      "short_address": "Notaría Pública Primera",
+      "full_address": "Notaría Pública Primera",
+      "formatted_address": "Notaría Pública Primera",
       "used_count": 1,
       "last_used_at": "2026-12-12T23:09:56.939Z"
     }
@@ -16766,10 +16831,10 @@
       "maps_url": "https://www.google.com/maps?q=10.255229,-67.63033",
       "lat": 10.255229,
       "lng": -67.63033,
-      "label": "San Vicente",
-      "short_address": "San Vicente",
-      "full_address": "San Vicente",
-      "formatted_address": "San Vicente",
+      "label": "Base Sucre",
+      "short_address": "Base Sucre",
+      "full_address": "Base Sucre",
+      "formatted_address": "Base Sucre",
       "used_count": 2,
       "last_used_at": "2026-12-13T17:58:59.758Z"
     }
@@ -17199,8 +17264,8 @@
       "short_address": "Caña de azucar, El Limón",
       "full_address": "Caña de azucar, El Limón",
       "formatted_address": "Caña de azucar, El Limón",
-      "used_count": 6,
-      "last_used_at": "2026-12-13T17:59:51.422Z"
+      "used_count": 7,
+      "last_used_at": "2026-12-20T20:40:03.688Z"
     }
   ],
   "a1ba3f43-eaed-49b8-8225-a70b1c991d06": [
@@ -17270,10 +17335,10 @@
       "maps_url": "https://www.google.com/maps?q=10.254866,-67.582573",
       "lat": 10.254866,
       "lng": -67.582573,
-      "label": "Unicentro",
-      "short_address": "Unicentro",
-      "full_address": "Unicentro",
-      "formatted_address": "Unicentro",
+      "label": "CC Unicentro",
+      "short_address": "CC Unicentro",
+      "full_address": "CC Unicentro",
+      "formatted_address": "CC Unicentro",
       "used_count": 1,
       "last_used_at": "2026-12-13T17:59:54.013Z"
     }
@@ -17360,10 +17425,10 @@
       "maps_url": "https://www.google.com/maps?q=10.25725,-67.645264",
       "lat": 10.25725,
       "lng": -67.645264,
-      "label": "San Vicente",
-      "short_address": "San Vicente",
-      "full_address": "San Vicente",
-      "formatted_address": "San Vicente",
+      "label": "Base Sucre",
+      "short_address": "Base Sucre",
+      "full_address": "Base Sucre",
+      "formatted_address": "Base Sucre",
       "used_count": 1,
       "last_used_at": "2026-12-13T18:00:02.008Z"
     }
@@ -17963,10 +18028,10 @@
       "maps_url": "https://www.google.com/maps?q=10.254637,-67.582077",
       "lat": 10.254637,
       "lng": -67.582077,
-      "label": "Unicentro",
-      "short_address": "Unicentro",
-      "full_address": "Unicentro",
-      "formatted_address": "Unicentro",
+      "label": "CC Unicentro",
+      "short_address": "CC Unicentro",
+      "full_address": "CC Unicentro",
+      "formatted_address": "CC Unicentro",
       "used_count": 1,
       "last_used_at": "2026-12-13T18:45:56.539Z"
     },
@@ -18211,19 +18276,6 @@
   ],
   "8226d855-550d-4d73-9bf1-87bd7d668527": [
     {
-      "id": "loc-10.229945--67.633893",
-      "url": "https://www.google.com/maps?q=10.22994544,-67.63389317",
-      "maps_url": "https://www.google.com/maps?q=10.22994544,-67.63389317",
-      "lat": 10.229945,
-      "lng": -67.633893,
-      "label": "Brisas del Lago",
-      "short_address": "Brisas del Lago",
-      "full_address": "Brisas del Lago",
-      "formatted_address": "Brisas del Lago",
-      "used_count": 1,
-      "last_used_at": "2026-12-15T22:34:39.009Z"
-    },
-    {
       "id": "loc-10.217048--67.525851",
       "url": "https://www.google.com/maps?q=10.217048,-67.525851",
       "maps_url": "https://www.google.com/maps?q=10.217048,-67.525851",
@@ -18233,6 +18285,19 @@
       "short_address": "Sorocaima",
       "full_address": "Sorocaima",
       "formatted_address": "Sorocaima",
+      "used_count": 2,
+      "last_used_at": "2026-12-19T22:58:05.696Z"
+    },
+    {
+      "id": "loc-10.229945--67.633893",
+      "url": "https://www.google.com/maps?q=10.229945,-67.633893",
+      "maps_url": "https://www.google.com/maps?q=10.229945,-67.633893",
+      "lat": 10.229945,
+      "lng": -67.633893,
+      "label": "Brisas del Lago",
+      "short_address": "Brisas del Lago",
+      "full_address": "Brisas del Lago",
+      "formatted_address": "Brisas del Lago",
       "used_count": 1,
       "last_used_at": "2026-12-15T22:34:39.009Z"
     }
@@ -19315,10 +19380,10 @@
       "maps_url": "https://www.google.com/maps?q=10.254903,-67.583716",
       "lat": 10.254903,
       "lng": -67.583716,
-      "label": "Hyper Jumbo",
-      "short_address": "Hyper Jumbo",
-      "full_address": "Hyper Jumbo",
-      "formatted_address": "Hyper Jumbo",
+      "label": "CC Hyper Jumbo",
+      "short_address": "CC Hyper Jumbo",
+      "full_address": "CC Hyper Jumbo",
+      "formatted_address": "CC Hyper Jumbo",
       "used_count": 1,
       "last_used_at": "2026-12-13T18:24:04.940Z"
     }
@@ -19806,10 +19871,10 @@
       "maps_url": "https://www.google.com/maps?q=10.249837,-67.600243",
       "lat": 10.249837,
       "lng": -67.600243,
-      "label": "El Centro",
-      "short_address": "El Centro",
-      "full_address": "El Centro",
-      "formatted_address": "El Centro",
+      "label": "CANTV",
+      "short_address": "CANTV",
+      "full_address": "CANTV",
+      "formatted_address": "CANTV",
       "used_count": 2,
       "last_used_at": "2026-12-13T18:27:19.163Z"
     }
@@ -20087,10 +20152,10 @@
       "maps_url": "https://www.google.com/maps?q=10.252752,-67.597652",
       "lat": 10.252752,
       "lng": -67.597652,
-      "label": "La Democracia",
-      "short_address": "La Democracia",
-      "full_address": "La Democracia",
-      "formatted_address": "La Democracia",
+      "label": "Comisaria 19 de Abril",
+      "short_address": "Comisaria 19 de Abril",
+      "full_address": "Comisaria 19 de Abril",
+      "formatted_address": "Comisaria 19 de Abril",
       "used_count": 1,
       "last_used_at": "2026-12-13T18:27:46.169Z"
     }
@@ -20132,10 +20197,10 @@
       "maps_url": "https://www.google.com/maps?q=10.254637,-67.582077",
       "lat": 10.254637,
       "lng": -67.582077,
-      "label": "Unicentro",
-      "short_address": "Unicentro",
-      "full_address": "Unicentro",
-      "formatted_address": "Unicentro",
+      "label": "CC Unicentro",
+      "short_address": "CC Unicentro",
+      "full_address": "CC Unicentro",
+      "formatted_address": "CC Unicentro",
       "used_count": 1,
       "last_used_at": "2026-12-13T18:27:51.165Z"
     },
@@ -20254,8 +20319,8 @@
       "short_address": "Caña de azucar, El Limón",
       "full_address": "Caña de azucar, El Limón",
       "formatted_address": "Caña de azucar, El Limón",
-      "used_count": 3,
-      "last_used_at": "2026-12-16T21:26:24.158Z"
+      "used_count": 4,
+      "last_used_at": "2026-12-20T17:21:18.173Z"
     },
     {
       "id": "loc-1797186472161-pzu1",
@@ -20601,7 +20666,7 @@
       "full_address": "La Coromoto",
       "formatted_address": "La Coromoto",
       "used_count": 1,
-      "last_used_at": "2026-12-18T19:43:32.523Z"
+      "last_used_at": "2026-12-22T23:27:25.185Z"
     }
   ],
   "a437ceb5-4778-4d6c-9417-295fb5164a8e": [
@@ -20761,10 +20826,10 @@
       "maps_url": "https://www.google.com/maps?q=10.255013,-67.581245",
       "lat": 10.255013,
       "lng": -67.581245,
-      "label": "Unicentro",
-      "short_address": "Unicentro",
-      "full_address": "Unicentro",
-      "formatted_address": "Unicentro",
+      "label": "CC Unicentro",
+      "short_address": "CC Unicentro",
+      "full_address": "CC Unicentro",
+      "formatted_address": "CC Unicentro",
       "used_count": 1,
       "last_used_at": "2026-12-13T18:47:18.188Z"
     }
@@ -20810,8 +20875,8 @@
       "short_address": "Hospital Militar de Maracay",
       "full_address": "Hospital Militar de Maracay",
       "formatted_address": "Hospital Militar de Maracay",
-      "used_count": 1,
-      "last_used_at": "2026-12-13T19:10:04.318Z"
+      "used_count": 2,
+      "last_used_at": "2026-12-19T18:51:18.410Z"
     }
   ],
   "a63c1e92-3d2d-454c-b052-a95fbd4d3e7b": [
@@ -20999,10 +21064,10 @@
       "maps_url": "https://www.google.com/maps?q=10.253299,-67.583755",
       "lat": 10.253299,
       "lng": -67.583755,
-      "label": "Unicentro",
-      "short_address": "Unicentro",
-      "full_address": "Unicentro",
-      "formatted_address": "Unicentro",
+      "label": "CC Unicentro",
+      "short_address": "CC Unicentro",
+      "full_address": "CC Unicentro",
+      "formatted_address": "CC Unicentro",
       "used_count": 1,
       "last_used_at": "2026-12-13T19:10:15.099Z"
     }
@@ -21042,10 +21107,10 @@
       "maps_url": "https://www.google.com/maps?q=10.253668,-67.582962",
       "lat": 10.253668,
       "lng": -67.582962,
-      "label": "Unicentro",
-      "short_address": "Unicentro",
-      "full_address": "Unicentro",
-      "formatted_address": "Unicentro",
+      "label": "CC Unicentro",
+      "short_address": "CC Unicentro",
+      "full_address": "CC Unicentro",
+      "formatted_address": "CC Unicentro",
       "used_count": 1,
       "last_used_at": "2026-12-13T19:10:16.167Z"
     }
@@ -21415,10 +21480,10 @@
       "maps_url": "https://www.google.com/maps?q=10.232218,-67.58224",
       "lat": 10.232218,
       "lng": -67.58224,
-      "label": "Las Acasias",
-      "short_address": "Las Acasias",
-      "full_address": "Las Acasias",
-      "formatted_address": "Las Acasias",
+      "label": "Módulo Las Acacias",
+      "short_address": "Módulo Las Acacias",
+      "full_address": "Módulo Las Acacias",
+      "formatted_address": "Módulo Las Acacias",
       "used_count": 1,
       "last_used_at": "2026-12-13T19:26:53.275Z"
     }
@@ -21488,10 +21553,10 @@
       "maps_url": "https://www.google.com/maps?q=10.254373,-67.582756",
       "lat": 10.254373,
       "lng": -67.582756,
-      "label": "Unicentro",
-      "short_address": "Unicentro",
-      "full_address": "Unicentro",
-      "formatted_address": "Unicentro",
+      "label": "CC Unicentro",
+      "short_address": "CC Unicentro",
+      "full_address": "CC Unicentro",
+      "formatted_address": "CC Unicentro",
       "used_count": 1,
       "last_used_at": "2026-12-13T19:27:53.560Z"
     }
@@ -21683,10 +21748,10 @@
       "maps_url": "https://www.google.com/maps?q=10.254356,-67.583954",
       "lat": 10.254356,
       "lng": -67.583954,
-      "label": "Hyper Jumbo",
-      "short_address": "Hyper Jumbo",
-      "full_address": "Hyper Jumbo",
-      "formatted_address": "Hyper Jumbo",
+      "label": "CC Hyper Jumbo",
+      "short_address": "CC Hyper Jumbo",
+      "full_address": "CC Hyper Jumbo",
+      "formatted_address": "CC Hyper Jumbo",
       "used_count": 3,
       "last_used_at": "2026-12-15T19:11:40.555Z"
     }
@@ -21773,10 +21838,10 @@
       "maps_url": "https://www.google.com/maps?q=10.253461,-67.600533",
       "lat": 10.253461,
       "lng": -67.600533,
-      "label": "Calicanto",
-      "short_address": "Calicanto",
-      "full_address": "Calicanto",
-      "formatted_address": "Calicanto",
+      "label": "Hospital Central",
+      "short_address": "Hospital Central",
+      "full_address": "Hospital Central",
+      "formatted_address": "Hospital Central",
       "used_count": 1,
       "last_used_at": "2026-12-16T15:55:47.309Z"
     }
@@ -21923,10 +21988,10 @@
       "maps_url": "https://www.google.com/maps?q=10.248601,-67.590178",
       "lat": 10.248601,
       "lng": -67.590178,
-      "label": "San Agustín",
-      "short_address": "San Agustín",
-      "full_address": "San Agustín",
-      "formatted_address": "San Agustín",
+      "label": "Registro Mercantil",
+      "short_address": "Registro Mercantil",
+      "full_address": "Registro Mercantil",
+      "formatted_address": "Registro Mercantil",
       "used_count": 1,
       "last_used_at": "2026-12-15T16:53:57.816Z"
     }
@@ -21987,8 +22052,8 @@
       "short_address": "Los Olivos Nuevos",
       "full_address": "Los Olivos Nuevos",
       "formatted_address": "Los Olivos Nuevos",
-      "used_count": 1,
-      "last_used_at": "2026-12-13T19:27:55.514Z"
+      "used_count": 2,
+      "last_used_at": "2026-12-22T20:31:24.977Z"
     }
   ],
   "dd5eace1-a945-4396-804a-b547eaef93a2": [
@@ -22099,16 +22164,16 @@
   "f5cce04b-8b6f-4bc2-b074-bdcfb5b2d911": [
     {
       "id": "loc-1797190711457-8g7r",
-      "url": "https://www.google.com/maps?q=10.245063,-67.575693",
-      "maps_url": "https://www.google.com/maps?q=10.245063,-67.575693",
-      "lat": 10.245063,
-      "lng": -67.575693,
+      "url": "https://www.google.com/maps?q=10.245098,-67.57568",
+      "maps_url": "https://www.google.com/maps?q=10.245098,-67.57568",
+      "lat": 10.245098,
+      "lng": -67.57568,
       "label": "La Barraca",
       "short_address": "La Barraca",
       "full_address": "La Barraca",
       "formatted_address": "La Barraca",
-      "used_count": 1,
-      "last_used_at": "2026-12-13T19:38:31.457Z"
+      "used_count": 2,
+      "last_used_at": "2026-12-21T15:23:41.510Z"
     }
   ],
   "e27d9b63-308d-4f8f-8fc9-bff8ee3be7fa": [
@@ -22188,15 +22253,28 @@
   ],
   "cfe6341a-3e63-4d89-bc25-ea0b0bb1a4e2": [
     {
+      "id": "loc-1797634103205",
+      "url": "https://www.google.com/maps?q=10.252617,-67.584069",
+      "maps_url": "https://www.google.com/maps?q=10.252617,-67.584069",
+      "lat": 10.252617,
+      "lng": -67.584069,
+      "label": "CC Hyper Jumbo",
+      "short_address": "CC Hyper Jumbo",
+      "full_address": "CC Hyper Jumbo",
+      "formatted_address": "CC Hyper Jumbo",
+      "used_count": 1,
+      "last_used_at": "2026-12-18T22:48:23.194Z"
+    },
+    {
       "id": "loc-1797189896173-8f33",
       "url": "https://www.google.com/maps?q=10.253336,-67.584338",
       "maps_url": "https://www.google.com/maps?q=10.253336,-67.584338",
       "lat": 10.253336,
       "lng": -67.584338,
-      "label": "Hyper Jumbo",
-      "short_address": "Hyper Jumbo",
-      "full_address": "Hyper Jumbo",
-      "formatted_address": "Hyper Jumbo",
+      "label": "CC Hyper Jumbo",
+      "short_address": "CC Hyper Jumbo",
+      "full_address": "CC Hyper Jumbo",
+      "formatted_address": "CC Hyper Jumbo",
       "used_count": 1,
       "last_used_at": "2026-12-13T19:24:56.173Z"
     }
@@ -22570,8 +22648,8 @@
       "short_address": "Barrio Las Brisas",
       "full_address": "Barrio Las Brisas",
       "formatted_address": "Barrio Las Brisas",
-      "used_count": 1,
-      "last_used_at": "2026-12-13T20:37:31.103Z"
+      "used_count": 2,
+      "last_used_at": "2026-12-19T22:08:23.082Z"
     }
   ],
   "cc7e309f-9fe5-4cb5-9959-0b56761d4c25": [
@@ -22600,8 +22678,8 @@
       "short_address": "San Vicente",
       "full_address": "San Vicente",
       "formatted_address": "San Vicente",
-      "used_count": 1,
-      "last_used_at": "2026-12-13T19:39:05.509Z"
+      "used_count": 2,
+      "last_used_at": "2026-12-22T14:22:20.275Z"
     }
   ],
   "f59b1428-0742-4b25-a39e-eea443e50a66": [
@@ -22821,10 +22899,10 @@
       "maps_url": "https://www.google.com/maps?q=10.25681,-67.648071",
       "lat": 10.25681,
       "lng": -67.648071,
-      "label": "San Vicente",
-      "short_address": "San Vicente",
-      "full_address": "San Vicente",
-      "formatted_address": "San Vicente",
+      "label": "Base Sucre",
+      "short_address": "Base Sucre",
+      "full_address": "Base Sucre",
+      "formatted_address": "Base Sucre",
       "used_count": 1,
       "last_used_at": "2026-12-13T19:27:51.515Z"
     }
@@ -22941,10 +23019,10 @@
       "maps_url": "https://www.google.com/maps?q=10.255835,-67.603676",
       "lat": 10.255835,
       "lng": -67.603676,
-      "label": "La Democracia",
-      "short_address": "La Democracia",
-      "full_address": "La Democracia",
-      "formatted_address": "La Democracia",
+      "label": "Notaría Pública Primera",
+      "short_address": "Notaría Pública Primera",
+      "full_address": "Notaría Pública Primera",
+      "formatted_address": "Notaría Pública Primera",
       "used_count": 1,
       "last_used_at": "2026-12-13T19:13:23.248Z"
     }
@@ -23095,8 +23173,8 @@
       "short_address": "Andrés Bello",
       "full_address": "Andrés Bello",
       "formatted_address": "Andrés Bello",
-      "used_count": 1,
-      "last_used_at": "2026-12-13T19:28:41.586Z"
+      "used_count": 3,
+      "last_used_at": "2026-12-20T15:11:03.368Z"
     }
   ],
   "f7575856-dd14-469c-bfb8-89b3cb8c7cdb": [
@@ -23106,10 +23184,10 @@
       "maps_url": "https://www.google.com/maps?q=10.258183,-67.645175",
       "lat": 10.258183,
       "lng": -67.645175,
-      "label": "San Vicente",
-      "short_address": "San Vicente",
-      "full_address": "San Vicente",
-      "formatted_address": "San Vicente",
+      "label": "Base Sucre",
+      "short_address": "Base Sucre",
+      "full_address": "Base Sucre",
+      "formatted_address": "Base Sucre",
       "used_count": 1,
       "last_used_at": "2026-12-13T19:38:47.452Z"
     }
@@ -23659,10 +23737,10 @@
       "maps_url": "https://www.google.com/maps?q=10.253967,-67.583588",
       "lat": 10.253967,
       "lng": -67.583588,
-      "label": "Unicentro",
-      "short_address": "Unicentro",
-      "full_address": "Unicentro",
-      "formatted_address": "Unicentro",
+      "label": "CC Unicentro",
+      "short_address": "CC Unicentro",
+      "full_address": "CC Unicentro",
+      "formatted_address": "CC Unicentro",
       "used_count": 6,
       "last_used_at": "2026-12-13T19:10:32.643Z"
     }
@@ -23968,10 +24046,10 @@
       "maps_url": "https://www.google.com/maps?q=10.252877,-67.59855",
       "lat": 10.252877,
       "lng": -67.59855,
-      "label": "La Democracia",
-      "short_address": "La Democracia",
-      "full_address": "La Democracia",
-      "formatted_address": "La Democracia",
+      "label": "Comisaria 19 de Abril",
+      "short_address": "Comisaria 19 de Abril",
+      "full_address": "Comisaria 19 de Abril",
+      "formatted_address": "Comisaria 19 de Abril",
       "used_count": 3,
       "last_used_at": "2026-12-13T19:11:00.768Z"
     },
@@ -24309,10 +24387,10 @@
       "maps_url": "https://www.google.com/maps?q=10.257351,-67.649059",
       "lat": 10.257351,
       "lng": -67.649059,
-      "label": "San Vicente",
-      "short_address": "San Vicente",
-      "full_address": "San Vicente",
-      "formatted_address": "San Vicente",
+      "label": "Base Sucre",
+      "short_address": "Base Sucre",
+      "full_address": "Base Sucre",
+      "formatted_address": "Base Sucre",
       "used_count": 1,
       "last_used_at": "2026-12-13T19:11:26.672Z"
     }
@@ -24676,10 +24754,10 @@
       "maps_url": "https://www.google.com/maps?q=10.255082,-67.648171",
       "lat": 10.255082,
       "lng": -67.648171,
-      "label": "San Vicente",
-      "short_address": "San Vicente",
-      "full_address": "San Vicente",
-      "formatted_address": "San Vicente",
+      "label": "Base Sucre",
+      "short_address": "Base Sucre",
+      "full_address": "Base Sucre",
+      "formatted_address": "Base Sucre",
       "used_count": 1,
       "last_used_at": "2026-12-13T19:12:35.376Z"
     },
@@ -24792,8 +24870,8 @@
       "short_address": "La Morita",
       "full_address": "La Morita",
       "formatted_address": "La Morita",
-      "used_count": 3,
-      "last_used_at": "2026-12-13T19:12:39.381Z"
+      "used_count": 4,
+      "last_used_at": "2026-12-19T18:48:57.229Z"
     }
   ],
   "b24586ac-640d-4cfa-aaed-df321b34f77c": [
@@ -25198,10 +25276,10 @@
       "maps_url": "https://www.google.com/maps?q=10.254691,-67.583565",
       "lat": 10.254691,
       "lng": -67.583565,
-      "label": "Unicentro",
-      "short_address": "Unicentro",
-      "full_address": "Unicentro",
-      "formatted_address": "Unicentro",
+      "label": "CC Unicentro",
+      "short_address": "CC Unicentro",
+      "full_address": "CC Unicentro",
+      "formatted_address": "CC Unicentro",
       "used_count": 1,
       "last_used_at": "2026-12-13T19:13:12.259Z"
     }
@@ -26413,6 +26491,19 @@
   ],
   "c4128caf-a719-4c24-96ab-45cf5f413f10": [
     {
+      "id": "loc-1797690699286",
+      "url": "https://www.google.com/maps?q=10.260755,-67.586774",
+      "maps_url": "https://www.google.com/maps?q=10.260755,-67.586774",
+      "lat": 10.260755,
+      "lng": -67.586774,
+      "label": "Los Olivos Nuevos",
+      "short_address": "Los Olivos Nuevos",
+      "full_address": "Los Olivos Nuevos",
+      "formatted_address": "Los Olivos Nuevos",
+      "used_count": 1,
+      "last_used_at": "2026-12-19T14:31:39.271Z"
+    },
+    {
       "id": "loc-10.270652--67.58429",
       "url": "https://www.google.com/maps?q=10.270652,-67.58429",
       "maps_url": "https://www.google.com/maps?q=10.270652,-67.58429",
@@ -27047,10 +27138,10 @@
       "maps_url": "https://www.google.com/maps?q=10.231659,-67.582443",
       "lat": 10.231659,
       "lng": -67.582443,
-      "label": "Las Acasias",
-      "short_address": "Las Acasias",
-      "full_address": "Las Acasias",
-      "formatted_address": "Las Acasias",
+      "label": "Módulo Las Acacias",
+      "short_address": "Módulo Las Acacias",
+      "full_address": "Módulo Las Acacias",
+      "formatted_address": "Módulo Las Acacias",
       "used_count": 1,
       "last_used_at": "2026-12-13T19:23:46.083Z"
     }
@@ -27815,10 +27906,10 @@
       "maps_url": "https://www.google.com/maps?q=10.25632,-67.646406",
       "lat": 10.25632,
       "lng": -67.646406,
-      "label": "San Vicente",
-      "short_address": "San Vicente",
-      "full_address": "San Vicente",
-      "formatted_address": "San Vicente",
+      "label": "Base Sucre",
+      "short_address": "Base Sucre",
+      "full_address": "Base Sucre",
+      "formatted_address": "Base Sucre",
       "used_count": 1,
       "last_used_at": "2026-12-13T19:25:15.208Z"
     }
@@ -27988,6 +28079,19 @@
   ],
   "d4a9e876-4a0c-4ab0-a834-830646c9bed2": [
     {
+      "id": "loc-1797796475435-ek1e",
+      "url": "https://www.google.com/maps?q=10.280314,-67.564672",
+      "maps_url": "https://www.google.com/maps?q=10.280314,-67.564672",
+      "lat": 10.280314,
+      "lng": -67.564672,
+      "label": "Barrio Las Brisas",
+      "short_address": "Barrio Las Brisas",
+      "full_address": "Barrio Las Brisas",
+      "formatted_address": "Barrio Las Brisas",
+      "used_count": 1,
+      "last_used_at": "2026-12-20T19:54:35.435Z"
+    },
+    {
       "id": "loc-1797189933838-vta8",
       "url": "https://www.google.com/maps?q=10.221526,-67.539017",
       "maps_url": "https://www.google.com/maps?q=10.221526,-67.539017",
@@ -28141,10 +28245,10 @@
       "maps_url": "https://www.google.com/maps?q=10.253046,-67.583809",
       "lat": 10.253046,
       "lng": -67.583809,
-      "label": "Hyper Jumbo",
-      "short_address": "Hyper Jumbo",
-      "full_address": "Hyper Jumbo",
-      "formatted_address": "Hyper Jumbo",
+      "label": "CC Hyper Jumbo",
+      "short_address": "CC Hyper Jumbo",
+      "full_address": "CC Hyper Jumbo",
+      "formatted_address": "CC Hyper Jumbo",
       "used_count": 1,
       "last_used_at": "2026-12-13T19:25:45.981Z"
     }
@@ -28497,8 +28601,8 @@
       "short_address": "Las Acasias",
       "full_address": "Las Acasias",
       "formatted_address": "Las Acasias",
-      "used_count": 1,
-      "last_used_at": "2026-12-13T19:26:12.974Z"
+      "used_count": 2,
+      "last_used_at": "2026-12-19T22:58:02.992Z"
     }
   ],
   "db55c4fd-6010-4eab-b9a3-7051d15617b1": [
@@ -28789,10 +28893,10 @@
       "maps_url": "https://www.google.com/maps?q=10.273927,-67.625178",
       "lat": 10.273927,
       "lng": -67.625178,
-      "label": "Caña de azucar, El Limón",
-      "short_address": "Caña de azucar, El Limón",
-      "full_address": "Caña de azucar, El Limón",
-      "formatted_address": "Caña de azucar, El Limón",
+      "label": "Módulo",
+      "short_address": "Módulo",
+      "full_address": "Módulo",
+      "formatted_address": "Módulo",
       "used_count": 2,
       "last_used_at": "2026-12-13T19:26:58.369Z"
     }
@@ -29203,10 +29307,10 @@
       "maps_url": "https://www.google.com/maps?q=10.254637,-67.582077",
       "lat": 10.254637,
       "lng": -67.582077,
-      "label": "Unicentro",
-      "short_address": "Unicentro",
-      "full_address": "Unicentro",
-      "formatted_address": "Unicentro",
+      "label": "CC Unicentro",
+      "short_address": "CC Unicentro",
+      "full_address": "CC Unicentro",
+      "formatted_address": "CC Unicentro",
       "used_count": 1,
       "last_used_at": "2026-12-13T19:28:02.541Z"
     }
@@ -29383,10 +29487,10 @@
       "maps_url": "https://www.google.com/maps?q=10.251562,-67.600925",
       "lat": 10.251562,
       "lng": -67.600925,
-      "label": "El Centro",
-      "short_address": "El Centro",
-      "full_address": "El Centro",
-      "formatted_address": "El Centro",
+      "label": "Cruz Roja",
+      "short_address": "Cruz Roja",
+      "full_address": "Cruz Roja",
+      "formatted_address": "Cruz Roja",
       "used_count": 1,
       "last_used_at": "2026-12-13T19:28:18.583Z"
     }
@@ -29856,15 +29960,28 @@
   ],
   "ea7090ba-4345-4571-93b4-4f5aa75b54cd": [
     {
+      "id": "loc-1797807535392",
+      "url": "https://www.google.com/maps?q=10.239533,-67.579715",
+      "maps_url": "https://www.google.com/maps?q=10.239533,-67.579715",
+      "lat": 10.239533,
+      "lng": -67.579715,
+      "label": "San José",
+      "short_address": "San José",
+      "full_address": "San José",
+      "formatted_address": "San José",
+      "used_count": 1,
+      "last_used_at": "2026-12-20T22:58:55.380Z"
+    },
+    {
       "id": "loc-1797190142580-0632",
       "url": "https://www.google.com/maps?q=10.237317,-67.580519",
       "maps_url": "https://www.google.com/maps?q=10.237317,-67.580519",
       "lat": 10.237317,
       "lng": -67.580519,
-      "label": "San José",
-      "short_address": "San José",
-      "full_address": "San José",
-      "formatted_address": "San José",
+      "label": "CANTV Las Acacias",
+      "short_address": "CANTV Las Acacias",
+      "full_address": "CANTV Las Acacias",
+      "formatted_address": "CANTV Las Acacias",
       "used_count": 1,
       "last_used_at": "2026-12-13T19:29:02.580Z"
     }
@@ -30011,10 +30128,10 @@
       "maps_url": "https://www.google.com/maps?q=10.260608,-67.649488",
       "lat": 10.260608,
       "lng": -67.649488,
-      "label": "San Vicente",
-      "short_address": "San Vicente",
-      "full_address": "San Vicente",
-      "formatted_address": "San Vicente",
+      "label": "Base Sucre",
+      "short_address": "Base Sucre",
+      "full_address": "Base Sucre",
+      "formatted_address": "Base Sucre",
       "used_count": 2,
       "last_used_at": "2026-12-13T19:36:31.193Z"
     }
@@ -30041,10 +30158,10 @@
       "maps_url": "https://www.google.com/maps?q=10.254645,-67.581803",
       "lat": 10.254645,
       "lng": -67.581803,
-      "label": "Unicentro",
-      "short_address": "Unicentro",
-      "full_address": "Unicentro",
-      "formatted_address": "Unicentro",
+      "label": "CC Unicentro",
+      "short_address": "CC Unicentro",
+      "full_address": "CC Unicentro",
+      "formatted_address": "CC Unicentro",
       "used_count": 1,
       "last_used_at": "2026-12-13T19:36:34.195Z"
     }
@@ -30084,10 +30201,10 @@
       "maps_url": "https://www.google.com/maps?q=10.252996,-67.583267",
       "lat": 10.252996,
       "lng": -67.583267,
-      "label": "Unicentro",
-      "short_address": "Unicentro",
-      "full_address": "Unicentro",
-      "formatted_address": "Unicentro",
+      "label": "CC Unicentro",
+      "short_address": "CC Unicentro",
+      "full_address": "CC Unicentro",
+      "formatted_address": "CC Unicentro",
       "used_count": 1,
       "last_used_at": "2026-12-13T19:36:37.174Z"
     }
@@ -30155,16 +30272,16 @@
   "ed2833dd-d8c6-4f0e-9744-6e0d0067093a": [
     {
       "id": "loc-1797190602176-prb3",
-      "url": "https://www.google.com/maps?q=10.25737,-67.593719",
-      "maps_url": "https://www.google.com/maps?q=10.25737,-67.593719",
-      "lat": 10.25737,
-      "lng": -67.593719,
+      "url": "https://www.google.com/maps?q=10.257328,-67.593735",
+      "maps_url": "https://www.google.com/maps?q=10.257328,-67.593735",
+      "lat": 10.257328,
+      "lng": -67.593735,
       "label": "San Isidro",
       "short_address": "San Isidro",
       "full_address": "San Isidro",
       "formatted_address": "San Isidro",
-      "used_count": 3,
-      "last_used_at": "2026-12-13T19:36:43.202Z"
+      "used_count": 4,
+      "last_used_at": "2026-12-18T22:29:54.799Z"
     }
   ],
   "ed4fd3e1-41fd-44d5-8765-62cb1eab84f2": [
@@ -30507,16 +30624,16 @@
   "ef7893a0-99df-476c-8422-f5d950457456": [
     {
       "id": "loc-1797190629184-6fbu",
-      "url": "https://www.google.com/maps?q=10.242,-67.570015",
-      "maps_url": "https://www.google.com/maps?q=10.242,-67.570015",
-      "lat": 10.242,
-      "lng": -67.570015,
+      "url": "https://www.google.com/maps?q=10.242009,-67.570014",
+      "maps_url": "https://www.google.com/maps?q=10.242009,-67.570014",
+      "lat": 10.242009,
+      "lng": -67.570014,
       "label": "La Barraca",
       "short_address": "La Barraca",
       "full_address": "La Barraca",
       "formatted_address": "La Barraca",
-      "used_count": 1,
-      "last_used_at": "2026-12-13T19:37:09.184Z"
+      "used_count": 2,
+      "last_used_at": "2026-12-20T15:05:30.427Z"
     }
   ],
   "ef79d1d9-20ee-42d0-9629-70f90cabc05e": [
@@ -30644,10 +30761,10 @@
       "maps_url": "https://www.google.com/maps?q=10.253272,-67.582924",
       "lat": 10.253272,
       "lng": -67.582924,
-      "label": "Unicentro",
-      "short_address": "Unicentro",
-      "full_address": "Unicentro",
-      "formatted_address": "Unicentro",
+      "label": "CC Unicentro",
+      "short_address": "CC Unicentro",
+      "full_address": "CC Unicentro",
+      "formatted_address": "CC Unicentro",
       "used_count": 1,
       "last_used_at": "2026-12-13T19:37:46.495Z"
     }
@@ -31639,10 +31756,10 @@
       "maps_url": "https://www.google.com/maps?q=10.254691,-67.583472",
       "lat": 10.254691,
       "lng": -67.583472,
-      "label": "Unicentro",
-      "short_address": "Unicentro",
-      "full_address": "Unicentro",
-      "formatted_address": "Unicentro",
+      "label": "CC Unicentro",
+      "short_address": "CC Unicentro",
+      "full_address": "CC Unicentro",
+      "formatted_address": "CC Unicentro",
       "used_count": 5,
       "last_used_at": "2026-12-13T20:37:19.823Z"
     },
@@ -31869,16 +31986,16 @@
   "fcf3df74-cf9f-4629-8242-1673abdde54d": [
     {
       "id": "loc-1797194254087-4qma",
-      "url": "https://www.google.com/maps?q=10.210361,-67.582108",
-      "maps_url": "https://www.google.com/maps?q=10.210361,-67.582108",
-      "lat": 10.210361,
-      "lng": -67.582108,
+      "url": "https://www.google.com/maps?q=10.210545,-67.582169",
+      "maps_url": "https://www.google.com/maps?q=10.210545,-67.582169",
+      "lat": 10.210545,
+      "lng": -67.582169,
       "label": "Los Samanes",
       "short_address": "Los Samanes",
       "full_address": "Los Samanes",
       "formatted_address": "Los Samanes",
-      "used_count": 1,
-      "last_used_at": "2026-12-13T20:37:34.087Z"
+      "used_count": 2,
+      "last_used_at": "2026-12-19T21:10:20.794Z"
     }
   ],
   "fd040edd-065f-488c-80b9-ace2cd23f84e": [
@@ -32621,10 +32738,10 @@
       "maps_url": "https://www.google.com/maps?q=10.253605,-67.583549",
       "lat": 10.253605,
       "lng": -67.583549,
-      "label": "Unicentro",
-      "short_address": "Unicentro",
-      "full_address": "Unicentro",
-      "formatted_address": "Unicentro",
+      "label": "CC Unicentro",
+      "short_address": "CC Unicentro",
+      "full_address": "CC Unicentro",
+      "formatted_address": "CC Unicentro",
       "used_count": 1,
       "last_used_at": "2026-12-16T21:45:09.618Z"
     }
@@ -32685,8 +32802,8 @@
       "short_address": "El Trebol",
       "full_address": "El Trebol",
       "formatted_address": "El Trebol",
-      "used_count": 1,
-      "last_used_at": "2026-12-17T14:31:26.148Z"
+      "used_count": 2,
+      "last_used_at": "2026-12-19T18:29:25.357Z"
     }
   ],
   "d4576585-9fa0-4ea4-8f28-cabebe0cee5b": [
@@ -33405,6 +33522,994 @@
       "formatted_address": "Urb El Centro",
       "used_count": 1,
       "last_used_at": "2026-12-17T19:33:32.106Z"
+    }
+  ],
+  "a57210a9-1923-4f3b-908a-dcd92b616834": [
+    {
+      "id": "loc-1797627913780-568w",
+      "url": "https://www.google.com/maps?q=10.230624,-67.498955",
+      "maps_url": "https://www.google.com/maps?q=10.230624,-67.498955",
+      "lat": 10.230624,
+      "lng": -67.498955,
+      "label": "Turmero",
+      "short_address": "Turmero",
+      "full_address": "Turmero",
+      "formatted_address": "Turmero",
+      "used_count": 1,
+      "last_used_at": "2026-12-18T21:05:13.780Z"
+    }
+  ],
+  "085ffea1-02b5-4489-b645-c5822f2fc27a": [
+    {
+      "id": "loc-1797628670109",
+      "url": "https://www.google.com/maps?q=10.277153,-67.570933",
+      "maps_url": "https://www.google.com/maps?q=10.277153,-67.570933",
+      "lat": 10.277153,
+      "lng": -67.570933,
+      "label": "Barrio Sucre",
+      "short_address": "Barrio Sucre",
+      "full_address": "Barrio Sucre",
+      "formatted_address": "Barrio Sucre",
+      "used_count": 1,
+      "last_used_at": "2026-12-18T21:17:50.096Z"
+    }
+  ],
+  "2a2b4801-7e7a-4b7e-8773-f705b7cb152a": [
+    {
+      "id": "loc-1797630430913",
+      "url": "https://www.google.com/maps?q=10.254811,-67.582108",
+      "maps_url": "https://www.google.com/maps?q=10.254811,-67.582108",
+      "lat": 10.254811,
+      "lng": -67.582108,
+      "label": "CC Unicentro",
+      "short_address": "CC Unicentro",
+      "full_address": "CC Unicentro",
+      "formatted_address": "CC Unicentro",
+      "used_count": 1,
+      "last_used_at": "2026-12-18T21:47:10.904Z"
+    }
+  ],
+  "6368413d-56e9-4d07-b653-e5b61a1b3b12": [
+    {
+      "id": "loc-1797628714018",
+      "url": "https://www.google.com/maps?q=10.214185,-67.543666",
+      "maps_url": "https://www.google.com/maps?q=10.214185,-67.543666",
+      "lat": 10.214185,
+      "lng": -67.543666,
+      "label": "Santa Inés",
+      "short_address": "Santa Inés",
+      "full_address": "Santa Inés",
+      "formatted_address": "Santa Inés",
+      "used_count": 1,
+      "last_used_at": "2026-12-18T21:18:34.006Z"
+    }
+  ],
+  "aa34a7ec-589c-4043-b089-084b4a78761c": [
+    {
+      "id": "loc-1797630418761-byv6",
+      "url": "https://www.google.com/maps?q=10.236577,-67.577944",
+      "maps_url": "https://www.google.com/maps?q=10.236577,-67.577944",
+      "lat": 10.236577,
+      "lng": -67.577944,
+      "label": "San José",
+      "short_address": "San José",
+      "full_address": "San José",
+      "formatted_address": "San José",
+      "used_count": 1,
+      "last_used_at": "2026-12-18T21:46:58.760Z"
+    }
+  ],
+  "1b481e0b-5ea5-434f-8226-0d330c75a5c6": [
+    {
+      "id": "loc-1797631160609-dqm6",
+      "url": "https://www.google.com/maps?q=10.263395,-67.589221",
+      "maps_url": "https://www.google.com/maps?q=10.263395,-67.589221",
+      "lat": 10.263395,
+      "lng": -67.589221,
+      "label": "La Soledad",
+      "short_address": "La Soledad",
+      "full_address": "La Soledad",
+      "formatted_address": "La Soledad",
+      "used_count": 1,
+      "last_used_at": "2026-12-18T21:59:20.609Z"
+    }
+  ],
+  "7d6316b8-a1b2-4791-99a8-e5be4692d784": [
+    {
+      "id": "loc-1797635054012",
+      "url": "https://www.google.com/maps?q=10.211604,-67.565575",
+      "maps_url": "https://www.google.com/maps?q=10.211604,-67.565575",
+      "lat": 10.211604,
+      "lng": -67.565575,
+      "label": "Santa Rita",
+      "short_address": "Santa Rita",
+      "full_address": "Santa Rita",
+      "formatted_address": "Santa Rita",
+      "used_count": 1,
+      "last_used_at": "2026-12-18T23:04:14.001Z"
+    }
+  ],
+  "06de97db-6309-44f6-940b-66ee18b3fb7d": [
+    {
+      "id": "loc-1797690117787",
+      "url": "https://www.google.com/maps?q=10.248433,-67.618987",
+      "maps_url": "https://www.google.com/maps?q=10.248433,-67.618987",
+      "lat": 10.248433,
+      "lng": -67.618987,
+      "label": "23 de Enero",
+      "short_address": "23 de Enero",
+      "full_address": "23 de Enero",
+      "formatted_address": "23 de Enero",
+      "used_count": 1,
+      "last_used_at": "2026-12-19T14:21:57.776Z"
+    }
+  ],
+  "e9623a31-7065-443b-b56f-37b43ab29d0d": [
+    {
+      "id": "loc-1797695615189",
+      "url": "https://www.google.com/maps?q=10.220928,-67.59085",
+      "maps_url": "https://www.google.com/maps?q=10.220928,-67.59085",
+      "lat": 10.220928,
+      "lng": -67.59085,
+      "label": "Los Samanes",
+      "short_address": "Los Samanes",
+      "full_address": "Los Samanes",
+      "formatted_address": "Los Samanes",
+      "used_count": 1,
+      "last_used_at": "2026-12-19T15:53:35.179Z"
+    }
+  ],
+  "d02fdae9-272e-46d3-be98-3183c4ff8fb8": [
+    {
+      "id": "loc-1797697319003",
+      "url": "https://www.google.com/maps?q=10.262064,-67.651813",
+      "maps_url": "https://www.google.com/maps?q=10.262064,-67.651813",
+      "lat": 10.262064,
+      "lng": -67.651813,
+      "label": "Base Sucre",
+      "short_address": "Base Sucre",
+      "full_address": "Base Sucre",
+      "formatted_address": "Base Sucre",
+      "used_count": 1,
+      "last_used_at": "2026-12-19T16:21:58.992Z"
+    }
+  ],
+  "2c5b003f-f528-4e35-9e81-57d629cdc579": [
+    {
+      "id": "loc-1797698505962",
+      "url": "https://www.google.com/maps?q=10.220737,-67.572586",
+      "maps_url": "https://www.google.com/maps?q=10.220737,-67.572586",
+      "lat": 10.220737,
+      "lng": -67.572586,
+      "label": "Santa Rita",
+      "short_address": "Santa Rita",
+      "full_address": "Santa Rita",
+      "formatted_address": "Santa Rita",
+      "used_count": 1,
+      "last_used_at": "2026-12-19T16:41:45.951Z"
+    }
+  ],
+  "8092167b-1d39-4b18-bebb-9dfd4e40a040": [
+    {
+      "id": "loc-1797697619061",
+      "url": "https://www.google.com/maps?q=10.25633,-67.598207",
+      "maps_url": "https://www.google.com/maps?q=10.25633,-67.598207",
+      "lat": 10.25633,
+      "lng": -67.598207,
+      "label": "Calicanto",
+      "short_address": "Calicanto",
+      "full_address": "Calicanto",
+      "formatted_address": "Calicanto",
+      "used_count": 1,
+      "last_used_at": "2026-12-19T16:26:59.049Z"
+    }
+  ],
+  "5d553cba-6ff7-459a-a2e2-9727bcfed3ef": [
+    {
+      "id": "loc-1797697875715",
+      "url": "https://www.google.com/maps?q=10.238695,-67.574163",
+      "maps_url": "https://www.google.com/maps?q=10.238695,-67.574163",
+      "lat": 10.238695,
+      "lng": -67.574163,
+      "label": "Piñonal",
+      "short_address": "Piñonal",
+      "full_address": "Piñonal",
+      "formatted_address": "Piñonal",
+      "used_count": 1,
+      "last_used_at": "2026-12-19T16:31:15.702Z"
+    }
+  ],
+  "cc86b737-42c3-431e-879c-e2a6447287dc": [
+    {
+      "id": "loc-1797700253998-8l1t",
+      "url": "https://www.google.com/maps?q=10.232464,-67.542225",
+      "maps_url": "https://www.google.com/maps?q=10.232464,-67.542225",
+      "lat": 10.232464,
+      "lng": -67.542225,
+      "label": "Providencia",
+      "short_address": "Providencia",
+      "full_address": "Providencia",
+      "formatted_address": "Providencia",
+      "used_count": 3,
+      "last_used_at": "2026-12-22T16:11:18.706Z"
+    }
+  ],
+  "02849978-f6b5-4eb0-ba6f-eb7ea8a1df99": [
+    {
+      "id": "loc-1797702797963",
+      "url": "https://www.google.com/maps?q=10.24254,-67.558333",
+      "maps_url": "https://www.google.com/maps?q=10.24254,-67.558333",
+      "lat": 10.24254,
+      "lng": -67.558333,
+      "label": "San Jacinto",
+      "short_address": "San Jacinto",
+      "full_address": "San Jacinto",
+      "formatted_address": "San Jacinto",
+      "used_count": 1,
+      "last_used_at": "2026-12-19T17:53:17.952Z"
+    }
+  ],
+  "ced18f65-6c9f-407f-8ee1-c546dd0cac03": [
+    {
+      "id": "loc-1797702033036-z03c",
+      "url": "https://www.google.com/maps?q=10.238708,-67.577071",
+      "maps_url": "https://www.google.com/maps?q=10.238708,-67.577071",
+      "lat": 10.238708,
+      "lng": -67.577071,
+      "label": "Piñonal",
+      "short_address": "Piñonal",
+      "full_address": "Piñonal",
+      "formatted_address": "Piñonal",
+      "used_count": 1,
+      "last_used_at": "2026-12-19T17:40:33.036Z"
+    }
+  ],
+  "b9422d9b-de31-49d9-9c06-7973e19596a0": [
+    {
+      "id": "loc-1797706917108-01zf",
+      "url": "https://www.google.com/maps?q=10.236348,-67.557068",
+      "maps_url": "https://www.google.com/maps?q=10.236348,-67.557068",
+      "lat": 10.236348,
+      "lng": -67.557068,
+      "label": "San Jacinto",
+      "short_address": "San Jacinto",
+      "full_address": "San Jacinto",
+      "formatted_address": "San Jacinto",
+      "used_count": 1,
+      "last_used_at": "2026-12-19T19:01:57.108Z"
+    }
+  ],
+  "974016fa-01d9-49a4-8da4-9d242c6be74d": [
+    {
+      "id": "loc-1797707572013",
+      "url": "https://www.google.com/maps?q=10.218651,-67.588362",
+      "maps_url": "https://www.google.com/maps?q=10.218651,-67.588362",
+      "lat": 10.218651,
+      "lng": -67.588362,
+      "label": "Los Samanes",
+      "short_address": "Los Samanes",
+      "full_address": "Los Samanes",
+      "formatted_address": "Los Samanes",
+      "used_count": 1,
+      "last_used_at": "2026-12-19T19:12:52.001Z"
+    }
+  ],
+  "c373f556-735d-461c-9914-d31c9d435755": [
+    {
+      "id": "loc-1797708215730",
+      "url": "https://www.google.com/maps?q=10.26048,-67.590946",
+      "maps_url": "https://www.google.com/maps?q=10.26048,-67.590946",
+      "lat": 10.26048,
+      "lng": -67.590946,
+      "label": "La Soledad",
+      "short_address": "La Soledad",
+      "full_address": "La Soledad",
+      "formatted_address": "La Soledad",
+      "used_count": 1,
+      "last_used_at": "2026-12-19T19:23:35.719Z"
+    }
+  ],
+  "be727745-ed98-4b92-bf08-ecd6ab1ffadf": [
+    {
+      "id": "loc-1797709232950",
+      "url": "https://www.google.com/maps?q=10.246753,-67.564186",
+      "maps_url": "https://www.google.com/maps?q=10.246753,-67.564186",
+      "lat": 10.246753,
+      "lng": -67.564186,
+      "label": "Montaña Fresca",
+      "short_address": "Montaña Fresca",
+      "full_address": "Montaña Fresca",
+      "formatted_address": "Montaña Fresca",
+      "used_count": 1,
+      "last_used_at": "2026-12-19T19:40:32.941Z"
+    }
+  ],
+  "c6dd9bc5-78c0-4bbc-887a-44bc07bcfddc": [
+    {
+      "id": "loc-1797708449858",
+      "url": "https://www.google.com/maps?q=10.262426,-67.622468",
+      "maps_url": "https://www.google.com/maps?q=10.262426,-67.622468",
+      "lat": 10.262426,
+      "lng": -67.622468,
+      "label": "La Coromoto",
+      "short_address": "La Coromoto",
+      "full_address": "La Coromoto",
+      "formatted_address": "La Coromoto",
+      "used_count": 1,
+      "last_used_at": "2026-12-19T19:27:29.849Z"
+    }
+  ],
+  "15fac5c6-6e5e-4842-89df-e92e90b9de14": [
+    {
+      "id": "loc-1797710809836",
+      "url": "https://www.google.com/maps?q=10.258965,-67.607796",
+      "maps_url": "https://www.google.com/maps?q=10.258965,-67.607796",
+      "lat": 10.258965,
+      "lng": -67.607796,
+      "label": "La Democracia",
+      "short_address": "La Democracia",
+      "full_address": "La Democracia",
+      "formatted_address": "La Democracia",
+      "used_count": 1,
+      "last_used_at": "2026-12-19T20:06:49.825Z"
+    }
+  ],
+  "ef7cbb24-ee3b-48a5-983c-7b420ffe6a58": [
+    {
+      "id": "loc-1797711979606",
+      "url": "https://www.google.com/maps?q=10.261531,-67.58661",
+      "maps_url": "https://www.google.com/maps?q=10.261531,-67.58661",
+      "lat": 10.261531,
+      "lng": -67.58661,
+      "label": "Los Olivos Nuevos",
+      "short_address": "Los Olivos Nuevos",
+      "full_address": "Los Olivos Nuevos",
+      "formatted_address": "Los Olivos Nuevos",
+      "used_count": 1,
+      "last_used_at": "2026-12-19T20:26:19.596Z"
+    }
+  ],
+  "24f0b4d7-a739-4089-a360-458947023b95": [
+    {
+      "id": "loc-1797711296589-so26",
+      "url": "https://www.google.com/maps?q=10.234866,-67.575356",
+      "maps_url": "https://www.google.com/maps?q=10.234866,-67.575356",
+      "lat": 10.234866,
+      "lng": -67.575356,
+      "label": "Piñonal",
+      "short_address": "Piñonal",
+      "full_address": "Piñonal",
+      "formatted_address": "Piñonal",
+      "used_count": 1,
+      "last_used_at": "2026-12-19T20:14:56.589Z"
+    }
+  ],
+  "9b2b1562-7584-4a8d-9b2b-4a9cec056434": [
+    {
+      "id": "loc-1797717799923",
+      "url": "https://www.google.com/maps?q=10.218401,-67.539753",
+      "maps_url": "https://www.google.com/maps?q=10.218401,-67.539753",
+      "lat": 10.218401,
+      "lng": -67.539753,
+      "label": "La Morita",
+      "short_address": "La Morita",
+      "full_address": "La Morita",
+      "formatted_address": "La Morita",
+      "used_count": 1,
+      "last_used_at": "2026-12-19T22:03:19.913Z"
+    }
+  ],
+  "40ac2bcf-e6d0-4ada-acf1-e148df22721d": [
+    {
+      "id": "loc-1797718645000",
+      "url": "https://www.google.com/maps?q=10.212283,-67.587964",
+      "maps_url": "https://www.google.com/maps?q=10.212283,-67.587964",
+      "lat": 10.212283,
+      "lng": -67.587964,
+      "label": "San Carlos",
+      "short_address": "San Carlos",
+      "full_address": "San Carlos",
+      "formatted_address": "San Carlos",
+      "used_count": 1,
+      "last_used_at": "2026-12-19T22:17:24.990Z"
+    }
+  ],
+  "8af4ccf1-0778-47a6-be47-7c1a473908cc": [
+    {
+      "id": "loc-1797718902426",
+      "url": "https://www.google.com/maps?q=10.243718,-67.583908",
+      "maps_url": "https://www.google.com/maps?q=10.243718,-67.583908",
+      "lat": 10.243718,
+      "lng": -67.583908,
+      "label": "San Agustín",
+      "short_address": "San Agustín",
+      "full_address": "San Agustín",
+      "formatted_address": "San Agustín",
+      "used_count": 1,
+      "last_used_at": "2026-12-19T22:21:42.416Z"
+    }
+  ],
+  "2b5ae29e-9f23-43cc-87cd-d287dde3dbe9": [
+    {
+      "id": "loc-1797718889433-wkth",
+      "url": "https://www.google.com/maps?q=10.308907,-67.636857",
+      "maps_url": "https://www.google.com/maps?q=10.308907,-67.636857",
+      "lat": 10.308907,
+      "lng": -67.636857,
+      "label": "El Limón",
+      "short_address": "El Limón",
+      "full_address": "El Limón",
+      "formatted_address": "El Limón",
+      "used_count": 1,
+      "last_used_at": "2026-12-19T22:21:29.433Z"
+    }
+  ],
+  "cf4060f8-56d8-43ed-b64c-5be47aa40b47": [
+    {
+      "id": "loc-1797720017004",
+      "url": "https://www.google.com/maps?q=10.241324,-67.55983",
+      "maps_url": "https://www.google.com/maps?q=10.241324,-67.55983",
+      "lat": 10.241324,
+      "lng": -67.55983,
+      "label": "San Jacinto",
+      "short_address": "San Jacinto",
+      "full_address": "San Jacinto",
+      "formatted_address": "San Jacinto",
+      "used_count": 1,
+      "last_used_at": "2026-12-19T22:40:16.994Z"
+    }
+  ],
+  "678d859d-40b5-4178-8913-6935780069e3": [
+    {
+      "id": "loc-1797720520636",
+      "url": "https://www.google.com/maps?q=10.22029,-67.600557",
+      "maps_url": "https://www.google.com/maps?q=10.22029,-67.600557",
+      "lat": 10.22029,
+      "lng": -67.600557,
+      "label": "Campo Alegre",
+      "short_address": "Campo Alegre",
+      "full_address": "Campo Alegre",
+      "formatted_address": "Campo Alegre",
+      "used_count": 1,
+      "last_used_at": "2026-12-19T22:48:40.626Z"
+    }
+  ],
+  "b9a2bc03-3282-4739-8616-3a2976062f0d": [
+    {
+      "id": "loc-1797722035277",
+      "url": "https://www.google.com/maps?q=10.241883,-67.574882",
+      "maps_url": "https://www.google.com/maps?q=10.241883,-67.574882",
+      "lat": 10.241883,
+      "lng": -67.574882,
+      "label": "La Barraca",
+      "short_address": "La Barraca",
+      "full_address": "La Barraca",
+      "formatted_address": "La Barraca",
+      "used_count": 1,
+      "last_used_at": "2026-12-19T23:13:55.268Z"
+    }
+  ],
+  "24757116-805d-4e55-977a-2506a34c49a9": [
+    {
+      "id": "loc-1797720695107",
+      "url": "https://www.google.com/maps?q=10.280804,-67.571285",
+      "maps_url": "https://www.google.com/maps?q=10.280804,-67.571285",
+      "lat": 10.280804,
+      "lng": -67.571285,
+      "label": "Cantarrana",
+      "short_address": "Cantarrana",
+      "full_address": "Cantarrana",
+      "formatted_address": "Cantarrana",
+      "used_count": 1,
+      "last_used_at": "2026-12-19T22:51:35.096Z"
+    }
+  ],
+  "073de0ab-d32f-4a38-a1d7-2dbf5e6160cb": [
+    {
+      "id": "loc-1797776020293-v8is",
+      "url": "https://www.google.com/maps?q=10.2408,-67.606883",
+      "maps_url": "https://www.google.com/maps?q=10.2408,-67.606883",
+      "lat": 10.2408,
+      "lng": -67.606883,
+      "label": "Alayón",
+      "short_address": "Alayón",
+      "full_address": "Alayón",
+      "formatted_address": "Alayón",
+      "used_count": 1,
+      "last_used_at": "2026-12-20T14:13:40.293Z"
+    }
+  ],
+  "e7df792e-67fa-4c79-89ae-a7c1647050e2": [
+    {
+      "id": "loc-1797776414212",
+      "url": "https://www.google.com/maps?q=10.262264,-67.588391",
+      "maps_url": "https://www.google.com/maps?q=10.262264,-67.588391",
+      "lat": 10.262264,
+      "lng": -67.588391,
+      "label": "El Bosque",
+      "short_address": "El Bosque",
+      "full_address": "El Bosque",
+      "formatted_address": "El Bosque",
+      "used_count": 1,
+      "last_used_at": "2026-12-20T14:20:14.197Z"
+    }
+  ],
+  "68e62255-ce03-4942-98db-ea669cbfe4af": [
+    {
+      "id": "loc-1797804961176-do63",
+      "url": "https://www.google.com/maps?q=10.292515,-67.625328",
+      "maps_url": "https://www.google.com/maps?q=10.292515,-67.625328",
+      "lat": 10.292515,
+      "lng": -67.625328,
+      "label": "Urb El Paseo, El Limón",
+      "short_address": "Urb El Paseo, El Limón",
+      "full_address": "Urb El Paseo, El Limón",
+      "formatted_address": "Urb El Paseo, El Limón",
+      "used_count": 1,
+      "last_used_at": "2026-12-20T22:16:01.176Z"
+    }
+  ],
+  "d42fe9d7-93fd-4514-95ab-2ff38566c285": [
+    {
+      "id": "loc-1797781011037",
+      "url": "https://www.google.com/maps?q=10.319603,-67.550224",
+      "maps_url": "https://www.google.com/maps?q=10.319603,-67.550224",
+      "lat": 10.319603,
+      "lng": -67.550224,
+      "label": "Calle B",
+      "short_address": "Calle B",
+      "full_address": "Calle B",
+      "formatted_address": "Calle B",
+      "used_count": 1,
+      "last_used_at": "2026-12-20T15:36:51.027Z"
+    }
+  ],
+  "5b083bc9-1cca-49e7-8bd0-dde87c60df7d": [
+    {
+      "id": "loc-1797782156258-3szy",
+      "url": "https://www.google.com/maps?q=10.232258,-67.591992",
+      "maps_url": "https://www.google.com/maps?q=10.232258,-67.591992",
+      "lat": 10.232258,
+      "lng": -67.591992,
+      "label": "Fundación Mendoza",
+      "short_address": "Fundación Mendoza",
+      "full_address": "Fundación Mendoza",
+      "formatted_address": "Fundación Mendoza",
+      "used_count": 1,
+      "last_used_at": "2026-12-20T15:55:56.258Z"
+    }
+  ],
+  "6a246f2d-3846-4925-8fb4-645bbc432035": [
+    {
+      "id": "loc-1797803770354",
+      "url": "https://www.google.com/maps?q=10.223246,-67.59684",
+      "maps_url": "https://www.google.com/maps?q=10.223246,-67.59684",
+      "lat": 10.223246,
+      "lng": -67.59684,
+      "label": "Madre María",
+      "short_address": "Madre María",
+      "full_address": "Madre María",
+      "formatted_address": "Madre María",
+      "used_count": 1,
+      "last_used_at": "2026-12-20T21:56:10.344Z"
+    }
+  ],
+  "a70b9a11-82a2-4bcc-a8e8-5c0a3d14746b": [
+    {
+      "id": "loc-1797785910518",
+      "url": "https://www.google.com/maps?q=10.22902,-67.589392",
+      "maps_url": "https://www.google.com/maps?q=10.22902,-67.589392",
+      "lat": 10.22902,
+      "lng": -67.589392,
+      "label": "Andrés Eloy Blanco",
+      "short_address": "Andrés Eloy Blanco",
+      "full_address": "Andrés Eloy Blanco",
+      "formatted_address": "Andrés Eloy Blanco",
+      "used_count": 1,
+      "last_used_at": "2026-12-20T16:58:30.507Z"
+    }
+  ],
+  "238cba29-fe83-42ec-ad3e-e48765ca04db": [
+    {
+      "id": "loc-1797789653745",
+      "url": "https://www.google.com/maps?q=10.248685,-67.60218",
+      "maps_url": "https://www.google.com/maps?q=10.248685,-67.60218",
+      "lat": 10.248685,
+      "lng": -67.60218,
+      "label": "El Centro",
+      "short_address": "El Centro",
+      "full_address": "El Centro",
+      "formatted_address": "El Centro",
+      "used_count": 1,
+      "last_used_at": "2026-12-20T18:00:53.733Z"
+    }
+  ],
+  "cb6e41b2-4c77-40da-a545-8c7bcf4531ce": [
+    {
+      "id": "loc-1797791375091-sf88",
+      "url": "https://www.google.com/maps?q=10.236685,-67.57204",
+      "maps_url": "https://www.google.com/maps?q=10.236685,-67.57204",
+      "lat": 10.236685,
+      "lng": -67.57204,
+      "label": "Piñonal",
+      "short_address": "Piñonal",
+      "full_address": "Piñonal",
+      "formatted_address": "Piñonal",
+      "used_count": 1,
+      "last_used_at": "2026-12-20T18:29:35.091Z"
+    }
+  ],
+  "97436167-1c2f-4b57-8d91-2828f1a988db": [
+    {
+      "id": "loc-1797792757616",
+      "url": "https://www.google.com/maps?q=10.270565,-67.578644",
+      "maps_url": "https://www.google.com/maps?q=10.270565,-67.578644",
+      "lat": 10.270565,
+      "lng": -67.578644,
+      "label": "La Cooperativa",
+      "short_address": "La Cooperativa",
+      "full_address": "La Cooperativa",
+      "formatted_address": "La Cooperativa",
+      "used_count": 1,
+      "last_used_at": "2026-12-20T18:52:37.603Z"
+    }
+  ],
+  "e62b94d7-cba8-48d3-a4c8-17c2aaf950d2": [
+    {
+      "id": "loc-1797797635874",
+      "url": "https://www.google.com/maps?q=10.293924,-67.624054",
+      "maps_url": "https://www.google.com/maps?q=10.293924,-67.624054",
+      "lat": 10.293924,
+      "lng": -67.624054,
+      "label": "Urb El Paseo, El Limón",
+      "short_address": "Urb El Paseo, El Limón",
+      "full_address": "Urb El Paseo, El Limón",
+      "formatted_address": "Urb El Paseo, El Limón",
+      "used_count": 1,
+      "last_used_at": "2026-12-20T20:13:55.864Z"
+    }
+  ],
+  "07712a10-e44a-4009-a3e5-9bd3dcaefb57": [
+    {
+      "id": "loc-1797798456827-8mvz",
+      "url": "https://www.google.com/maps?q=10.240121,-67.556516",
+      "maps_url": "https://www.google.com/maps?q=10.240121,-67.556516",
+      "lat": 10.240121,
+      "lng": -67.556516,
+      "label": "San Jacinto",
+      "short_address": "San Jacinto",
+      "full_address": "San Jacinto",
+      "formatted_address": "San Jacinto",
+      "used_count": 1,
+      "last_used_at": "2026-12-20T20:27:36.827Z"
+    },
+    {
+      "id": "loc-1797798384635-958r",
+      "url": "https://www.google.com/maps?q=40.732786,-74.075413",
+      "maps_url": "https://www.google.com/maps?q=40.732786,-74.075413",
+      "lat": 40.732786,
+      "lng": -74.075413,
+      "label": "West Side",
+      "short_address": "West Side",
+      "full_address": "West Side",
+      "formatted_address": "West Side",
+      "used_count": 2,
+      "last_used_at": "2026-12-20T20:27:06.003Z"
+    }
+  ],
+  "d7da1c14-cff6-4cd8-96e8-8e8169344d60": [
+    {
+      "id": "loc-1797799029696",
+      "url": "https://www.google.com/maps?q=10.229487,-67.589472",
+      "maps_url": "https://www.google.com/maps?q=10.229487,-67.589472",
+      "lat": 10.229487,
+      "lng": -67.589472,
+      "label": "Andrés Eloy Blanco",
+      "short_address": "Andrés Eloy Blanco",
+      "full_address": "Andrés Eloy Blanco",
+      "formatted_address": "Andrés Eloy Blanco",
+      "used_count": 1,
+      "last_used_at": "2026-12-20T20:37:09.685Z"
+    }
+  ],
+  "58f71d81-5e40-47e2-b694-384862bbebcb": [
+    {
+      "id": "loc-1797801132312",
+      "url": "https://www.google.com/maps?q=10.25981,-67.651678",
+      "maps_url": "https://www.google.com/maps?q=10.25981,-67.651678",
+      "lat": 10.25981,
+      "lng": -67.651678,
+      "label": "Base Sucre",
+      "short_address": "Base Sucre",
+      "full_address": "Base Sucre",
+      "formatted_address": "Base Sucre",
+      "used_count": 1,
+      "last_used_at": "2026-12-20T21:12:12.302Z"
+    }
+  ],
+  "42b653d3-e662-42d8-9b0b-bd8c163140a4": [
+    {
+      "id": "loc-1797803172803",
+      "url": "https://www.google.com/maps?q=10.257998,-67.592203",
+      "maps_url": "https://www.google.com/maps?q=10.257998,-67.592203",
+      "lat": 10.257998,
+      "lng": -67.592203,
+      "label": "La Soledad",
+      "short_address": "La Soledad",
+      "full_address": "La Soledad",
+      "formatted_address": "La Soledad",
+      "used_count": 1,
+      "last_used_at": "2026-12-20T21:46:12.791Z"
+    }
+  ],
+  "cdb27907-a973-4046-8c0a-6007b5ca4358": [
+    {
+      "id": "loc-1797804173972-4acm",
+      "url": "https://www.google.com/maps?q=10.25095,-67.584217",
+      "maps_url": "https://www.google.com/maps?q=10.25095,-67.584217",
+      "lat": 10.25095,
+      "lng": -67.584217,
+      "label": "Parque Aragua",
+      "short_address": "Parque Aragua",
+      "full_address": "Parque Aragua",
+      "formatted_address": "Parque Aragua",
+      "used_count": 1,
+      "last_used_at": "2026-12-20T22:02:53.972Z"
+    }
+  ],
+  "6a3d8360-5247-489d-b9ab-a9e17f949f04": [
+    {
+      "id": "loc-1797807835896",
+      "url": "https://www.google.com/maps?q=10.268547,-67.581161",
+      "maps_url": "https://www.google.com/maps?q=10.268547,-67.581161",
+      "lat": 10.268547,
+      "lng": -67.581161,
+      "label": "Ambulatorio del Norte",
+      "short_address": "Ambulatorio del Norte",
+      "full_address": "Ambulatorio del Norte",
+      "formatted_address": "Ambulatorio del Norte",
+      "used_count": 1,
+      "last_used_at": "2026-12-20T23:03:55.887Z"
+    }
+  ],
+  "711be432-1205-4988-b7a4-f4e89d665efd": [
+    {
+      "id": "loc-1797896633364-a3mv",
+      "url": "https://www.google.com/maps?q=10.228683,-67.578978",
+      "maps_url": "https://www.google.com/maps?q=10.228683,-67.578978",
+      "lat": 10.228683,
+      "lng": -67.578978,
+      "label": "Piñonal",
+      "short_address": "Piñonal",
+      "full_address": "Piñonal",
+      "formatted_address": "Piñonal",
+      "used_count": 1,
+      "last_used_at": "2026-12-21T23:43:53.364Z"
+    }
+  ],
+  "2a9cd7d7-c923-4803-9b09-eb77d7b777e3": [
+    {
+      "id": "loc-1797943279732-8d5a",
+      "url": "https://www.google.com/maps?q=10.221425,-67.593025",
+      "maps_url": "https://www.google.com/maps?q=10.221425,-67.593025",
+      "lat": 10.221425,
+      "lng": -67.593025,
+      "label": "La Mulera",
+      "short_address": "La Mulera",
+      "full_address": "La Mulera",
+      "formatted_address": "La Mulera",
+      "used_count": 1,
+      "last_used_at": "2026-12-22T12:41:19.732Z"
+    }
+  ],
+  "2da418c5-2c45-42c1-a77a-38dbafff7f40": [
+    {
+      "id": "loc-1797949015186",
+      "url": "https://www.google.com/maps?q=10.228192,-67.59721",
+      "maps_url": "https://www.google.com/maps?q=10.228192,-67.59721",
+      "lat": 10.228192,
+      "lng": -67.59721,
+      "label": "Madre María",
+      "short_address": "Madre María",
+      "full_address": "Madre María",
+      "formatted_address": "Madre María",
+      "used_count": 1,
+      "last_used_at": "2026-12-22T14:16:55.176Z"
+    }
+  ],
+  "d29000e7-d3fe-4b91-99d7-3b455d45b7cd": [
+    {
+      "id": "loc-1797949884129",
+      "url": "https://www.google.com/maps?q=10.221522,-67.553813",
+      "maps_url": "https://www.google.com/maps?q=10.221522,-67.553813",
+      "lat": 10.221522,
+      "lng": -67.553813,
+      "label": "La Morita",
+      "short_address": "La Morita",
+      "full_address": "La Morita",
+      "formatted_address": "La Morita",
+      "used_count": 1,
+      "last_used_at": "2026-12-22T14:31:24.116Z"
+    }
+  ],
+  "2e856102-402c-4622-96ee-ddf89a434a09": [
+    {
+      "id": "loc-1797952428555",
+      "url": "https://www.google.com/maps?q=10.222258,-67.601714",
+      "maps_url": "https://www.google.com/maps?q=10.222258,-67.601714",
+      "lat": 10.222258,
+      "lng": -67.601714,
+      "label": "Campo Alegre",
+      "short_address": "Campo Alegre",
+      "full_address": "Campo Alegre",
+      "formatted_address": "Campo Alegre",
+      "used_count": 1,
+      "last_used_at": "2026-12-22T15:13:48.543Z"
+    }
+  ],
+  "88cea6c1-71e8-46da-809c-49385a2ca1d7": [
+    {
+      "id": "loc-1797952780672",
+      "url": "https://www.google.com/maps?q=10.218821,-67.543735",
+      "maps_url": "https://www.google.com/maps?q=10.218821,-67.543735",
+      "lat": 10.218821,
+      "lng": -67.543735,
+      "label": "La Morita",
+      "short_address": "La Morita",
+      "full_address": "La Morita",
+      "formatted_address": "La Morita",
+      "used_count": 1,
+      "last_used_at": "2026-12-22T15:19:40.662Z"
+    }
+  ],
+  "d5df2530-3031-456d-997c-b6c762fa9831": [
+    {
+      "id": "loc-1797955538206",
+      "url": "https://www.google.com/maps?q=10.209055,-67.589684",
+      "maps_url": "https://www.google.com/maps?q=10.209055,-67.589684",
+      "lat": 10.209055,
+      "lng": -67.589684,
+      "label": "Los Samanes",
+      "short_address": "Los Samanes",
+      "full_address": "Los Samanes",
+      "formatted_address": "Los Samanes",
+      "used_count": 1,
+      "last_used_at": "2026-12-22T16:05:38.195Z"
+    }
+  ],
+  "7236dc59-019d-49e7-9692-dfea76c32c00": [
+    {
+      "id": "loc-1797960228347-mfl9",
+      "url": "https://www.google.com/maps?q=10.260015,-67.611588",
+      "maps_url": "https://www.google.com/maps?q=10.260015,-67.611588",
+      "lat": 10.260015,
+      "lng": -67.611588,
+      "label": "Urb Tiuna",
+      "short_address": "Urb Tiuna",
+      "full_address": "Urb Tiuna",
+      "formatted_address": "Urb Tiuna",
+      "used_count": 1,
+      "last_used_at": "2026-12-22T17:23:48.347Z"
+    }
+  ],
+  "e2743dd7-d3d9-4ff1-90de-a1c35ca7a750": [
+    {
+      "id": "loc-1797961755540",
+      "url": "https://www.google.com/maps?q=10.242915,-67.584762",
+      "maps_url": "https://www.google.com/maps?q=10.242915,-67.584762",
+      "lat": 10.242915,
+      "lng": -67.584762,
+      "label": "Hospital Seguro Social Carabaño Tosta",
+      "short_address": "Hospital Seguro Social Carabaño Tosta",
+      "full_address": "Hospital Seguro Social Carabaño Tosta",
+      "formatted_address": "Hospital Seguro Social Carabaño Tosta",
+      "used_count": 1,
+      "last_used_at": "2026-12-22T17:49:15.531Z"
+    }
+  ],
+  "a3682d5e-8e03-432a-8ba4-0bef1d394675": [
+    {
+      "id": "loc-1797963171034",
+      "url": "https://www.google.com/maps?q=10.232661,-67.536435",
+      "maps_url": "https://www.google.com/maps?q=10.232661,-67.536435",
+      "lat": 10.232661,
+      "lng": -67.536435,
+      "label": "Providencia",
+      "short_address": "Providencia",
+      "full_address": "Providencia",
+      "formatted_address": "Providencia",
+      "used_count": 1,
+      "last_used_at": "2026-12-22T18:12:51.022Z"
+    }
+  ],
+  "b498a95e-067f-48ac-ba3f-4946b05a543e": [
+    {
+      "id": "loc-1797976785061-wqd5",
+      "url": "https://www.google.com/maps?q=10.190102,-67.453407",
+      "maps_url": "https://www.google.com/maps?q=10.190102,-67.453407",
+      "lat": 10.190102,
+      "lng": -67.453407,
+      "label": "Cagua",
+      "short_address": "Cagua",
+      "full_address": "Cagua",
+      "formatted_address": "Cagua",
+      "used_count": 1,
+      "last_used_at": "2026-12-22T21:59:45.061Z"
+    }
+  ],
+  "b5f4f3de-57ee-4716-a8b5-d2253d975e44": [
+    {
+      "id": "loc-1797966605484",
+      "url": "https://www.google.com/maps?q=10.242359,-67.576128",
+      "maps_url": "https://www.google.com/maps?q=10.242359,-67.576128",
+      "lat": 10.242359,
+      "lng": -67.576128,
+      "label": "La Barraca",
+      "short_address": "La Barraca",
+      "full_address": "La Barraca",
+      "formatted_address": "La Barraca",
+      "used_count": 1,
+      "last_used_at": "2026-12-22T19:10:05.474Z"
+    }
+  ],
+  "478c5358-f38e-47a6-b53c-aec10089b36f": [
+    {
+      "id": "loc-1797699690778-3sn5",
+      "url": "https://www.google.com/maps?q=10.157292,-67.567928",
+      "maps_url": "https://www.google.com/maps?q=10.157292,-67.567928",
+      "lat": 10.157292,
+      "lng": -67.567928,
+      "label": "Palo Negro",
+      "short_address": "Palo Negro",
+      "full_address": "Palo Negro",
+      "formatted_address": "Palo Negro",
+      "used_count": 1,
+      "last_used_at": "2026-12-19T17:01:30.778Z"
+    }
+  ],
+  "118afdaa-81ba-4072-a091-bb8036fa0417": [
+    {
+      "id": "loc-1797974954317",
+      "url": "https://www.google.com/maps?q=10.251756,-67.607818",
+      "maps_url": "https://www.google.com/maps?q=10.251756,-67.607818",
+      "lat": 10.251756,
+      "lng": -67.607818,
+      "label": "El Centro",
+      "short_address": "El Centro",
+      "full_address": "El Centro",
+      "formatted_address": "El Centro",
+      "used_count": 1,
+      "last_used_at": "2026-12-22T21:29:14.305Z"
+    }
+  ],
+  "2ebd62b3-853e-4647-a125-54b975e1a6ea": [
+    {
+      "id": "loc-1797973310286-58ff",
+      "url": "https://www.google.com/maps?q=10.2581,-67.62221",
+      "maps_url": "https://www.google.com/maps?q=10.2581,-67.62221",
+      "lat": 10.2581,
+      "lng": -67.62221,
+      "label": "La Coromoto",
+      "short_address": "La Coromoto",
+      "full_address": "La Coromoto",
+      "formatted_address": "La Coromoto",
+      "used_count": 1,
+      "last_used_at": "2026-12-22T21:01:50.286Z"
+    }
+  ],
+  "309d6f43-421f-48ea-80e3-82b802119fd1": [
+    {
+      "id": "loc-1797974742954",
+      "url": "https://www.google.com/maps?q=10.261923,-67.588474",
+      "maps_url": "https://www.google.com/maps?q=10.261923,-67.588474",
+      "lat": 10.261923,
+      "lng": -67.588474,
+      "label": "El Bosque",
+      "short_address": "El Bosque",
+      "full_address": "El Bosque",
+      "formatted_address": "El Bosque",
+      "used_count": 1,
+      "last_used_at": "2026-12-22T21:25:42.943Z"
     }
   ]
 }

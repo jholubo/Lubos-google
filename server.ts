@@ -420,10 +420,11 @@ function msUntilNextCaracasTime(targetHour: number, targetMinute: number = 0): n
 
 function scheduleNextBcvUpdate() {
   const delayMs = msUntilNextCaracasTime(6, 0);
-  setTimeout(async () => {
+  const timer = setTimeout(async () => {
     await runWithDbPriority('low', () => runBcvUpdateScheduler(false));
     scheduleNextBcvUpdate();
   }, delayMs);
+  if (typeof timer.unref === 'function') timer.unref();
 }
 scheduleNextBcvUpdate();
 
@@ -633,7 +634,7 @@ app.get('/api/events', (req: Request, res: Response) => {
 });
 
 // Comentario SSE silencioso a nivel de transporte solo si hay clientes conectados (mantiene vivo el socket TCP sin disparar onmessage en el navegador)
-setInterval(() => {
+const sseKeepaliveInterval = setInterval(() => {
   if (sseClients.size === 0) return;
   for (const client of sseClients) {
     try {
@@ -643,6 +644,7 @@ setInterval(() => {
     }
   }
 }, 45000);
+if (typeof sseKeepaliveInterval.unref === 'function') sseKeepaliveInterval.unref();
 
 async function getDeliveryDriverPct(): Promise<number> {
   try {
@@ -4112,6 +4114,7 @@ async function scheduleNextTrackingBoundary() {
   trackingScheduleTimer = setTimeout(() => {
     scheduleNextTrackingBoundary();
   }, nextBoundaryMs);
+  if (typeof trackingScheduleTimer.unref === 'function') trackingScheduleTimer.unref();
 }
 
 // Map tracking last DB write timestamp and position per driver for jitter reduction & store rest mode
@@ -7426,7 +7429,9 @@ app.get('/api/public/receipts/:id', async (req: Request, res: Response) => {
 function normalizeVePhone(rawPhone: string): { cleanPhone: string; last10: string; canonicalPhone: string } {
   const digits = (rawPhone || '').replace(/[^0-9]/g, '');
   let last10 = digits;
-  if (digits.length === 11 && digits.startsWith('0')) {
+  if (digits.length === 13 && digits.startsWith('580')) {
+    last10 = digits.slice(3);
+  } else if (digits.length === 11 && digits.startsWith('0')) {
     last10 = digits.slice(1);
   } else if (digits.length === 12 && digits.startsWith('58')) {
     last10 = digits.slice(2);
@@ -14737,13 +14742,18 @@ async function startServer() {
   let viteReadyPromise: Promise<any> | null = null;
   if (process.env.NODE_ENV !== 'production') {
     viteReadyPromise = createViteServer({
-      server: { middlewareMode: true, hmr: false },
+      server: { middlewareMode: true, hmr: false, ws: false },
       appType: 'spa',
-    }).then((vite) => {
-      viteInstance = vite;
-      viteMiddleware = vite.middlewares;
-      return vite;
-    });
+    })
+      .then((vite) => {
+        viteInstance = vite;
+        viteMiddleware = vite.middlewares;
+        return vite;
+      })
+      .catch((err) => {
+        console.error('[Vite] Error iniciando servidor Vite en middlewareMode:', err);
+        return null;
+      });
 
     app.use(async (req, res, next) => {
       if (!viteMiddleware && viteReadyPromise) {
@@ -14764,12 +14774,14 @@ async function startServer() {
         !req.path.includes('.') &&
         (accept.includes('text/html') || accept.includes('*/*') || !accept);
 
-      if (isHtmlNav && viteInstance) {
+      if (isHtmlNav) {
         try {
           const indexPath = path.join(process.cwd(), 'index.html');
           if (fs.existsSync(indexPath)) {
             const rawHtml = fs.readFileSync(indexPath, 'utf-8');
-            const transformed = await viteInstance.transformIndexHtml(req.originalUrl, rawHtml);
+            const transformed = viteInstance
+              ? await viteInstance.transformIndexHtml(req.originalUrl, rawHtml)
+              : rawHtml;
             const finalHtml = await injectSocialMetaIntoHtml(transformed, req);
             res.status(200).set({ 'Content-Type': 'text/html' }).end(finalHtml);
             return;
@@ -14805,108 +14817,157 @@ async function startServer() {
     });
   }
 
+  let backgroundStartupScheduled = false;
+  const yieldEventLoop = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+  const runDeferredBackgroundStartup = () => {
+    if (backgroundStartupScheduled) return;
+    backgroundStartupScheduled = true;
+
+    const launch = () => {
+      const timer = setTimeout(() => {
+        void runWithDbPriority('low', async () => {
+          try {
+            const dbConn = inspectDatabaseConnectionConfig();
+            const tblRows: Array<{ table_name: string }> = await prisma.$queryRawUnsafe(`
+              SELECT table_name
+              FROM information_schema.tables
+              WHERE table_schema = 'public' AND table_type = 'BASE TABLE'
+              ORDER BY table_name
+            `);
+            const existingSet = new Set(tblRows.map((r) => r.table_name));
+            const gestionCount = GESTION_TABLES.filter((t) => existingSet.has(t)).length;
+            const chatsDetected = EXTERNAL_LUBOS_CHATS_TABLES.filter((t) => existingSet.has(t));
+            console.log(
+              `✅ PostgreSQL (${dbConn.pooler_mode}, ${dbConn.host}:${dbConn.port}, max=${dbConn.max_connections}, ssl=${dbConn.sslmode}) · Gestión: ${gestionCount}/${GESTION_TABLES.length} tablas · Lubos Chats ignoradas: ${chatsDetected.length}`
+            );
+          } catch (err) {
+            console.warn('No se pudo verificar tablas en arranque PostgreSQL:', err);
+          }
+
+          await yieldEventLoop();
+
+          try {
+            await Promise.all([
+              ensureUserWhatsappAccessColumn(),
+              ensurePagoMovilVerifiedSourceColumn(),
+            ]);
+          } catch (err) {
+            console.error('Error ensuring startup DB columns:', err);
+          }
+
+          await yieldEventLoop();
+
+          try {
+            const defaultCredentials: Record<string, string> = {
+              jhonnylubo: '9422',
+              jhonylubo: '9422',
+              ivan: '9422',
+              oscar: '9422',
+              vito: '8080',
+              joseangel: '2906',
+              joherly: '1024',
+            };
+
+            for (const [uname, pass] of Object.entries(defaultCredentials)) {
+              await yieldEventLoop();
+              const u = await prisma.user.findUnique({ where: { username: uname } });
+              if (u && !verifyPassword(pass, u.password_hash)) {
+                await prisma.user.update({
+                  where: { username: uname },
+                  data: { password_hash: hashPassword(pass) },
+                });
+              }
+            }
+            console.log('✅ Synchronized user credentials successfully');
+          } catch (err) {
+            console.error('Error synchronizing user passwords:', err);
+          }
+
+          await yieldEventLoop();
+
+          try {
+            await ensureAllCustomersHaveNumbers();
+          } catch (err) {
+            console.error('Error ensuring customer numbers:', err);
+          }
+
+          await yieldEventLoop();
+
+          try {
+            await ensureAddressSectorsLoaded();
+            void initPublicInstitutionsCache();
+          } catch (err) {
+            console.error('Error initializing address sectors store:', err);
+          }
+
+          await yieldEventLoop();
+
+          try {
+            await initCustomerLocationsStore();
+          } catch (err) {
+            console.error('Error initializing customer locations store:', err);
+          }
+
+          await yieldEventLoop();
+
+          try {
+            await scheduleNextTrackingBoundary();
+          } catch (err) {
+            console.error('Error initializing tracking schedule:', err);
+          }
+
+          await yieldEventLoop();
+
+          try {
+            await syncHistoricalOrderItemFlavorNames();
+          } catch (err) {
+            console.error('Error syncing historical flavor names:', err);
+          }
+
+          await yieldEventLoop();
+
+          try {
+            if (isSupabaseStorageConfigured()) {
+              const migResult = await migrateExistingBase64ImagesToSupabase();
+              const totalMigrated = Object.values(migResult.migrated).reduce((a, b) => a + b, 0);
+              if (totalMigrated > 0) {
+                console.log('✅ Migradas imágenes Base64 existentes a Supabase Storage:', migResult.migrated);
+              }
+            }
+          } catch (err) {
+            console.warn('Error en migración automática de imágenes a Supabase Storage:', err);
+          }
+        });
+      }, viteReadyPromise ? 2500 : 1000);
+      if (typeof timer.unref === 'function') timer.unref();
+    };
+
+    if (viteReadyPromise) {
+      void viteReadyPromise.finally(launch);
+    } else {
+      launch();
+    }
+  };
+
+  let listenRetried = false;
   const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`Server running on http://0.0.0.0:${PORT}`);
+    // Defer heavy DB/CPU background checks until Vite is ready so port 3000 responds immediately
+    runDeferredBackgroundStartup();
+  });
 
-    // Run database initialization and schedule checks asynchronously in background at low priority after port 3000 is open
-    void runWithDbPriority('low', async () => {
-      try {
-        const dbConn = inspectDatabaseConnectionConfig();
-        const tblRows: Array<{ table_name: string }> = await prisma.$queryRawUnsafe(`
-          SELECT table_name
-          FROM information_schema.tables
-          WHERE table_schema = 'public' AND table_type = 'BASE TABLE'
-          ORDER BY table_name
-        `);
-        const existingSet = new Set(tblRows.map((r) => r.table_name));
-        const gestionCount = GESTION_TABLES.filter((t) => existingSet.has(t)).length;
-        const chatsDetected = EXTERNAL_LUBOS_CHATS_TABLES.filter((t) => existingSet.has(t));
-        console.log(
-          `✅ PostgreSQL (${dbConn.pooler_mode}, ${dbConn.host}:${dbConn.port}, max=${dbConn.max_connections}, ssl=${dbConn.sslmode}) · Gestión: ${gestionCount}/${GESTION_TABLES.length} tablas · Lubos Chats ignoradas: ${chatsDetected.length}`
-        );
-      } catch (err) {
-        console.warn('No se pudo verificar tablas en arranque PostgreSQL:', err);
-      }
-
-      try {
-        await Promise.all([
-          ensureUserWhatsappAccessColumn(),
-          ensurePagoMovilVerifiedSourceColumn(),
-        ]);
-      } catch (err) {
-        console.error('Error ensuring startup DB columns:', err);
-      }
-
-      try {
-        const defaultCredentials: Record<string, string> = {
-          jhonnylubo: '9422',
-          jhonylubo: '9422',
-          ivan: '9422',
-          oscar: '9422',
-          vito: '8080',
-          joseangel: '2906',
-          joherly: '1024',
-        };
-
-        for (const [uname, pass] of Object.entries(defaultCredentials)) {
-          const u = await prisma.user.findUnique({ where: { username: uname } });
-          if (u && !verifyPassword(pass, u.password_hash)) {
-            await prisma.user.update({
-              where: { username: uname },
-              data: { password_hash: hashPassword(pass) },
-            });
-          }
-        }
-        console.log('✅ Synchronized user credentials successfully');
-      } catch (err) {
-        console.error('Error synchronizing user passwords:', err);
-      }
-
-      try {
-        await ensureAllCustomersHaveNumbers();
-      } catch (err) {
-        console.error('Error ensuring customer numbers:', err);
-      }
-
-
-
-      try {
-        await ensureAddressSectorsLoaded();
-        void initPublicInstitutionsCache();
-      } catch (err) {
-        console.error('Error initializing address sectors store:', err);
-      }
-
-      try {
-        await initCustomerLocationsStore();
-      } catch (err) {
-        console.error('Error initializing customer locations store:', err);
-      }
-
-      try {
-        await scheduleNextTrackingBoundary();
-      } catch (err) {
-        console.error('Error initializing tracking schedule:', err);
-      }
-
-      try {
-        await syncHistoricalOrderItemFlavorNames();
-      } catch (err) {
-        console.error('Error syncing historical flavor names:', err);
-      }
-
-      try {
-        if (isSupabaseStorageConfigured()) {
-          const migResult = await migrateExistingBase64ImagesToSupabase();
-          const totalMigrated = Object.values(migResult.migrated).reduce((a, b) => a + b, 0);
-          if (totalMigrated > 0) {
-            console.log('✅ Migradas imágenes Base64 existentes a Supabase Storage:', migResult.migrated);
-          }
-        }
-      } catch (err) {
-        console.warn('Error en migración automática de imágenes a Supabase Storage:', err);
-      }
-    });
+  server.on('error', (err: any) => {
+    if (err?.code === 'EADDRINUSE' && !listenRetried) {
+      listenRetried = true;
+      console.warn(`[Server] Puerto ${PORT} ocupado momentáneamente; reintentando enlace en 500ms...`);
+      setTimeout(() => {
+        server.listen(PORT, '0.0.0.0');
+      }, 500);
+      return;
+    }
+    console.error('[Server] Error fatal en servidor HTTP:', err);
+    process.exit(1);
   });
 
   let shuttingDown = false;
@@ -14914,14 +14975,36 @@ async function startServer() {
     if (shuttingDown) return;
     shuttingDown = true;
     console.log(`[Shutdown] Recibido ${signal}, cerrando servidor y liberando pool PostgreSQL...`);
+
+    const forceExitTimer = setTimeout(async () => {
+      await shutdownDatabasePool().catch(() => {});
+      process.exit(0);
+    }, 1500);
+    if (typeof forceExitTimer.unref === 'function') forceExitTimer.unref();
+
+    for (const client of sseClients) {
+      try {
+        client.end();
+      } catch {}
+    }
+    sseClients.clear();
+
+    try {
+      if (viteInstance && typeof viteInstance.close === 'function') {
+        await viteInstance.close();
+      }
+    } catch {}
+
+    try {
+      if (typeof (server as any).closeAllConnections === 'function') {
+        (server as any).closeAllConnections();
+      }
+    } catch {}
+
     server.close(async () => {
-      await shutdownDatabasePool();
+      await shutdownDatabasePool().catch(() => {});
       process.exit(0);
     });
-    setTimeout(async () => {
-      await shutdownDatabasePool();
-      process.exit(0);
-    }, 5000).unref();
   };
 
   process.on('SIGTERM', () => {

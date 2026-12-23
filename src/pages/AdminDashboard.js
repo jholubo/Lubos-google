@@ -327,6 +327,7 @@ function parseWebOrderDetails(order) {
       inputCustomerName: '',
       existingCustomerId: '',
       existingCustomerName: '',
+      scheduledLabel: '',
     };
   }
   let bankName = '';
@@ -336,6 +337,7 @@ function parseWebOrderDetails(order) {
   let inputCustomerName = '';
   let existingCustomerId = '';
   let existingCustomerName = '';
+  let scheduledLabel = '';
   const qd = String(order.quote_description || '');
   const rawNotes = String(order.notes || '');
   const deliveryReference =
@@ -371,6 +373,16 @@ function parseWebOrderDetails(order) {
   const mExistingName = qd.match(/EXISTING_NAME:([^|]*)/);
   if (mExistingName && mExistingName[1]) {
     existingCustomerName = mExistingName[1].trim();
+  }
+  const mScheduled = qd.match(/PROGRAMADO:([^|]*)/);
+  if (mScheduled && mScheduled[1]) {
+    scheduledLabel = mScheduled[1].trim();
+  }
+  if (!scheduledLabel && rawNotes) {
+    const mNoteSched = rawNotes.match(/📅\s*PEDIDO PROGRAMADO:\s*([^\n\r]+)/i);
+    if (mNoteSched && mNoteSched[1]) {
+      scheduledLabel = mNoteSched[1].trim();
+    }
   }
 
   if ((!bankName || !ref4) && rawNotes) {
@@ -430,7 +442,28 @@ function parseWebOrderDetails(order) {
     inputCustomerName,
     existingCustomerId,
     existingCustomerName,
+    scheduledLabel,
   };
+}
+
+function formatOnlineScheduledText(scheduledFor, scheduledLabel) {
+  if (scheduledFor) {
+    return formatScheduledDate(scheduledFor);
+  }
+  const raw = String(scheduledLabel || '').trim();
+  if (!raw) return '';
+  const match = raw.match(/^(\d{4}-\d{2}-\d{2})\s+a\s+las\s+(\d{1,2}):(\d{2})\s*(AM|PM|a\.\s*m\.|p\.\s*m\.)?/i);
+  if (match) {
+    let h = parseInt(match[2], 10);
+    const m = match[3];
+    const ap = (match[4] || '').toLowerCase().replace(/[^ap]/g, '');
+    if (ap === 'p' && h < 12) h += 12;
+    if (ap === 'a' && h === 12) h = 0;
+    const hh = String(h).padStart(2, '0');
+    const formatted = formatScheduledDate(`${match[1]}T${hh}:${m}:00-04:00`);
+    if (formatted) return formatted;
+  }
+  return raw;
 }
 
 function getGoogleMapsUrl(order) {
@@ -4716,7 +4749,7 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
                   >
                     {unpaidOrders.map((uo) => {
                       const parsedWeb = parseWebOrderDetails(uo);
-                      const { bankName, ref4, cleanNotes, importantNote, deliveryReference, customerReference } = parsedWeb;
+                      const { bankName, ref4, cleanNotes, importantNote, deliveryReference, customerReference, scheduledLabel } = parsedWeb;
                       const deliveryRef = deliveryReference;
                       const customerRef = customerReference;
                       const mapsUrl = getGoogleMapsUrl(uo);
@@ -4932,6 +4965,16 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
                                   >
                                     <MapPin className="h-3 w-3 shrink-0 text-[#C27A29]" />
                                     <span className="break-words font-semibold text-[#501122]">{deliveryRef}</span>
+                                  </span>
+                                )}
+                                {(uo.scheduled_for || scheduledLabel) && (
+                                  <span
+                                    className="text-[10px] text-[#501122] bg-[#F3EBE0]/90 border border-[#501122]/15 rounded-md px-1.5 py-0.5 inline-flex items-center gap-1 font-semibold"
+                                    title="Pedido programado"
+                                    data-testid={`uo-scheduled-${uo.id}`}
+                                  >
+                                    <Clock className="h-3 w-3 shrink-0 text-[#C27A29]" strokeWidth={2.25} />
+                                    <span>{formatOnlineScheduledText(uo.scheduled_for, scheduledLabel)}</span>
                                   </span>
                                 )}
                                 {customerRef && (
@@ -6886,6 +6929,22 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
                 {viewingReceiptOrder.payment_reference && (
                   <div className="text-[11px] text-[#C27A29] font-mono font-bold">
                     Ref: {viewingReceiptOrder.payment_reference}
+                  </div>
+                )}
+                {(viewingReceiptOrder.scheduled_for || parseWebOrderDetails(viewingReceiptOrder).scheduledLabel) && (
+                  <div>
+                    <span
+                      className="text-[10px] text-[#501122] bg-[#F3EBE0]/90 border border-[#501122]/15 rounded-md px-1.5 py-0.5 inline-flex items-center gap-1 font-semibold"
+                      title="Pedido programado"
+                    >
+                      <Clock className="h-3 w-3 shrink-0 text-[#C27A29]" strokeWidth={2.25} />
+                      <span>
+                        {formatOnlineScheduledText(
+                          viewingReceiptOrder.scheduled_for,
+                          parseWebOrderDetails(viewingReceiptOrder).scheduledLabel
+                        )}
+                      </span>
+                    </span>
                   </div>
                 )}
               </div>

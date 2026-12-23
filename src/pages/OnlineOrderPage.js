@@ -54,9 +54,6 @@ const FLAVOR_IMAGES = {
   'Frutos Rojos': 'https://images.unsplash.com/photo-1563729784474-d77dbb933a9e?w=600&auto=format&fit=crop&q=80',
 };
 
-// Prefijos móviles en Venezuela (por defecto 0414, incluye 0422)
-const VENEZUELA_MOBILE_PREFIXES = ['0414', '0424', '0412', '0422', '0416', '0426'];
-
 // Lista oficial de bancos en Venezuela para selección directa (con logo, código y nombre)
 export const ONLINE_ORDER_BANKS = [
   { id: '0134', code: '0134', name: 'Banesco', fullName: 'Banesco (0134)' },
@@ -87,26 +84,48 @@ export const ONLINE_ORDER_BANKS = [
 
 const VENEZUELAN_BANKS = ONLINE_ORDER_BANKS.map((b) => b.fullName);
 
-// Da formato a los 7 dígitos venezolanos: 1234567 -> 123 45 67
-const formatVenLocalNumber = (val) => {
-  const digits = (val || '').replace(/\D/g, '').slice(0, 7);
-  if (digits.length <= 3) return digits;
-  if (digits.length <= 5) return `${digits.slice(0, 3)} ${digits.slice(3)}`;
-  return `${digits.slice(0, 3)} ${digits.slice(3, 5)} ${digits.slice(5)}`;
+// Extrae los 10 dígitos móviles de Venezuela (sin 0 inicial ni código 58): 04122079909 / 4122079909 -> 4122079909
+const extractVenMobile10 = (val) => {
+  let digits = String(val || '').replace(/\D/g, '');
+  if (digits.startsWith('580') && digits.length >= 13) {
+    digits = digits.slice(3);
+  } else if (digits.startsWith('58') && digits.length >= 12) {
+    digits = digits.slice(2);
+  }
+  if (digits.startsWith('0')) {
+    digits = digits.replace(/^0+/, '');
+  }
+  return digits.slice(0, 10);
 };
 
-// Formatea el teléfono celular completo en formato venezolano: 04143128265 -> 0414 312 82 65
-const formatFullPhoneVen = (val) => {
+const isValidVenMobile10 = (digits10) => /^4(?:12|14|24|16|26|22)\d{7}$/.test(String(digits10 || ''));
+
+// Formatea el teléfono celular venezolano completo:
+// - Sin cero inicial: 4122079909 -> 412 207 99 09
+// - Con cero inicial mientras escribe: 04122079909 -> 0412 207 99 09
+const formatFullPhoneVen = (val, { stripLeadingZero = false } = {}) => {
   if (!val) return '';
-  let raw = val.replace(/\D/g, '');
-  if (raw.startsWith('58') && raw.length > 10) {
-    raw = '0' + raw.slice(2);
+  let raw = String(val).replace(/\D/g, '');
+  if (raw.startsWith('580') && raw.length >= 13) {
+    raw = raw.slice(3);
+  } else if (raw.startsWith('58') && raw.length >= 12) {
+    raw = raw.slice(2);
   }
-  const digits = raw.slice(0, 11);
-  if (digits.length <= 4) return digits;
-  if (digits.length <= 7) return `${digits.slice(0, 4)} ${digits.slice(4)}`;
-  if (digits.length <= 9) return `${digits.slice(0, 4)} ${digits.slice(4, 7)} ${digits.slice(7)}`;
-  return `${digits.slice(0, 4)} ${digits.slice(4, 7)} ${digits.slice(7, 9)} ${digits.slice(9)}`;
+  if (stripLeadingZero) {
+    raw = raw.replace(/^0+/, '');
+  }
+  if (raw.startsWith('0')) {
+    const digits = raw.slice(0, 11);
+    if (digits.length <= 4) return digits;
+    if (digits.length <= 7) return `${digits.slice(0, 4)} ${digits.slice(4)}`;
+    if (digits.length <= 9) return `${digits.slice(0, 4)} ${digits.slice(4, 7)} ${digits.slice(7)}`;
+    return `${digits.slice(0, 4)} ${digits.slice(4, 7)} ${digits.slice(7, 9)} ${digits.slice(9)}`;
+  }
+  const digits = raw.slice(0, 10);
+  if (digits.length <= 3) return digits;
+  if (digits.length <= 6) return `${digits.slice(0, 3)} ${digits.slice(3)}`;
+  if (digits.length <= 8) return `${digits.slice(0, 3)} ${digits.slice(3, 6)} ${digits.slice(6)}`;
+  return `${digits.slice(0, 3)} ${digits.slice(3, 6)} ${digits.slice(6, 8)} ${digits.slice(8)}`;
 };
 
 // Horario dinámico para Maracay (hora legal de Venezuela)
@@ -953,16 +972,22 @@ export default function OnlineOrderPage() {
       return '+58';
     }
   });
-  const [phonePrefix, setPhonePrefix] = useState(() => {
-    try {
-      return localStorage.getItem('lubos_customer_phone_prefix') || '0414';
-    } catch {
-      return '0414';
-    }
-  });
   const [phoneNumber, setPhoneNumber] = useState(() => {
     try {
-      return localStorage.getItem('lubos_customer_phone_number') || '';
+      const savedCountry = localStorage.getItem('lubos_customer_country_code') || '+58';
+      const savedNumber = localStorage.getItem('lubos_customer_phone_number') || '';
+      const savedPrefix = localStorage.getItem('lubos_customer_phone_prefix') || '';
+      if (savedCountry === '+58') {
+        const numDigits = savedNumber.replace(/\D/g, '');
+        if (numDigits.length === 7 && savedPrefix) {
+          return formatFullPhoneVen(`${savedPrefix}${numDigits}`, { stripLeadingZero: true });
+        }
+        if (numDigits.length >= 10) {
+          return formatFullPhoneVen(numDigits, { stripLeadingZero: true });
+        }
+        return '';
+      }
+      return savedNumber;
     } catch {
       return '';
     }
@@ -1798,13 +1823,14 @@ export default function OnlineOrderPage() {
     return null;
   }, [cart, flavors, storeData]);
 
-  // Clean formatted phone for display (showing 0414 prefix correctly)
+  // Clean formatted phone for display
   const displayCustomerPhone = useMemo(() => {
     if (countryCode === '+58') {
-      return `${phonePrefix} ${phoneNumber}`.trim();
+      const ven10 = extractVenMobile10(phoneNumber);
+      return ven10 ? `${countryCode} ${formatFullPhoneVen(ven10, { stripLeadingZero: true })}` : '';
     }
     return `${countryCode} ${phoneNumber}`.trim();
-  }, [countryCode, phonePrefix, phoneNumber]);
+  }, [countryCode, phoneNumber]);
 
   // Detect if cart has any "bajo pedido" portion (only flavors configured as por pedido / stock_unlimited)
   const hasFamiliarPortion = useMemo(() => {
@@ -2021,13 +2047,14 @@ export default function OnlineOrderPage() {
   const isStep2DetailsValid = useMemo(() => {
     const hasName = Boolean(customerName && customerName.trim().length >= 2);
     const cleanPhone = phoneNumber.replace(/[^0-9]/g, '');
+    const ven10 = countryCode === '+58' ? extractVenMobile10(phoneNumber) : '';
     const hasValidCountry = Boolean(countryCode && countryCode.length > 1);
-    const hasPhone = hasValidCountry && (countryCode === '+58' ? cleanPhone.length === 7 : cleanPhone.length >= 6);
+    const hasPhone = hasValidCountry && (countryCode === '+58' ? isValidVenMobile10(ven10) : cleanPhone.length >= 6);
 
     const receiverValid =
       !hasReceiver ||
       (Boolean(receiverName && receiverName.trim().length >= 2) &&
-        Boolean(receiverPhone && receiverPhone.replace(/\D/g, '').length >= 10));
+        Boolean(receiverPhone && extractVenMobile10(receiverPhone).length === 10));
 
     const selectedSlotObj = availableTimeSlots.find((s) => s.label === scheduledTime);
     const isSelectedTimeValid = Boolean(scheduledTime) && Boolean(selectedSlotObj) && !selectedSlotObj.isFull;
@@ -2106,7 +2133,6 @@ export default function OnlineOrderPage() {
     } catch {}
     setCustomerName('');
     setCountryCode('+58');
-    setPhonePrefix('0414');
     setPhoneNumber('');
     setOrderType('delivery');
     setDeliveryAddress('');
@@ -2173,8 +2199,14 @@ export default function OnlineOrderPage() {
       return;
     }
     const cleanPhone = phoneNumber.replace(/[^0-9]/g, '');
-    if (!cleanPhone || (countryCode === '+58' ? cleanPhone.length !== 7 : cleanPhone.length < 7)) {
-      failStep2('datos-cliente', countryCode === '+58' ? 'Ingresa los 7 dígitos de tu número' : 'Ingresa un número de teléfono válido');
+    const ven10 = countryCode === '+58' ? extractVenMobile10(phoneNumber) : '';
+    if (countryCode === '+58' ? !isValidVenMobile10(ven10) : cleanPhone.length < 7) {
+      failStep2(
+        'datos-cliente',
+        countryCode === '+58'
+          ? 'Ingresa tu número celular completo válido (ej: 4122079909)'
+          : 'Ingresa un número de teléfono válido'
+      );
       return;
     }
     if (hasReceiver) {
@@ -2182,9 +2214,9 @@ export default function OnlineOrderPage() {
         failStep2('datos-receptor', 'Ingresa el nombre de la persona que recibe');
         return;
       }
-      const cleanRecPhone = receiverPhone.replace(/\D/g, '');
-      if (cleanRecPhone.length < 10) {
-        failStep2('datos-receptor', 'Ingresa el número celular de la persona que recibe');
+      const cleanRec10 = extractVenMobile10(receiverPhone);
+      if (!isValidVenMobile10(cleanRec10) && receiverPhone.replace(/\D/g, '').length < 10) {
+        failStep2('datos-receptor', 'Ingresa el número celular completo de la persona que recibe (ej: 4122079909)');
         return;
       }
     }
@@ -2320,8 +2352,14 @@ export default function OnlineOrderPage() {
       return;
     }
     const cleanPhone = phoneNumber.replace(/[^0-9]/g, '');
-    if (!cleanPhone || (countryCode === '+58' ? cleanPhone.length !== 7 : cleanPhone.length < 7)) {
-      failStep2('datos-cliente', countryCode === '+58' ? 'Ingresa los 7 dígitos de tu número' : 'Ingresa un número de teléfono válido');
+    const ven10 = countryCode === '+58' ? extractVenMobile10(phoneNumber) : '';
+    if (countryCode === '+58' ? !isValidVenMobile10(ven10) : cleanPhone.length < 7) {
+      failStep2(
+        'datos-cliente',
+        countryCode === '+58'
+          ? 'Ingresa tu número celular completo válido (ej: 4122079909)'
+          : 'Ingresa un número de teléfono válido'
+      );
       return;
     }
     if (hasReceiver) {
@@ -2329,9 +2367,9 @@ export default function OnlineOrderPage() {
         failStep2('datos-receptor', 'Ingresa el nombre de la persona que recibe');
         return;
       }
-      const cleanRecPhone = receiverPhone.replace(/\D/g, '');
-      if (cleanRecPhone.length < 10) {
-        failStep2('datos-receptor', 'Ingresa el número celular de la persona que recibe');
+      const cleanRec10 = extractVenMobile10(receiverPhone);
+      if (!isValidVenMobile10(cleanRec10) && receiverPhone.replace(/\D/g, '').length < 10) {
+        failStep2('datos-receptor', 'Ingresa el número celular completo de la persona que recibe (ej: 4122079909)');
         return;
       }
     }
@@ -2385,7 +2423,7 @@ export default function OnlineOrderPage() {
     try {
       const cleanDigits = phoneNumber.replace(/[^0-9]/g, '');
       const fullPhone = countryCode === '+58'
-        ? `${phonePrefix}${cleanDigits}`
+        ? `${countryCode}${ven10}`
         : `${countryCode}${cleanDigits}`;
 
       // 1. Prepare items payload
@@ -2425,7 +2463,12 @@ export default function OnlineOrderPage() {
         notes: combinedNotes,
         velitas,
         receiver_name: hasReceiver ? receiverName.trim() : null,
-        receiver_phone: hasReceiver ? receiverPhone.trim() : null,
+        receiver_phone: hasReceiver
+          ? (() => {
+              const rec10 = extractVenMobile10(receiverPhone);
+              return isValidVenMobile10(rec10) ? `+58${rec10}` : receiverPhone.trim();
+            })()
+          : null,
         is_scheduled: isScheduled,
         scheduled_date: isScheduled ? scheduledDate : null,
         scheduled_time: isScheduled ? scheduledTime : null,
@@ -2476,10 +2519,10 @@ export default function OnlineOrderPage() {
         if (countryCode) {
           localStorage.setItem('lubos_customer_country_code', countryCode);
         }
-        if (phonePrefix) {
-          localStorage.setItem('lubos_customer_phone_prefix', phonePrefix);
-        }
-        if (phoneNumber.trim()) {
+        localStorage.removeItem('lubos_customer_phone_prefix');
+        if (countryCode === '+58' && ven10) {
+          localStorage.setItem('lubos_customer_phone_number', formatFullPhoneVen(ven10, { stripLeadingZero: true }));
+        } else if (phoneNumber.trim()) {
           localStorage.setItem('lubos_customer_phone_number', phoneNumber.trim());
         }
 
@@ -3250,7 +3293,7 @@ export default function OnlineOrderPage() {
                         const newCode = '+' + rawDigits;
                         setCountryCode(newCode);
                         if (newCode === '+58') {
-                          setPhoneNumber((prev) => formatVenLocalNumber(prev));
+                          setPhoneNumber((prev) => formatFullPhoneVen(prev, { stripLeadingZero: true }));
                         }
                       }}
                       onKeyDown={(e) => {
@@ -3261,41 +3304,31 @@ export default function OnlineOrderPage() {
                       maxLength={5}
                       placeholder="+58"
                       title="Código de país"
-                      className="w-[54px] sm:w-16 shrink-0 bg-[#F5EEB8]/50 border border-[#501122]/20 rounded-full py-2 sm:py-2.5 text-xs sm:text-sm font-bold text-[#501122] text-center focus:outline-none focus:ring-2 focus:ring-[#501122]/30 shadow-2xs"
+                      className="w-[58px] sm:w-16 shrink-0 bg-[#F5EEB8]/50 border border-[#501122]/20 rounded-full py-2 sm:py-2.5 text-xs sm:text-sm font-bold text-[#501122] text-center focus:outline-none focus:ring-2 focus:ring-[#501122]/30 shadow-2xs"
                     />
 
-                    {/* 2. Seleccionador de Prefijos Móviles de Venezuela */}
-                    {countryCode === '+58' && (
-                      <select
-                        value={phonePrefix}
-                        onChange={(e) => setPhonePrefix(e.target.value)}
-                        className="w-[72px] sm:w-[80px] shrink-0 bg-[#F5EEB8]/50 border border-[#501122]/20 rounded-full px-1 sm:px-2 py-2 sm:py-2.5 text-xs sm:text-sm font-bold text-[#501122] text-center focus:outline-none focus:ring-2 focus:ring-[#501122]/30 shadow-2xs cursor-pointer"
-                        title="Prefijo móvil"
-                      >
-                        {VENEZUELA_MOBILE_PREFIXES.map((prefix) => (
-                          <option key={prefix} value={prefix}>
-                            {prefix}
-                          </option>
-                        ))}
-                      </select>
-                    )}
-
-                    {/* 3. Campo libre de número */}
+                    {/* 2. Campo unificado de número completo */}
                     <input
                       type="tel"
+                      inputMode="numeric"
                       required
                       value={phoneNumber}
                       onChange={(e) => {
                         const val = e.target.value;
                         if (countryCode === '+58') {
-                          setPhoneNumber(formatVenLocalNumber(val));
+                          setPhoneNumber(formatFullPhoneVen(val));
                         } else {
                           setPhoneNumber(val.slice(0, 16));
                         }
                       }}
-                      placeholder={countryCode === '+58' ? '123 45 67' : 'Número celular'}
-                      maxLength={countryCode === '+58' ? 9 : 16}
-                      className="flex-1 min-w-0 bg-[#F5EEB8]/50 border border-[#501122]/20 rounded-full px-3 sm:px-3.5 py-2 sm:py-2.5 text-xs sm:text-sm focus:outline-none focus:ring-2 focus:ring-[#501122]/30 font-mono shadow-2xs tracking-wide"
+                      onBlur={() => {
+                        if (countryCode === '+58' && phoneNumber) {
+                          setPhoneNumber((prev) => formatFullPhoneVen(prev, { stripLeadingZero: true }));
+                        }
+                      }}
+                      placeholder={countryCode === '+58' ? 'Ej: 412 207 99 09' : 'Número celular'}
+                      maxLength={countryCode === '+58' ? 15 : 16}
+                      className="flex-1 min-w-0 bg-[#F5EEB8]/50 border border-[#501122]/20 rounded-full px-3.5 sm:px-4 py-2 sm:py-2.5 text-xs sm:text-sm focus:outline-none focus:ring-2 focus:ring-[#501122]/30 font-mono shadow-2xs tracking-wide"
                     />
                   </div>
                 </div>
@@ -3408,10 +3441,16 @@ export default function OnlineOrderPage() {
                               </label>
                               <input
                                 type="tel"
+                                inputMode="numeric"
                                 value={receiverPhone}
                                 onChange={(e) => setReceiverPhone(formatFullPhoneVen(e.target.value))}
-                                placeholder="0414 312 82 65"
-                                maxLength={14}
+                                onBlur={() => {
+                                  if (receiverPhone) {
+                                    setReceiverPhone((prev) => formatFullPhoneVen(prev, { stripLeadingZero: true }));
+                                  }
+                                }}
+                                placeholder="Ej: 412 207 99 09"
+                                maxLength={15}
                                 className="w-full bg-[#FFFEE8] border border-[#501122]/20 rounded-xl px-3.5 py-2.5 text-xs sm:text-sm focus:outline-none focus:ring-2 focus:ring-[#2E7D32]/30 font-mono tracking-wide shadow-2xs"
                               />
                             </div>
