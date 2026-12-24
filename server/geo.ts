@@ -15,19 +15,34 @@ function isValidLatLng(lat: number, lng: number): boolean {
   );
 }
 
+export function isVenezuelaCoords(lat: number, lng: number): boolean {
+  return (
+    isValidLatLng(lat, lng) &&
+    lat >= 0.5 &&
+    lat <= 13.0 &&
+    lng >= -73.6 &&
+    lng <= -59.5
+  );
+}
+
+function roundCoord6(n: number): number {
+  return Math.round(n * 1e6) / 1e6;
+}
+
 function parseDmsToDecimal(dmsStr: string): [number, number] | null {
   // Matches e.g. 10°29'06.4"N 66°51'40.4"W or 10°29'06.4"N+66°51'40.4"W
-  const dmsRegex = /(\d{1,3})\s*°\s*(\d{1,2})\s*['’′]\s*(\d{1,2}(?:\.\d+)?)\s*(?:["”″]|''|)\s*([NSns])[\s,+]+(\d{1,3})\s*°\s*(\d{1,2})\s*['’′]\s*(\d{1,2}(?:\.\d+)?)\s*(?:["”″]|''|)\s*([EWewOo])/;
-  const m = dmsStr.match(dmsRegex);
-  if (!m) return null;
-  let lat = parseInt(m[1], 10) + parseInt(m[2], 10) / 60 + parseFloat(m[3]) / 3600;
-  if (m[4].toUpperCase() === 'S') lat = -lat;
-  let lng = parseInt(m[5], 10) + parseInt(m[6], 10) / 60 + parseFloat(m[7]) / 3600;
-  const ew = m[8].toUpperCase();
-  if (ew === 'W' || ew === 'O') lng = -lng;
-  lat = Math.round(lat * 1e6) / 1e6;
-  lng = Math.round(lng * 1e6) / 1e6;
-  return isValidLatLng(lat, lng) ? [lat, lng] : null;
+  const dmsRegex = /(\d{1,3})\s*°\s*(\d{1,2})\s*['’′]\s*(\d{1,2}(?:\.\d+)?)\s*(?:["”″]|''|)\s*([NSns])[\s,+]+(\d{1,3})\s*°\s*(\d{1,2})\s*['’′]\s*(\d{1,2}(?:\.\d+)?)\s*(?:["”″]|''|)\s*([EWewOo])/g;
+  for (const m of dmsStr.matchAll(dmsRegex)) {
+    let lat = parseInt(m[1], 10) + parseInt(m[2], 10) / 60 + parseFloat(m[3]) / 3600;
+    if (m[4].toUpperCase() === 'S') lat = -lat;
+    let lng = parseInt(m[5], 10) + parseInt(m[6], 10) / 60 + parseFloat(m[7]) / 3600;
+    const ew = m[8].toUpperCase();
+    if (ew === 'W' || ew === 'O') lng = -lng;
+    lat = roundCoord6(lat);
+    lng = roundCoord6(lng);
+    if (isVenezuelaCoords(lat, lng)) return [lat, lng];
+  }
+  return null;
 }
 
 function unwrapRedirectUrl(rawUrl: string): string {
@@ -73,37 +88,33 @@ export function parseCoordsFromUrl(input: string): [number, number] | null {
   }
 
   // Priority 1: !3d!4d = exact place/pin coordinates in Google Maps data payload.
-  // If multiple exist (e.g. a route/directions URL), the last pair is the destination pin.
+  // Filter strictly to Venezuela so placeholder US coords are never accepted.
   const all3d4d = [...text.matchAll(/!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)/g)];
-  if (all3d4d.length > 0) {
-    const last = all3d4d[all3d4d.length - 1];
-    const lat = parseFloat(last[1]);
-    const lng = parseFloat(last[2]);
-    if (isValidLatLng(lat, lng)) return [lat, lng];
+  for (let i = all3d4d.length - 1; i >= 0; i--) {
+    const lat = parseFloat(all3d4d[i][1]);
+    const lng = parseFloat(all3d4d[i][2]);
+    if (isVenezuelaCoords(lat, lng)) return [roundCoord6(lat), roundCoord6(lng)];
   }
 
   // Priority 1b: !2d(lng)!3d(lat) in Google Maps embed/pb links
-  const m2d3d = text.match(/!2d(-?\d+\.\d+)!3d(-?\d+\.\d+)/);
-  if (m2d3d) {
+  for (const m2d3d of text.matchAll(/!2d(-?\d+\.\d+)!3d(-?\d+\.\d+)/g)) {
     const lng = parseFloat(m2d3d[1]);
     const lat = parseFloat(m2d3d[2]);
-    if (isValidLatLng(lat, lng)) return [lat, lng];
+    if (isVenezuelaCoords(lat, lng)) return [roundCoord6(lat), roundCoord6(lng)];
   }
 
   // Priority 2: Explicit query/pin parameters (?q=lat,lng, ?query=lat,lng, ?ll=lat,lng, ?destination=lat,lng, ?center=lat,lng)
-  const mParam = text.match(/[?&](?:q|query|ll|sll|center|destination|daddr| latlng)=(-?\d+\.\d+)\s*(?:,|%2C|\s)\s*(-?\d+\.\d+)/i);
-  if (mParam) {
+  for (const mParam of text.matchAll(/[?&](?:q|query|ll|sll|center|destination|daddr|latlng)=(-?\d+\.\d+)\s*(?:,|%2C|\s)\s*(-?\d+\.\d+)/gi)) {
     const lat = parseFloat(mParam[1]);
     const lng = parseFloat(mParam[2]);
-    if (isValidLatLng(lat, lng)) return [lat, lng];
+    if (isVenezuelaCoords(lat, lng)) return [roundCoord6(lat), roundCoord6(lng)];
   }
 
   // Priority 2b: Google Maps /search/lat,lng or /place/lat,lng or /dir//lat,lng (common expansion of maps.app.goo.gl dropped pins)
-  const mPath = text.match(/\/maps\/(?:search|place|dir\/[^/]*)\/\s*(-?\d+\.\d+)\s*(?:,|%2C|\+|\s)\s*\+?(-?\d+\.\d+)/i);
-  if (mPath) {
+  for (const mPath of text.matchAll(/\/maps\/(?:search|place|dir\/[^/]*)\/\s*(-?\d+\.\d+)\s*(?:,|%2C|\+|\s)\s*\+?(-?\d+\.\d+)/gi)) {
     const lat = parseFloat(mPath[1]);
     const lng = parseFloat(mPath[2]);
-    if (isValidLatLng(lat, lng)) return [lat, lng];
+    if (isVenezuelaCoords(lat, lng)) return [roundCoord6(lat), roundCoord6(lng)];
   }
 
   // Priority 2c: DMS coordinates (e.g. 10°29'06.4"N 66°51'40.4"W often present in mobile shared pins)
@@ -111,19 +122,17 @@ export function parseCoordsFromUrl(input: string): [number, number] | null {
   if (dmsCoords) return dmsCoords;
 
   // Priority 3: @lat,lng = camera center in Google Maps URLs
-  const mAt = text.match(/@(-?\d+\.\d+),(-?\d+\.\d+)/);
-  if (mAt) {
+  for (const mAt of text.matchAll(/@(-?\d+\.\d+),(-?\d+\.\d+)/g)) {
     const lat = parseFloat(mAt[1]);
     const lng = parseFloat(mAt[2]);
-    if (isValidLatLng(lat, lng)) return [lat, lng];
+    if (isVenezuelaCoords(lat, lng)) return [roundCoord6(lat), roundCoord6(lng)];
   }
 
   // Priority 4: Raw coordinate pair pasted directly (e.g. "10.485123, -66.861234")
-  const mRaw = text.match(/(?:^|[\s(])(-?\d{1,2}\.\d{4,})\s*,\s*(-?\d{1,3}\.\d{4,})(?:$|[\s)])/);
-  if (mRaw) {
+  for (const mRaw of text.matchAll(/(?:^|[\s(])(-?\d{1,2}\.\d{4,})\s*,\s*(-?\d{1,3}\.\d{4,})(?:$|[\s)])/g)) {
     const lat = parseFloat(mRaw[1]);
     const lng = parseFloat(mRaw[2]);
-    if (isValidLatLng(lat, lng)) return [lat, lng];
+    if (isVenezuelaCoords(lat, lng)) return [roundCoord6(lat), roundCoord6(lng)];
   }
 
   return null;
@@ -185,16 +194,41 @@ export function normalizeDeliveryAddressWithCoords(
   return `${trimmed} (${canonicalUrl})`;
 }
 
-export async function resolveCoordsFromUrl(
+const DESKTOP_CHROME_USER_AGENT =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36';
+
+function extractVenezuelaCoordsFromPreviewText(previewText: string): [number, number] | null {
+  if (!previewText) return null;
+
+  for (const m of previewText.matchAll(/\[null,null,(-?\d+\.\d+),(-?\d+\.\d+)\]/g)) {
+    const lat = parseFloat(m[1]);
+    const lng = parseFloat(m[2]);
+    if (isVenezuelaCoords(lat, lng)) {
+      return [roundCoord6(lat), roundCoord6(lng)];
+    }
+  }
+
+  for (const m of previewText.matchAll(/\/@(-?\d+\.\d+),(-?\d+\.\d+)/g)) {
+    const lat = parseFloat(m[1]);
+    const lng = parseFloat(m[2]);
+    if (isVenezuelaCoords(lat, lng)) {
+      return [roundCoord6(lat), roundCoord6(lng)];
+    }
+  }
+
+  return null;
+}
+
+export async function resolveGoogleMapsUrlForZones(
   input: string
-): Promise<{ coords: [number, number]; expandedUrl?: string; placeName?: string } | null> {
-  if (!input || typeof input !== 'string') return null;
+): Promise<{ coords: [number, number] | null; expandedUrl?: string; placeName?: string }> {
+  if (!input || typeof input !== 'string') return { coords: null };
 
   const directPlaceName = extractPlaceNameFromGoogleUrl(input);
 
   // 1. Try fast synchronous extraction first (0 network requests)
   const syncCoords = parseCoordsFromUrl(input);
-  if (syncCoords) {
+  if (syncCoords && isVenezuelaCoords(syncCoords[0], syncCoords[1])) {
     return {
       coords: syncCoords,
       expandedUrl: buildCanonicalMapsUrl(syncCoords[0], syncCoords[1]),
@@ -204,63 +238,121 @@ export async function resolveCoordsFromUrl(
 
   // 2. Extract URL if present (e.g. maps.app.goo.gl, goo.gl/maps, g.co, bit.ly, etc.)
   const candidateUrl = extractCandidateUrl(input);
-  if (!candidateUrl) return null;
-
-  // 3. Check in-memory cache first (0 network requests)
-  const cached = resolvedUrlCache.get(candidateUrl);
-  if (cached) {
-    return cached;
+  if (!candidateUrl) {
+    return {
+      coords: null,
+      ...(directPlaceName ? { placeName: directPlaceName } : {}),
+    };
   }
 
-  // 4. Follow redirects on the server to unwrap the short link
+  // 3. Check in-memory cache first (0 network requests; never trust non-Venezuela coords)
+  const cached = resolvedUrlCache.get(candidateUrl);
+  if (cached) {
+    if (isVenezuelaCoords(cached.coords[0], cached.coords[1])) {
+      return cached;
+    }
+    resolvedUrlCache.delete(candidateUrl);
+  }
+
+  // 4. Follow redirects on the server with desktop Chrome UA + Accept-Encoding: gzip, deflate
   const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 4500);
+  const timeoutId = setTimeout(() => controller.abort(), 7000);
+  let expandedPlaceName = directPlaceName;
+
   try {
+    const fetchHeaders: Record<string, string> = {
+      'User-Agent': DESKTOP_CHROME_USER_AGENT,
+      'Accept-Language': 'es-419,es;q=0.9,en;q=0.8',
+      'Accept-Encoding': 'gzip, deflate',
+    };
+
     const res = await fetch(candidateUrl, {
       method: 'GET',
       redirect: 'follow',
       signal: controller.signal,
-      headers: {
-        'User-Agent':
-          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
-        'Accept-Language': 'es-419,es;q=0.9,en;q=0.8',
-      },
+      headers: fetchHeaders,
     });
 
     const finalUrl = res.url ? unwrapRedirectUrl(res.url) : candidateUrl;
+    expandedPlaceName = extractPlaceNameFromGoogleUrl(finalUrl) || directPlaceName;
+
     let coords = parseCoordsFromUrl(finalUrl);
 
-    // If the redirected URL bar didn't contain the coordinates directly (e.g. /maps/place/Name?ftid=...),
-    // inspect the initial HTML metadata where Google embeds the staticmap center or initialization coords.
+    // If redirected URL bar didn't contain Venezuela coordinates directly (e.g. /maps/place/Name/data=!...),
+    // parse initial HTML & Google's /maps/preview/place endpoint ($0 Google API cost).
     if (!coords) {
-      const html = (await res.text()).slice(0, 150000);
-      coords = parseCoordsFromUrl(html);
+      const html = (await res.text()).slice(0, 400000);
+
+      // 4a. Look for !3d!4d inside HTML strictly within Venezuela bounds
+      const all3d4d = [...html.matchAll(/!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)/g)];
+      for (let i = all3d4d.length - 1; i >= 0; i--) {
+        const lat = parseFloat(all3d4d[i][1]);
+        const lng = parseFloat(all3d4d[i][2]);
+        if (isVenezuelaCoords(lat, lng)) {
+          coords = [roundCoord6(lat), roundCoord6(lng)];
+          break;
+        }
+      }
+
+      // 4b. Extract href="(/maps/preview/place?...)" and fetch JSON pin payload
       if (!coords) {
-        // Check og:image staticmap center=lat,lng
-        const staticMapMatch = html.match(/center=(-?\d+\.\d+)(?:%2C|,)(-?\d+\.\d+)/i);
-        if (staticMapMatch) {
+        const previewMatch =
+          html.match(/href="(\/maps\/preview\/place\?[^"]+)"/i) ||
+          html.match(/href='(\/maps\/preview\/place\?[^']+)'/i);
+        if (previewMatch?.[1]) {
+          const decodedPreviewPath = previewMatch[1].replace(/&amp;/g, '&');
+          // Removing Google's tactile &sig= parameter ensures JSON text output instead of scrambled octet-stream binary
+          const previewPathsToTry = /&sig=[^&]+/i.test(decodedPreviewPath)
+            ? [decodedPreviewPath.replace(/&sig=[^&]+/gi, ''), decodedPreviewPath]
+            : [decodedPreviewPath];
+
+          for (const previewPath of previewPathsToTry) {
+            try {
+              const previewRes = await fetch(`https://www.google.com${previewPath}`, {
+                method: 'GET',
+                redirect: 'follow',
+                signal: controller.signal,
+                headers: fetchHeaders,
+              });
+              if (previewRes.ok) {
+                const previewText = await previewRes.text();
+                const previewCoords = extractVenezuelaCoordsFromPreviewText(previewText);
+                if (previewCoords) {
+                  coords = previewCoords;
+                  break;
+                }
+              }
+            } catch (previewErr) {
+              console.warn('Preview place fetch failed:', previewErr);
+            }
+          }
+        }
+      }
+
+      // 4c. Last HTML fallback scan, strictly restricted to Venezuela bounds (never US placeholders like 45.26,-121.08)
+      if (!coords) {
+        coords = parseCoordsFromUrl(html);
+      }
+      if (!coords) {
+        for (const staticMapMatch of html.matchAll(/center=(-?\d+\.\d+)(?:%2C|,)(-?\d+\.\d+)/gi)) {
           const lat = parseFloat(staticMapMatch[1]);
           const lng = parseFloat(staticMapMatch[2]);
-          if (isValidLatLng(lat, lng)) coords = [lat, lng];
+          if (isVenezuelaCoords(lat, lng)) {
+            coords = [roundCoord6(lat), roundCoord6(lng)];
+            break;
+          }
         }
       }
       if (!coords) {
-        // Check APP_INITIALIZATION_STATE [null,null,lat,lng]
-        const initMatch = html.match(/\[null,null,(-?\d+\.\d+),(-?\d+\.\d+)\]/);
-        if (initMatch) {
-          const lat = parseFloat(initMatch[1]);
-          const lng = parseFloat(initMatch[2]);
-          if (isValidLatLng(lat, lng)) coords = [lat, lng];
-        }
+        coords = extractVenezuelaCoordsFromPreviewText(html);
       }
     }
 
-    const expandedPlaceName = extractPlaceNameFromGoogleUrl(finalUrl) || directPlaceName;
-
-    if (coords) {
+    if (coords && isVenezuelaCoords(coords[0], coords[1])) {
+      const cleanCoords: [number, number] = [roundCoord6(coords[0]), roundCoord6(coords[1])];
       const result = {
-        coords,
-        expandedUrl: buildCanonicalMapsUrl(coords[0], coords[1]),
+        coords: cleanCoords,
+        expandedUrl: buildCanonicalMapsUrl(cleanCoords[0], cleanCoords[1]),
         ...(expandedPlaceName ? { placeName: expandedPlaceName } : {}),
       };
       if (resolvedUrlCache.size >= MAX_URL_CACHE_SIZE) {
@@ -270,13 +362,36 @@ export async function resolveCoordsFromUrl(
       resolvedUrlCache.set(candidateUrl, result);
       return result;
     }
+
+    return {
+      coords: null,
+      expandedUrl: finalUrl,
+      ...(expandedPlaceName ? { placeName: expandedPlaceName } : {}),
+    };
   } catch (err) {
     console.warn('Short link resolution failed or timed out:', err);
   } finally {
     clearTimeout(timeoutId);
   }
 
-  return null;
+  return {
+    coords: null,
+    ...(expandedPlaceName ? { placeName: expandedPlaceName } : {}),
+  };
+}
+
+export async function resolveCoordsFromUrl(
+  input: string
+): Promise<{ coords: [number, number]; expandedUrl?: string; placeName?: string } | null> {
+  const resolved = await resolveGoogleMapsUrlForZones(input);
+  if (!resolved.coords || !isVenezuelaCoords(resolved.coords[0], resolved.coords[1])) {
+    return null;
+  }
+  return {
+    coords: resolved.coords,
+    expandedUrl: resolved.expandedUrl,
+    ...(resolved.placeName ? { placeName: resolved.placeName } : {}),
+  };
 }
 
 export function pointInPolygon(lat: number, lng: number, polygon: number[][]): boolean {
@@ -1626,22 +1741,37 @@ export function setAddressSectors(sectors: AddressSector[]): void {
   placeSearchCache.clear();
 }
 
+function isCountryComponentVenezuela(comps?: GoogleGeocodeAddressComponent[] | null): boolean {
+  if (!Array.isArray(comps) || comps.length === 0) return true;
+  const countryComp = comps.find((c) => Array.isArray(c.types) && c.types.includes('country'));
+  if (!countryComp) return true;
+  const code = String(countryComp.shortText || countryComp.longText || '').trim().toUpperCase();
+  return !code || code === 'VE' || code === 'VENEZUELA';
+}
+
 export async function searchPlacesByText(
   query: string,
   centerLat?: number | null,
   centerLng?: number | null
 ): Promise<PlaceSearchResult[]> {
   if (!query || typeof query !== 'string') return [];
-  const cleanQuery = query.trim().replace(/\s{2,}/g, ' ');
+  let cleanQuery = query.trim().replace(/\s{2,}/g, ' ');
   if (cleanQuery.length < 3) return [];
 
-  const biasLat = isValidLatLng(Number(centerLat), Number(centerLng)) ? Number(centerLat) : 10.2512;
-  const biasLng = isValidLatLng(Number(centerLat), Number(centerLng)) ? Number(centerLng) : -67.6014;
+  // Never feed raw map URLs directly into Google Places/Geocoding text search
+  if (/^https?:\/\/|(?:maps\.app\.goo\.gl|goo\.gl\/maps|g\.co\/kgs)/i.test(cleanQuery)) {
+    const extractedFromUrl = extractPlaceNameFromGoogleUrl(cleanQuery);
+    if (!extractedFromUrl) return [];
+    cleanQuery = extractedFromUrl;
+  }
+
+  const biasLat = isVenezuelaCoords(Number(centerLat), Number(centerLng)) ? Number(centerLat) : 10.2512;
+  const biasLng = isVenezuelaCoords(Number(centerLat), Number(centerLng)) ? Number(centerLng) : -67.6014;
   const cacheKey = `${cleanQuery.toLowerCase()}|${biasLat.toFixed(2)},${biasLng.toFixed(2)}`;
 
   const cached = placeSearchCache.get(cacheKey);
   if (cached && Date.now() - cached.cachedAt < MAX_GEOCODE_CACHE_AGE_MS) {
-    return cached.results;
+    return cached.results.filter((r) => isVenezuelaCoords(r.lat, r.lng));
   }
   if (cached) {
     placeSearchCache.delete(cacheKey);
@@ -1668,11 +1798,14 @@ export async function searchPlacesByText(
     };
   };
 
-  const mentionsExternalCity = /\b(valencia|naguanagua|san diego|guacara|caracas|los teques|charallave|turmero|cagua|el lim[oó]n|palo negro|la victoria|santa rita|santa cruz)\b/i.test(cleanQuery);
-  const effectiveQuery = mentionsExternalCity ? cleanQuery : `${cleanQuery}, Maracay, Aragua`;
+  const mentionsVenezuela = /\bvenezuela\b/i.test(cleanQuery);
+  const mentionsExternalCity = /\b(valencia|naguanagua|san diego|guacara|caracas|los teques|charallave|turmero|cagua|el lim[oó]n|palo negro|la victoria|santa rita|santa cruz|maracay|aragua)\b/i.test(cleanQuery);
+  const effectiveQuery = mentionsExternalCity
+    ? (mentionsVenezuela ? cleanQuery : `${cleanQuery}, Venezuela`)
+    : (mentionsVenezuela ? cleanQuery : `${cleanQuery}, Maracay, Aragua, Venezuela`);
   const googleApiKey = getGoogleMapsServerKey();
 
-  // 1. Primary (when GOOGLE_MAPS_KEY configured): Google Places API (New) Text Search
+  // 1. Primary (when GOOGLE_MAPS_KEY configured): Google Places API (New) Text Search strictly bounded to Venezuela
   if (googleApiKey && Date.now() >= googlePlacesCooldownUntil) {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 4000);
@@ -1687,7 +1820,7 @@ export async function searchPlacesByText(
           'X-Goog-Maps-Solution-ID': 'gmp_mcp_codeassist_v1_aistudio',
         },
         body: JSON.stringify({
-          textQuery: cleanQuery,
+          textQuery: effectiveQuery,
           languageCode: 'es',
           regionCode: 'VE',
           pageSize: 6,
@@ -1709,13 +1842,15 @@ export async function searchPlacesByText(
         for (const p of places) {
           const lat = Number(p?.location?.latitude);
           const lng = Number(p?.location?.longitude);
-          if (!isValidLatLng(lat, lng)) continue;
+          if (!isVenezuelaCoords(lat, lng)) continue;
+          const comps: GoogleGeocodeAddressComponent[] = Array.isArray(p?.addressComponents) ? p.addressComponents : [];
+          if (!isCountryComponentVenezuela(comps)) continue;
+
           const coordKey = `${lat.toFixed(4)},${lng.toFixed(4)}`;
           if (seenCoords.has(coordKey)) continue;
           seenCoords.add(coordKey);
 
           const rawDisplayName = String(p?.displayName?.text || '').trim();
-          const comps: GoogleGeocodeAddressComponent[] = Array.isArray(p?.addressComponents) ? p.addressComponents : [];
           const subComp = comps.find((c) => {
             const t = Array.isArray(c.types) ? c.types : [];
             return t.includes('sublocality_level_1') || t.includes('sublocality') || t.includes('neighborhood');
@@ -1734,8 +1869,8 @@ export async function searchPlacesByText(
             name: displayName,
             formatted_address: formatted,
             display_label: displayName,
-            lat: Math.round(lat * 1e6) / 1e6,
-            lng: Math.round(lng * 1e6) / 1e6,
+            lat: roundCoord6(lat),
+            lng: roundCoord6(lng),
             maps_url: buildCanonicalMapsUrl(lat, lng),
           });
         }
@@ -1747,7 +1882,7 @@ export async function searchPlacesByText(
     }
   }
 
-  // 1b. Secondary Google fallback: Geocoding API v4 Forward Address (if Places returned empty or was in cooldown)
+  // 1b. Secondary Google fallback: Geocoding API restricted to country:VE / region=ve with Maracay, Aragua bias
   if (results.length === 0 && googleApiKey && Date.now() >= googleGeocodingCooldownUntil) {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 3800);
@@ -1771,7 +1906,9 @@ export async function searchPlacesByText(
         for (const item of items.slice(0, 5)) {
           const lat = Number(item?.location?.latitude);
           const lng = Number(item?.location?.longitude);
-          if (!isValidLatLng(lat, lng)) continue;
+          if (!isVenezuelaCoords(lat, lng)) continue;
+          if (!isCountryComponentVenezuela(item?.addressComponents)) continue;
+
           const coordKey = `${lat.toFixed(4)},${lng.toFixed(4)}`;
           if (seenCoords.has(coordKey)) continue;
           seenCoords.add(coordKey);
@@ -1781,14 +1918,49 @@ export async function searchPlacesByText(
             name: clean,
             formatted_address: clean,
             display_label: clean,
-            lat: Math.round(lat * 1e6) / 1e6,
-            lng: Math.round(lng * 1e6) / 1e6,
+            lat: roundCoord6(lat),
+            lng: roundCoord6(lng),
             maps_url: buildCanonicalMapsUrl(lat, lng),
           });
         }
       }
+
+      // Legacy REST Geocoding fallback with explicit components=country:VE&region=ve&bounds=...
+      if (results.length === 0 && Date.now() >= googleGeocodingCooldownUntil) {
+        const boundsParam = `${(biasLat - 0.18).toFixed(4)},${(biasLng - 0.18).toFixed(4)}|${(biasLat + 0.18).toFixed(4)},${(biasLng + 0.18).toFixed(4)}`;
+        const legacyGeocodeUrl = `https://maps.googleapis.com/maps/api/geocode/json?address=${encodeURIComponent(effectiveQuery)}&components=country:VE&region=ve&bounds=${encodeURIComponent(boundsParam)}&language=es&key=${encodeURIComponent(googleApiKey)}`;
+        const legacyRes = await fetch(legacyGeocodeUrl, {
+          method: 'GET',
+          signal: controller.signal,
+          headers: {
+            'X-Goog-Maps-Solution-ID': 'gmp_mcp_codeassist_v1_aistudio',
+          },
+        });
+        if (legacyRes.ok) {
+          const legacyData = await legacyRes.json();
+          const legacyItems = Array.isArray(legacyData?.results) ? legacyData.results : [];
+          for (const item of legacyItems.slice(0, 5)) {
+            const lat = Number(item?.geometry?.location?.lat);
+            const lng = Number(item?.geometry?.location?.lng);
+            if (!isVenezuelaCoords(lat, lng)) continue;
+            const coordKey = `${lat.toFixed(4)},${lng.toFixed(4)}`;
+            if (seenCoords.has(coordKey)) continue;
+            seenCoords.add(coordKey);
+            const clean = cleanFormattedAddress(item?.formatted_address) || cleanQuery;
+            results.push({
+              id: String(item?.place_id || coordKey),
+              name: clean,
+              formatted_address: clean,
+              display_label: clean,
+              lat: roundCoord6(lat),
+              lng: roundCoord6(lng),
+              maps_url: buildCanonicalMapsUrl(lat, lng),
+            });
+          }
+        }
+      }
     } catch (err) {
-      console.warn('[Google Forward Geocoding v4] warning:', err);
+      console.warn('[Google Forward Geocoding] warning:', err);
     } finally {
       clearTimeout(timeoutId);
     }
@@ -1812,7 +1984,7 @@ export async function searchPlacesByText(
           for (const item of data) {
             const lat = Number(item.lat);
             const lng = Number(item.lon);
-            if (!isValidLatLng(lat, lng)) continue;
+            if (!isVenezuelaCoords(lat, lng)) continue;
             const coordKey = `${lat.toFixed(4)},${lng.toFixed(4)}`;
             if (seenCoords.has(coordKey)) continue;
             seenCoords.add(coordKey);
@@ -1831,8 +2003,8 @@ export async function searchPlacesByText(
               name,
               formatted_address: formatted,
               display_label: display,
-              lat: Math.round(lat * 1e6) / 1e6,
-              lng: Math.round(lng * 1e6) / 1e6,
+              lat: roundCoord6(lat),
+              lng: roundCoord6(lng),
               maps_url: buildCanonicalMapsUrl(lat, lng),
             };
             results.push(placeItem);
@@ -1851,7 +2023,7 @@ export async function searchPlacesByText(
     }
   }
 
-  // 3. Complement / Fallback ($0.00): Photon Komoot Search (only if still < 5 and no Google results)
+  // 3. Complement / Fallback ($0.00): Photon Komoot Search (only if still 0 results)
   if (results.length === 0) {
     try {
       const photonUrl = `https://photon.komoot.io/api/?q=${encodeURIComponent(effectiveQuery)}&lat=${biasLat}&lon=${biasLng}&limit=6`;
@@ -1867,7 +2039,7 @@ export async function searchPlacesByText(
           if (!Array.isArray(coords) || coords.length < 2) continue;
           const lng = Number(coords[0]);
           const lat = Number(coords[1]);
-          if (!isValidLatLng(lat, lng)) continue;
+          if (!isVenezuelaCoords(lat, lng)) continue;
           const props = f?.properties || {};
           if (props.countrycode && String(props.countrycode).toUpperCase() !== 'VE') continue;
 
@@ -1887,8 +2059,8 @@ export async function searchPlacesByText(
             name,
             formatted_address: formatted,
             display_label: display,
-            lat: Math.round(lat * 1e6) / 1e6,
-            lng: Math.round(lng * 1e6) / 1e6,
+            lat: roundCoord6(lat),
+            lng: roundCoord6(lng),
             maps_url: buildCanonicalMapsUrl(lat, lng),
           };
           results.push(placeItem);

@@ -20,6 +20,17 @@ import { SafeMapsLoader } from '@/lib/mapsLoader';
 import { getStoredCentralPoint, saveCentralPointCoords, syncCentralPointWithBackend } from '@/lib/centralPoint';
 import { getCaracasDateParts, isScheduledForFutureDay } from '@/lib/scheduleUtils';
 
+const isVenezuelaCoordsLocal = (lat, lng) => (
+  typeof lat === 'number' &&
+  typeof lng === 'number' &&
+  !Number.isNaN(lat) &&
+  !Number.isNaN(lng) &&
+  lat >= 0.5 &&
+  lat <= 13.0 &&
+  lng >= -73.6 &&
+  lng <= -59.5
+);
+
 const parseCoordsLocal = (url) => {
   if (!url || typeof url !== 'string') return null;
   let text = url;
@@ -28,24 +39,37 @@ const parseCoordsLocal = (url) => {
   } catch {
     // ignore
   }
-  // Priority 1: !3d!4d = actual pin (most accurate on long Google Maps links; take last if route)
+  // Priority 1: !3d!4d = actual pin (most accurate on long Google Maps links; take last VE match)
   const all3d4d = [...text.matchAll(/!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)/g)];
-  if (all3d4d.length > 0) {
-    const last = all3d4d[all3d4d.length - 1];
-    return { lat: parseFloat(last[1]), lng: parseFloat(last[2]) };
+  for (let i = all3d4d.length - 1; i >= 0; i--) {
+    const lat = parseFloat(all3d4d[i][1]);
+    const lng = parseFloat(all3d4d[i][2]);
+    if (isVenezuelaCoordsLocal(lat, lng)) return { lat, lng };
   }
   // Priority 2: ?q=lat,lng or query/ll/center/destination
-  const m1 = text.match(/[?&](?:q|query|ll|sll|center|destination|daddr)=(-?\d+\.\d+)\s*(?:,|%2C|\s)\s*(-?\d+\.\d+)/i);
-  if (m1) return { lat: parseFloat(m1[1]), lng: parseFloat(m1[2]) };
+  for (const m1 of text.matchAll(/[?&](?:q|query|ll|sll|center|destination|daddr)=(-?\d+\.\d+)\s*(?:,|%2C|\s)\s*(-?\d+\.\d+)/gi)) {
+    const lat = parseFloat(m1[1]);
+    const lng = parseFloat(m1[2]);
+    if (isVenezuelaCoordsLocal(lat, lng)) return { lat, lng };
+  }
   // Priority 2b: /maps/search/lat,lng or /maps/place/lat,lng
-  const mPath = text.match(/\/maps\/(?:search|place|dir\/[^/]*)\/\s*(-?\d+\.\d+)\s*(?:,|%2C|\+|\s)\s*\+?(-?\d+\.\d+)/i);
-  if (mPath) return { lat: parseFloat(mPath[1]), lng: parseFloat(mPath[2]) };
+  for (const mPath of text.matchAll(/\/maps\/(?:search|place|dir\/[^/]*)\/\s*(-?\d+\.\d+)\s*(?:,|%2C|\+|\s)\s*\+?(-?\d+\.\d+)/gi)) {
+    const lat = parseFloat(mPath[1]);
+    const lng = parseFloat(mPath[2]);
+    if (isVenezuelaCoordsLocal(lat, lng)) return { lat, lng };
+  }
   // Priority 3: @lat,lng = camera center
-  const m2 = text.match(/@(-?\d+\.\d+),(-?\d+\.\d+)/);
-  if (m2) return { lat: parseFloat(m2[1]), lng: parseFloat(m2[2]) };
+  for (const m2 of text.matchAll(/@(-?\d+\.\d+),(-?\d+\.\d+)/g)) {
+    const lat = parseFloat(m2[1]);
+    const lng = parseFloat(m2[2]);
+    if (isVenezuelaCoordsLocal(lat, lng)) return { lat, lng };
+  }
   // Priority 4: Raw coordinate pair
-  const mRaw = text.match(/(?:^|[\s(])(-?\d{1,2}\.\d{4,})\s*,\s*(-?\d{1,3}\.\d{4,})(?:$|[\s)])/);
-  if (mRaw) return { lat: parseFloat(mRaw[1]), lng: parseFloat(mRaw[2]) };
+  for (const mRaw of text.matchAll(/(?:^|[\s(])(-?\d{1,2}\.\d{4,})\s*,\s*(-?\d{1,3}\.\d{4,})(?:$|[\s)])/g)) {
+    const lat = parseFloat(mRaw[1]);
+    const lng = parseFloat(mRaw[2]);
+    if (isVenezuelaCoordsLocal(lat, lng)) return { lat, lng };
+  }
   return null;
 };
 

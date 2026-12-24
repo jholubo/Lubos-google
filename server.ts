@@ -47,8 +47,10 @@ import {
 } from './server/security.ts';
 
 import {
+  isVenezuelaCoords,
   parseCoordsFromUrl,
   resolveCoordsFromUrl,
+  resolveGoogleMapsUrlForZones,
   buildCanonicalMapsUrl,
   normalizeDeliveryAddressWithCoords,
   pointInPolygon,
@@ -11899,26 +11901,40 @@ app.delete('/api/zones/:zone_id', requireRoles('admin'), async (req: Request, re
 async function handleZonesCheckRequest(req: Request, res: Response) {
   try {
     let { lat, lng, url, mode, target_time, target_date, formatted_address: clientFormattedAddress, short_address: clientShortAddress } = req.body || {};
+    if (lat != null && lng != null && url && !isVenezuelaCoords(Number(lat), Number(lng))) {
+      lat = undefined;
+      lng = undefined;
+    }
     let resolvedUrl: string | undefined = undefined;
     let resolvedUrlPlaceName: string = url ? extractPlaceNameFromGoogleUrl(String(url)) : '';
     let resolvedWrittenAddress: string | undefined = clientFormattedAddress ? String(clientFormattedAddress).trim() : undefined;
     let resolvedShortAddress: string | undefined = clientShortAddress ? String(clientShortAddress).trim() : undefined;
     if ((lat == null || lng == null) && url) {
-      const resolved = await resolveCoordsFromUrl(url);
-      if (resolved) {
+      const resolved = await resolveGoogleMapsUrlForZones(String(url));
+      if (resolved.coords && isVenezuelaCoords(resolved.coords[0], resolved.coords[1])) {
         [lat, lng] = resolved.coords;
         resolvedUrl = resolved.expandedUrl;
         if (resolved.placeName) {
           resolvedUrlPlaceName = resolved.placeName;
         }
-      } else if (typeof url === 'string' && url.trim().length >= 3) {
-        const textMatches = await searchPlacesByText(url.trim());
-        if (textMatches.length > 0) {
-          lat = textMatches[0].lat;
-          lng = textMatches[0].lng;
-          resolvedUrl = textMatches[0].maps_url;
-          resolvedWrittenAddress = textMatches[0].display_label;
-          resolvedShortAddress = textMatches[0].name;
+      } else {
+        const rawInput = typeof url === 'string' ? url.trim() : '';
+        const placeFallbackQuery = (resolved.placeName || extractPlaceNameFromGoogleUrl(rawInput) || '').trim();
+        if (resolved.placeName) {
+          resolvedUrlPlaceName = resolved.placeName;
+        }
+        const isRawUrlInput = /^https?:\/\/|(?:maps\.app\.goo\.gl|goo\.gl\/maps|g\.co\/kgs)/i.test(rawInput);
+        const searchQuery = placeFallbackQuery || (!isRawUrlInput ? rawInput : '');
+        if (searchQuery.length >= 3) {
+          const textMatches = await searchPlacesByText(searchQuery);
+          const validMatch = textMatches.find((m) => isVenezuelaCoords(m.lat, m.lng));
+          if (validMatch) {
+            lat = validMatch.lat;
+            lng = validMatch.lng;
+            resolvedUrl = validMatch.maps_url;
+            resolvedWrittenAddress = validMatch.display_label;
+            resolvedShortAddress = validMatch.name;
+          }
         }
       }
     }

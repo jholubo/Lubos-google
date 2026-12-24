@@ -712,16 +712,16 @@
   "04b4d700-e4e5-4867-8a45-5c23a4ed79eb": [
     {
       "id": "loc-10.261367--67.626595",
-      "url": "https://www.google.com/maps?q=10.261367,-67.626595",
-      "maps_url": "https://www.google.com/maps?q=10.261367,-67.626595",
-      "lat": 10.261367,
+      "url": "https://www.google.com/maps?q=10.261368,-67.626595",
+      "maps_url": "https://www.google.com/maps?q=10.261368,-67.626595",
+      "lat": 10.261368,
       "lng": -67.626595,
       "label": "La Coromoto",
       "short_address": "La Coromoto",
       "full_address": "La Coromoto",
       "formatted_address": "La Coromoto",
-      "used_count": 1,
-      "last_used_at": "2026-12-14T01:02:15.080Z"
+      "used_count": 2,
+      "last_used_at": "2026-12-23T20:30:32.838Z"
     }
   ],
   "04d5304c-872f-4b3a-a2f4-8243c7e5766b": [
@@ -999,10 +999,10 @@
       "maps_url": "https://www.google.com/maps?q=10.231698,-67.582413",
       "lat": 10.231698,
       "lng": -67.582413,
-      "label": "Módulo Las Acacias",
-      "short_address": "Módulo Las Acacias",
-      "full_address": "Módulo Las Acacias",
-      "formatted_address": "Módulo Las Acacias",
+      "label": "Las Acasias",
+      "short_address": "Las Acasias",
+      "full_address": "Las Acasias",
+      "formatted_address": "Las Acasias",
       "used_count": 1,
       "last_used_at": "2026-12-14T01:02:15.079Z"
     }
@@ -5032,10 +5032,10 @@
       "maps_url": "https://www.google.com/maps?q=10.252845,-67.597534",
       "lat": 10.252845,
       "lng": -67.597534,
-      "label": "Comisaria 19 de Abril",
-      "short_address": "Comisaria 19 de Abril",
-      "full_address": "Comisaria 19 de Abril",
-      "formatted_address": "Comisaria 19 de Abril",
+      "label": "Calicanto",
+      "short_address": "Calicanto",
+      "full_address": "Calicanto",
+      "formatted_address": "Calicanto",
       "used_count": 1,
       "last_used_at": "2026-12-12T22:37:32.931Z"
     }
@@ -5303,10 +5303,10 @@
       "maps_url": "https://www.google.com/maps?q=10.252461,-67.59821",
       "lat": 10.252461,
       "lng": -67.59821,
-      "label": "Comisaria 19 de Abril",
-      "short_address": "Comisaria 19 de Abril",
-      "full_address": "Comisaria 19 de Abril",
-      "formatted_address": "Comisaria 19 de Abril",
+      "label": "La Democracia",
+      "short_address": "La Democracia",
+      "full_address": "La Democracia",
+      "formatted_address": "La Democracia",
       "used_count": 1,
       "last_used_at": "2026-12-12T22:37:50.477Z"
     }
@@ -7442,8 +7442,8 @@
       "short_address": "San José",
       "full_address": "San José",
       "formatted_address": "San José",
-      "used_count": 7,
-      "last_used_at": "2026-12-19T20:48:34.261Z"
+      "used_count": 8,
+      "last_used_at": "2026-12-23T21:41:32.920Z"
     }
   ],
   "3ba4e85b-4a1a-4cab-81da-ffede88d5c59": [
@@ -8101,10 +8101,10 @@
       "maps_url": "https://www.google.com/maps?q=10.148687,-67.560056",
       "lat": 10.148687,
       "lng": -67.560056,
-      "label": "Módulo de Residencias Palo Negro",
-      "short_address": "Módulo de Residencias Palo Negro",
-      "full_address": "Módulo de Residencias Palo Negro",
-      "formatted_address": "Módulo de Residencias Palo Negro",
+      "label": "Palo Negro",
+      "short_address": "Palo Negro",
+      "full_address": "Palo Negro",
+      "formatted_address": "Palo Negro",
       "used_count": 1,
       "last_used_at": "2026-12-12T22:40:51.731Z"
     }
@@ -9107,10 +9107,10 @@
       "maps_url": "https://www.google.com/maps?q=10.252905,-67.598441",
       "lat": 10.252905,
       "lng": -67.598441,
-      "label": "Comisaria 19 de Abril",
-      "short_address": "Comisaria 19 de Abril",
-      "full_address": "Comisaria 19 de Abril",
-      "formatted_address": "Comisaria 19 de Abril",
+      "label": "La Democracia",
+      "short_address": "La Democracia",
+      "full_address": "La Democracia",
+      "formatted_address": "La Democracia",
       "used_count": 1,
       "last_used_at": "2026-12-12T22:51:14.361Z"
     }
@@ -14206,10 +14206,10 @@
       "maps_url": "https://www.google.com/maps?q=10.231505,-67.582655",
       "lat": 10.231505,
       "lng": -67.582655,
-      "label": "Módulo Las Acacias",
-      "short_address": "Módulo Las Acacias",
-      "full_address": "Módulo Las Acacias",
-      "formatted_address": "Módulo Las Acacias",
+      "label": "Las Acasias",
+      "short_address": "Las Acasias",
+      "full_address": "Las Acasias",
+      "formatted_address": "Las Acasias",
       "used_count": 1,
       "last_used_at": "2026-12-13T17:56:04.058Z"
     }
@@ -18328,8 +18328,8 @@
       "short_address": "Base Aragua",
       "full_address": "Base Aragua",
       "formatted_address": "Base Aragua",
-      "used_count": 5,
-      "last_used_at": "2026-12-13T18:20:43.533Z"
+      "used_count": 6,
+      "last_used_at": "2026-12-23T16:37:15.104Z"
     },
     {
       "id": "loc-1797186043115-7hu4",
@@ -19935,8 +19935,8 @@
       "short_address": "Ministerio Público (Fiscalía) Maracay",
       "full_address": "Ministerio Público (Fiscalía) Maracay",
       "formatted_address": "Ministerio Público (Fiscalía) Maracay",
-      "used_count": 2,
-      "last_used_at": "2026-12-13T18:27:24.254Z"
+      "used_count": 3,
+      "last_used_at": "2026-12-23T18:15:51.667Z"
     }
   ],
   "913298cd-a5e5-4976-be8e-8353a93a558b": [
@@ -20152,10 +20152,10 @@
       "maps_url": "https://www.google.com/maps?q=10.252752,-67.597652",
       "lat": 10.252752,
       "lng": -67.597652,
-      "label": "Comisaria 19 de Abril",
-      "short_address": "Comisaria 19 de Abril",
-      "full_address": "Comisaria 19 de Abril",
-      "formatted_address": "Comisaria 19 de Abril",
+      "label": "La Democracia",
+      "short_address": "La Democracia",
+      "full_address": "La Democracia",
+      "formatted_address": "La Democracia",
       "used_count": 1,
       "last_used_at": "2026-12-13T18:27:46.169Z"
     }
@@ -20375,8 +20375,8 @@
       "short_address": "Piñonal",
       "full_address": "Piñonal",
       "formatted_address": "Piñonal",
-      "used_count": 3,
-      "last_used_at": "2026-12-13T18:27:57.301Z"
+      "used_count": 4,
+      "last_used_at": "2026-12-23T18:17:14.938Z"
     }
   ],
   "9f2767b7-c3fd-4490-b1a3-c8b393359f8d": [
@@ -20666,7 +20666,7 @@
       "full_address": "La Coromoto",
       "formatted_address": "La Coromoto",
       "used_count": 1,
-      "last_used_at": "2026-12-22T23:27:25.185Z"
+      "last_used_at": "2026-12-23T22:08:07.923Z"
     }
   ],
   "a437ceb5-4778-4d6c-9417-295fb5164a8e": [
@@ -21480,10 +21480,10 @@
       "maps_url": "https://www.google.com/maps?q=10.232218,-67.58224",
       "lat": 10.232218,
       "lng": -67.58224,
-      "label": "Módulo Las Acacias",
-      "short_address": "Módulo Las Acacias",
-      "full_address": "Módulo Las Acacias",
-      "formatted_address": "Módulo Las Acacias",
+      "label": "Las Acasias",
+      "short_address": "Las Acasias",
+      "full_address": "Las Acasias",
+      "formatted_address": "Las Acasias",
       "used_count": 1,
       "last_used_at": "2026-12-13T19:26:53.275Z"
     }
@@ -21834,16 +21834,16 @@
   "21742118-3e26-4e0b-92c1-c8ffd2c22fa3": [
     {
       "id": "loc-10.253461--67.600533",
-      "url": "https://www.google.com/maps?q=10.253461,-67.600533",
-      "maps_url": "https://www.google.com/maps?q=10.253461,-67.600533",
-      "lat": 10.253461,
-      "lng": -67.600533,
+      "url": "https://www.google.com/maps?q=10.253442,-67.600494",
+      "maps_url": "https://www.google.com/maps?q=10.253442,-67.600494",
+      "lat": 10.253442,
+      "lng": -67.600494,
       "label": "Hospital Central",
       "short_address": "Hospital Central",
       "full_address": "Hospital Central",
       "formatted_address": "Hospital Central",
-      "used_count": 1,
-      "last_used_at": "2026-12-16T15:55:47.309Z"
+      "used_count": 2,
+      "last_used_at": "2026-12-23T20:10:12.897Z"
     }
   ],
   "bea7434f-6b74-48e0-8b9e-9d08685c08a9": [
@@ -24046,10 +24046,10 @@
       "maps_url": "https://www.google.com/maps?q=10.252877,-67.59855",
       "lat": 10.252877,
       "lng": -67.59855,
-      "label": "Comisaria 19 de Abril",
-      "short_address": "Comisaria 19 de Abril",
-      "full_address": "Comisaria 19 de Abril",
-      "formatted_address": "Comisaria 19 de Abril",
+      "label": "La Democracia",
+      "short_address": "La Democracia",
+      "full_address": "La Democracia",
+      "formatted_address": "La Democracia",
       "used_count": 3,
       "last_used_at": "2026-12-13T19:11:00.768Z"
     },
@@ -26196,16 +26196,16 @@
   "c0c2465a-fb64-487c-82d7-b0f9162c79a2": [
     {
       "id": "loc-1797189573793-2dqu",
-      "url": "https://www.google.com/maps?q=10.235088,-67.629873",
-      "maps_url": "https://www.google.com/maps?q=10.235088,-67.629873",
-      "lat": 10.235088,
-      "lng": -67.629873,
+      "url": "https://www.google.com/maps?q=10.235053,-67.629862",
+      "maps_url": "https://www.google.com/maps?q=10.235053,-67.629862",
+      "lat": 10.235053,
+      "lng": -67.629862,
       "label": "San Vicente",
       "short_address": "San Vicente",
       "full_address": "San Vicente",
       "formatted_address": "San Vicente",
-      "used_count": 1,
-      "last_used_at": "2026-12-13T19:19:33.793Z"
+      "used_count": 2,
+      "last_used_at": "2026-12-23T14:10:32.099Z"
     }
   ],
   "c0d63099-3cc8-453e-a336-668ddde90066": [
@@ -27138,10 +27138,10 @@
       "maps_url": "https://www.google.com/maps?q=10.231659,-67.582443",
       "lat": 10.231659,
       "lng": -67.582443,
-      "label": "Módulo Las Acacias",
-      "short_address": "Módulo Las Acacias",
-      "full_address": "Módulo Las Acacias",
-      "formatted_address": "Módulo Las Acacias",
+      "label": "Las Acasias",
+      "short_address": "Las Acasias",
+      "full_address": "Las Acasias",
+      "formatted_address": "Las Acasias",
       "used_count": 1,
       "last_used_at": "2026-12-13T19:23:46.083Z"
     }
@@ -27765,6 +27765,19 @@
     }
   ],
   "d1a8261d-7ce1-47bf-b04c-c0030c1f985c": [
+    {
+      "id": "loc-1798061048113",
+      "url": "https://www.google.com/maps?q=10.257395,-67.5966",
+      "maps_url": "https://www.google.com/maps?q=10.257395,-67.5966",
+      "lat": 10.257395,
+      "lng": -67.5966,
+      "label": "Calicanto",
+      "short_address": "Calicanto",
+      "full_address": "Calicanto",
+      "formatted_address": "Calicanto",
+      "used_count": 1,
+      "last_used_at": "2026-12-23T21:24:08.101Z"
+    },
     {
       "id": "loc-1797189910250-pbjm",
       "url": "https://www.google.com/maps?q=10.264615,-67.593578",
@@ -28893,10 +28906,10 @@
       "maps_url": "https://www.google.com/maps?q=10.273927,-67.625178",
       "lat": 10.273927,
       "lng": -67.625178,
-      "label": "Módulo",
-      "short_address": "Módulo",
-      "full_address": "Módulo",
-      "formatted_address": "Módulo",
+      "label": "Caña de azucar, El Limón",
+      "short_address": "Caña de azucar, El Limón",
+      "full_address": "Caña de azucar, El Limón",
+      "formatted_address": "Caña de azucar, El Limón",
       "used_count": 2,
       "last_used_at": "2026-12-13T19:26:58.369Z"
     }
@@ -32899,16 +32912,16 @@
   "dd3f1b72-ce0f-44ba-96a8-77ddf846df99": [
     {
       "id": "loc-1797529888588",
-      "url": "https://www.google.com/maps?q=10.237277,-67.623266",
-      "maps_url": "https://www.google.com/maps?q=10.237277,-67.623266",
-      "lat": 10.237277,
-      "lng": -67.623266,
+      "url": "https://www.google.com/maps?q=10.237282,-67.623256",
+      "maps_url": "https://www.google.com/maps?q=10.237282,-67.623256",
+      "lat": 10.237282,
+      "lng": -67.623256,
       "label": "San Vicente",
       "short_address": "San Vicente",
       "full_address": "San Vicente",
       "formatted_address": "San Vicente",
-      "used_count": 1,
-      "last_used_at": "2026-12-17T17:51:28.578Z"
+      "used_count": 2,
+      "last_used_at": "2026-12-23T18:32:33.337Z"
     }
   ],
   "bb42322a-5673-4f94-821c-515b5d031aff": [
@@ -33555,6 +33568,19 @@
     }
   ],
   "2a2b4801-7e7a-4b7e-8773-f705b7cb152a": [
+    {
+      "id": "loc-1798057529401",
+      "url": "https://www.google.com/maps?q=10.262042,-67.591927",
+      "maps_url": "https://www.google.com/maps?q=10.262042,-67.591927",
+      "lat": 10.262042,
+      "lng": -67.591927,
+      "label": "La Soledad",
+      "short_address": "La Soledad",
+      "full_address": "La Soledad",
+      "formatted_address": "La Soledad",
+      "used_count": 1,
+      "last_used_at": "2026-12-23T20:25:29.389Z"
+    },
     {
       "id": "loc-1797630430913",
       "url": "https://www.google.com/maps?q=10.254811,-67.582108",
@@ -34510,6 +34536,306 @@
       "formatted_address": "El Bosque",
       "used_count": 1,
       "last_used_at": "2026-12-22T21:25:42.943Z"
+    }
+  ],
+  "3a4ccc90-0a7b-4808-8daf-59b6be1ccea1": [
+    {
+      "id": "loc-1797983649555-r9v7",
+      "url": "https://www.google.com/maps?q=10.231079,-67.593659",
+      "maps_url": "https://www.google.com/maps?q=10.231079,-67.593659",
+      "lat": 10.231079,
+      "lng": -67.593659,
+      "label": "Andrés Eloy Blanco",
+      "short_address": "Andrés Eloy Blanco",
+      "full_address": "Andrés Eloy Blanco",
+      "formatted_address": "Andrés Eloy Blanco",
+      "used_count": 1,
+      "last_used_at": "2026-12-22T23:54:09.555Z"
+    }
+  ],
+  "90a23460-9490-4b7d-af46-772ac809884e": [
+    {
+      "id": "loc-1798023942749-t1qu",
+      "url": "https://www.google.com/maps?q=10.26594,-67.5906",
+      "maps_url": "https://www.google.com/maps?q=10.26594,-67.5906",
+      "lat": 10.26594,
+      "lng": -67.5906,
+      "label": "La Soledad",
+      "short_address": "La Soledad",
+      "full_address": "La Soledad",
+      "formatted_address": "La Soledad",
+      "used_count": 1,
+      "last_used_at": "2026-12-23T11:05:42.749Z"
+    }
+  ],
+  "c6ca5c2c-cb3d-4b66-8149-4b4356171762": [
+    {
+      "id": "loc-1798023957147-f4yr",
+      "url": "https://www.google.com/maps?q=10.260387,-67.591136",
+      "maps_url": "https://www.google.com/maps?q=10.260387,-67.591136",
+      "lat": 10.260387,
+      "lng": -67.591136,
+      "label": "La Soledad",
+      "short_address": "La Soledad",
+      "full_address": "La Soledad",
+      "formatted_address": "La Soledad",
+      "used_count": 1,
+      "last_used_at": "2026-12-23T11:05:57.147Z"
+    }
+  ],
+  "914b082b-1613-4b27-9e58-b1cd18ff37ca": [
+    {
+      "id": "loc-1798033896698-9ulp",
+      "url": "https://www.google.com/maps?q=10.262416,-67.607008",
+      "maps_url": "https://www.google.com/maps?q=10.262416,-67.607008",
+      "lat": 10.262416,
+      "lng": -67.607008,
+      "label": "Urb Los Caobos",
+      "short_address": "Urb Los Caobos",
+      "full_address": "Urb Los Caobos",
+      "formatted_address": "Urb Los Caobos",
+      "used_count": 1,
+      "last_used_at": "2026-12-23T13:51:36.698Z"
+    }
+  ],
+  "ef82fbfd-3466-4596-b0c5-d1526a01a9da": [
+    {
+      "id": "loc-1798035266664",
+      "url": "https://www.google.com/maps?q=10.229065,-67.544609",
+      "maps_url": "https://www.google.com/maps?q=10.229065,-67.544609",
+      "lat": 10.229065,
+      "lng": -67.544609,
+      "label": "La Morita",
+      "short_address": "La Morita",
+      "full_address": "La Morita",
+      "formatted_address": "La Morita",
+      "used_count": 1,
+      "last_used_at": "2026-12-23T14:14:26.651Z"
+    }
+  ],
+  "db849532-e604-499a-8a88-21206cf3c7e7": [
+    {
+      "id": "loc-1798041278415",
+      "url": "https://www.google.com/maps?q=10.220536,-67.587522",
+      "maps_url": "https://www.google.com/maps?q=10.220536,-67.587522",
+      "lat": 10.220536,
+      "lng": -67.587522,
+      "label": "Los Samanes",
+      "short_address": "Los Samanes",
+      "full_address": "Los Samanes",
+      "formatted_address": "Los Samanes",
+      "used_count": 1,
+      "last_used_at": "2026-12-23T15:54:38.405Z"
+    }
+  ],
+  "8d09f53c-33ed-46a2-8a78-9523214e71b4": [
+    {
+      "id": "loc-1798042254733",
+      "url": "https://www.google.com/maps?q=10.272367,-67.620511",
+      "maps_url": "https://www.google.com/maps?q=10.272367,-67.620511",
+      "lat": 10.272367,
+      "lng": -67.620511,
+      "label": "Caña de azucar, El Limón",
+      "short_address": "Caña de azucar, El Limón",
+      "full_address": "Caña de azucar, El Limón",
+      "formatted_address": "Caña de azucar, El Limón",
+      "used_count": 1,
+      "last_used_at": "2026-12-23T16:10:54.722Z"
+    }
+  ],
+  "d3d49aa3-f197-4957-9adc-d8acf4658013": [
+    {
+      "id": "loc-1798044958784",
+      "url": "https://www.google.com/maps?q=10.259467,-67.588799",
+      "maps_url": "https://www.google.com/maps?q=10.259467,-67.588799",
+      "lat": 10.259467,
+      "lng": -67.588799,
+      "label": "El Bosque",
+      "short_address": "El Bosque",
+      "full_address": "El Bosque",
+      "formatted_address": "El Bosque",
+      "used_count": 1,
+      "last_used_at": "2026-12-23T16:55:58.773Z"
+    }
+  ],
+  "99b7175b-1b64-4bc2-ad73-cb3bc29ee6c7": [
+    {
+      "id": "loc-1798046560581",
+      "url": "https://www.google.com/maps?q=10.159627,-67.57173",
+      "maps_url": "https://www.google.com/maps?q=10.159627,-67.57173",
+      "lat": 10.159627,
+      "lng": -67.57173,
+      "label": "Palo Negro",
+      "short_address": "Palo Negro",
+      "full_address": "Palo Negro",
+      "formatted_address": "Palo Negro",
+      "used_count": 1,
+      "last_used_at": "2026-12-23T17:22:40.569Z"
+    }
+  ],
+  "e9646c64-607c-4421-97b4-dc0474d697ac": [
+    {
+      "id": "loc-1798046795719",
+      "url": "https://www.google.com/maps?q=10.246961,-67.579411",
+      "maps_url": "https://www.google.com/maps?q=10.246961,-67.579411",
+      "lat": 10.246961,
+      "lng": -67.579411,
+      "label": "Independencia",
+      "short_address": "Independencia",
+      "full_address": "Independencia",
+      "formatted_address": "Independencia",
+      "used_count": 1,
+      "last_used_at": "2026-12-23T17:26:35.705Z"
+    }
+  ],
+  "847add2d-ddb2-4b92-8917-e7a60c7f6c43": [
+    {
+      "id": "loc-1798048479443",
+      "url": "https://www.google.com/maps?q=10.24721,-67.563067",
+      "maps_url": "https://www.google.com/maps?q=10.24721,-67.563067",
+      "lat": 10.24721,
+      "lng": -67.563067,
+      "label": "Montaña Fresca",
+      "short_address": "Montaña Fresca",
+      "full_address": "Montaña Fresca",
+      "formatted_address": "Montaña Fresca",
+      "used_count": 1,
+      "last_used_at": "2026-12-23T17:54:39.430Z"
+    }
+  ],
+  "05371b28-c7a6-48f6-a9ca-5c8d679d7ab9": [
+    {
+      "id": "loc-1798049138322-acjy",
+      "url": "https://www.google.com/maps?q=10.248955,-67.585839",
+      "maps_url": "https://www.google.com/maps?q=10.248955,-67.585839",
+      "lat": 10.248955,
+      "lng": -67.585839,
+      "label": "Corpoelec Maracay III",
+      "short_address": "Corpoelec Maracay III",
+      "full_address": "Corpoelec Maracay III",
+      "formatted_address": "Corpoelec Maracay III",
+      "used_count": 1,
+      "last_used_at": "2026-12-23T18:05:38.322Z"
+    }
+  ],
+  "11150087-79ae-4005-81fd-24df459bfa35": [
+    {
+      "id": "loc-1798050882338",
+      "url": "https://www.google.com/maps?q=10.260632,-67.589573",
+      "maps_url": "https://www.google.com/maps?q=10.260632,-67.589573",
+      "lat": 10.260632,
+      "lng": -67.589573,
+      "label": "El Bosque",
+      "short_address": "El Bosque",
+      "full_address": "El Bosque",
+      "formatted_address": "El Bosque",
+      "used_count": 1,
+      "last_used_at": "2026-12-23T18:34:42.328Z"
+    }
+  ],
+  "f4f9c27e-ce95-497a-912e-7d10486d6050": [
+    {
+      "id": "loc-1798051321160-j0sz",
+      "url": "https://www.google.com/maps?q=10.254608,-67.587303",
+      "maps_url": "https://www.google.com/maps?q=10.254608,-67.587303",
+      "lat": 10.254608,
+      "lng": -67.587303,
+      "label": "Base Aragua",
+      "short_address": "Base Aragua",
+      "full_address": "Base Aragua",
+      "formatted_address": "Base Aragua",
+      "used_count": 1,
+      "last_used_at": "2026-12-23T18:42:01.160Z"
+    }
+  ],
+  "aeea54cb-9637-4e10-80d8-e97e7be64c19": [
+    {
+      "id": "loc-1798055123917-564f",
+      "url": "https://www.google.com/maps?q=10.240228,-67.557809",
+      "maps_url": "https://www.google.com/maps?q=10.240228,-67.557809",
+      "lat": 10.240228,
+      "lng": -67.557809,
+      "label": "San Jacinto",
+      "short_address": "San Jacinto",
+      "full_address": "San Jacinto",
+      "formatted_address": "San Jacinto",
+      "used_count": 1,
+      "last_used_at": "2026-12-23T19:45:23.917Z"
+    }
+  ],
+  "d2ce03c7-99e4-43f5-b486-e3b6a8c0f1e4": [
+    {
+      "id": "loc-1798055500445",
+      "url": "https://www.google.com/maps?q=10.244798,-67.621045",
+      "maps_url": "https://www.google.com/maps?q=10.244798,-67.621045",
+      "lat": 10.244798,
+      "lng": -67.621045,
+      "label": "23 de Enero",
+      "short_address": "23 de Enero",
+      "full_address": "23 de Enero",
+      "formatted_address": "23 de Enero",
+      "used_count": 1,
+      "last_used_at": "2026-12-23T19:51:40.436Z"
+    }
+  ],
+  "f174d98a-c555-4091-a7a7-fcb571405006": [
+    {
+      "id": "loc-1798056598298-j8gq",
+      "url": "https://www.google.com/maps?q=10.167426,-67.578161",
+      "maps_url": "https://www.google.com/maps?q=10.167426,-67.578161",
+      "lat": 10.167426,
+      "lng": -67.578161,
+      "label": "Palo Negro",
+      "short_address": "Palo Negro",
+      "full_address": "Palo Negro",
+      "formatted_address": "Palo Negro",
+      "used_count": 1,
+      "last_used_at": "2026-12-23T20:09:58.298Z"
+    }
+  ],
+  "237f6bf3-e810-4613-8ccc-970fa346c23f": [
+    {
+      "id": "loc-1798058520250-mf9r",
+      "url": "https://www.google.com/maps?q=10.260441,-67.587485",
+      "maps_url": "https://www.google.com/maps?q=10.260441,-67.587485",
+      "lat": 10.260441,
+      "lng": -67.587485,
+      "label": "El Bosque",
+      "short_address": "El Bosque",
+      "full_address": "El Bosque",
+      "formatted_address": "El Bosque",
+      "used_count": 1,
+      "last_used_at": "2026-12-23T20:42:00.250Z"
+    }
+  ],
+  "d0773698-f2f0-427d-96d3-65c02b508360": [
+    {
+      "id": "loc-1798060960422",
+      "url": "https://www.google.com/maps?q=10.25238,-67.599653",
+      "maps_url": "https://www.google.com/maps?q=10.25238,-67.599653",
+      "lat": 10.25238,
+      "lng": -67.599653,
+      "label": "La Democracia",
+      "short_address": "La Democracia",
+      "full_address": "La Democracia",
+      "formatted_address": "La Democracia",
+      "used_count": 1,
+      "last_used_at": "2026-12-23T21:22:40.413Z"
+    }
+  ],
+  "c1c0f447-622e-46a1-acbb-fe6f2468db36": [
+    {
+      "id": "loc-1798063661384",
+      "url": "https://www.google.com/maps?q=10.253619,-67.58354",
+      "maps_url": "https://www.google.com/maps?q=10.253619,-67.58354",
+      "lat": 10.253619,
+      "lng": -67.58354,
+      "label": "CC Unicentro",
+      "short_address": "CC Unicentro",
+      "full_address": "CC Unicentro",
+      "formatted_address": "CC Unicentro",
+      "used_count": 1,
+      "last_used_at": "2026-12-23T22:07:41.374Z"
     }
   ]
 }
