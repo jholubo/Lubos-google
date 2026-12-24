@@ -1161,6 +1161,35 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
     }
   }, [activeSection, reportPreset, reportDateFrom, reportDateTo, loadReport, report]);
 
+  useEffect(() => {
+    if (activeSection !== 'resumen') return;
+    let debounceTimer = null;
+    const onOrdersSyncForReport = (e) => {
+      const detail = e?.detail || {};
+      const action = detail.action;
+      const affectsRevenue =
+        action === 'create' ||
+        action === 'convert_quote' ||
+        action === 'delete' ||
+        action === 'update' ||
+        action === 'edit' ||
+        (action === 'status_change' &&
+          (detail.status === 'cancelado' ||
+            detail.previous_status === 'sin_pagar' ||
+            detail.previous_status === 'cancelado'));
+      if (!affectsRevenue) return;
+      if (debounceTimer) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => {
+        loadReport();
+      }, 1600);
+    };
+    window.addEventListener('lubos:orders-changed', onOrdersSyncForReport);
+    return () => {
+      window.removeEventListener('lubos:orders-changed', onOrdersSyncForReport);
+      if (debounceTimer) clearTimeout(debounceTimer);
+    };
+  }, [activeSection, loadReport]);
+
   // Actualización en memoria vía SSE de visitas a páginas de clientes (0 consultas extra al servidor)
   useEffect(() => {
     const onPageVisitsUpdated = (e) => {

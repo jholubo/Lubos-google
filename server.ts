@@ -9725,6 +9725,7 @@ app.get('/api/dashboard/bootstrap', authMiddleware, async (req: AuthRequest, res
       OR: [
         { status: { in: pendingStatuses } },
         { created_at: { gte: mondayStartUtc } },
+        { paid_at: { gte: mondayStartUtc } },
         { scheduled_for: { gte: mondayStr } },
       ],
     };
@@ -9970,17 +9971,22 @@ app.get('/api/dashboard/report', requireRoles('admin', 'operador', 'vendedor'), 
     let periodEndUtc: Date | null = null;
 
     if (startDateStr || endDateStr) {
-      whereReport.created_at = {};
+      const dateFilter: any = {};
       if (startDateStr) {
         const { startUtc } = getVeStartAndEndUtc(startDateStr);
-        whereReport.created_at.gte = startUtc;
+        dateFilter.gte = startUtc;
         periodStartUtc = startUtc;
       }
       if (endDateStr) {
         const { endUtc } = getVeStartAndEndUtc(endDateStr);
-        whereReport.created_at.lte = endUtc;
+        dateFilter.lte = endUtc;
         periodEndUtc = endUtc;
       }
+      // Align with order approval/payment date (paid_at || created_at), matching RecordsBar and Finance
+      whereReport.OR = [
+        { paid_at: dateFilter },
+        { paid_at: null, created_at: dateFilter },
+      ];
     }
     if (statusFilterList) {
       whereReport.status = { in: statusFilterList };
@@ -9996,7 +10002,7 @@ app.get('/api/dashboard/report', requireRoles('admin', 'operador', 'vendedor'), 
       }),
       prisma.order.findMany({
         where: { status: { notIn: ['cancelado', 'sin_pagar', 'cotizacion'] }, is_quote: false },
-        select: { id: true, created_at: true, customer_id: true, customer_phone: true, customer_name: true, order_type: true },
+        select: { id: true, created_at: true, paid_at: true, customer_id: true, customer_phone: true, customer_name: true, order_type: true },
         orderBy: { created_at: 'asc' },
       }),
       prisma.user.findMany({
@@ -10051,7 +10057,7 @@ app.get('/api/dashboard/report', requireRoles('admin', 'operador', 'vendedor'), 
       if (o.order_type === 'tienda') return;
       const k = getCustKey(o);
       const list = customerHistoryMap.get(k) || [];
-      list.push(new Date(o.created_at));
+      list.push(new Date(o.paid_at || o.created_at));
       customerHistoryMap.set(k, list);
     });
 
@@ -10121,7 +10127,7 @@ app.get('/api/dashboard/report', requireRoles('admin', 'operador', 'vendedor'), 
     // Daily Chart
     const dailyMap = new Map<string, { revenue: number; product_revenue: number; delivery_revenue: number; orders: number }>();
     paidOrders.forEach((o) => {
-      const dStr = getVeDateStr(o.created_at);
+      const dStr = getVeDateStr(o.paid_at || o.created_at);
       const cur = dailyMap.get(dStr) || { revenue: 0, product_revenue: 0, delivery_revenue: 0, orders: 0 };
       const orderTotal = o.total_usd || 0;
       const orderDel = o.delivery_fee || 0;
@@ -10169,7 +10175,7 @@ app.get('/api/dashboard/report', requireRoles('admin', 'operador', 'vendedor'), 
     const hourCounts: Record<number, number> = {};
     for (let h = 0; h < 24; h++) hourCounts[h] = 0;
     filteredOrders.forEach((o) => {
-      const h = getVeDateTimeParts(o.created_at).hour;
+      const h = getVeDateTimeParts(o.paid_at || o.created_at).hour;
       hourCounts[h] = (hourCounts[h] || 0) + 1;
     });
 
@@ -10219,7 +10225,7 @@ app.get('/api/dashboard/report', requireRoles('admin', 'operador', 'vendedor'), 
     const dailyFlavorMap = new Map<string, Map<string, number>>();
     let totalFlavorQty = 0;
     paidOrders.forEach((o) => {
-      const dStr = getVeDateStr(o.created_at);
+      const dStr = getVeDateStr(o.paid_at || o.created_at);
       let dayFMap = dailyFlavorMap.get(dStr);
       if (!dayFMap) {
         dayFMap = new Map<string, number>();
