@@ -1104,8 +1104,8 @@ export default function OnlineOrderPage() {
     toast.info('Ubicación eliminada');
   };
 
-  // Step 1: Delivery vs Pickup
-  const [orderType, setOrderType] = useState('delivery'); // 'delivery' or 'pickup'
+  // Step 1: Delivery vs Pickup (null = unselected so map only downloads if Delivery is chosen)
+  const [orderType, setOrderType] = useState(null); // null | 'delivery' | 'pickup'
   const [deliveryAddress, setDeliveryAddress] = useState('');
   const [customerCoords, setCustomerCoords] = useState(null);
   const [locationMethod, setLocationMethod] = useState(null); // 'gps' or 'manual_map' or 'saved'
@@ -2134,7 +2134,7 @@ export default function OnlineOrderPage() {
     setCustomerName('');
     setCountryCode('+58');
     setPhoneNumber('');
-    setOrderType('delivery');
+    setOrderType(null);
     setDeliveryAddress('');
     setResolvedGpsAddress('');
     setCustomerCoords(null);
@@ -2173,6 +2173,10 @@ export default function OnlineOrderPage() {
 
     if (totalItemsCount === 0) {
       failStep1('porciones', 'Selecciona tus porciones');
+      return;
+    }
+    if (!orderType) {
+      failStep1('entrega', 'Selecciona si prefieres Delivery o Pickup para continuar');
       return;
     }
     if (orderType === 'delivery' && isZoneBlocked) {
@@ -2347,6 +2351,12 @@ export default function OnlineOrderPage() {
       toast.error(message);
     };
 
+    if (!orderType) {
+      triggerErrorVibration();
+      triggerStepTransition(1, () => scrollToSection('entrega'));
+      toast.error('Selecciona si prefieres Delivery o Pickup para continuar');
+      return;
+    }
     if (!customerName.trim()) {
       failStep2('datos-cliente', 'Ingresa tu nombre y apellido');
       return;
@@ -2958,158 +2968,232 @@ export default function OnlineOrderPage() {
 
             {/* ── SECCIÓN: ENTREGA (DELIVERY O PICKUP) ── */}
             <div className="max-w-3xl mx-auto w-full space-y-4">
-              <div id="entrega" className="space-y-2.5 sm:space-y-3 scroll-mt-24">
+              <div id="entrega" className="space-y-3 sm:space-y-3.5 scroll-mt-24">
                 {/* Encabezado: Te lo llevamos o vienes? */}
-                <div className="flex items-baseline gap-2 py-1 flex-wrap">
-                  <h3 className="font-pradis text-xl sm:text-2xl md:text-3xl text-[#501122] leading-[1.2] sm:leading-[1.25] select-none">
-                    ¿Te lo llevamos o vienes?
-                  </h3>
-                  <span className="text-[10px] font-bold text-red-600 select-none">
-                    obligatorio
-                  </span>
+                <div className="space-y-0.5 py-1">
+                  <div className="flex items-baseline gap-2 flex-wrap">
+                    <h3 className="font-pradis text-xl sm:text-2xl md:text-3xl text-[#501122] leading-[1.2] sm:leading-[1.25] select-none">
+                      ¿Te lo llevamos o vienes?
+                    </h3>
+                    <span className="text-[10px] font-bold text-red-600 select-none">
+                      obligatorio
+                    </span>
+                  </div>
+                  {!orderType && (
+                    <p className="text-xs sm:text-sm text-[#6A5357] font-medium select-none">
+                      Elige una de las dos opciones para continuar
+                    </p>
+                  )}
                 </div>
 
-                {/* Delivery / Pickup Toggle con botón deslizante rodante ("que se ruede el botón") */}
-                <div className="relative flex items-center bg-[#EFE8B8] p-1 rounded-full select-none shadow-inner border border-[#501122]/10 overflow-hidden">
-                  {/* Indicador deslizante animado que rueda entre Delivery y Pickup */}
-                  <div
-                    className="absolute top-1 bottom-1 w-[calc(50%-4px)] rounded-full bg-gradient-to-r from-[#2A050E] via-[#521122] to-[#8C1D3B] shadow-md border border-[#FFFEE8]/20 transition-all duration-300 ease-[cubic-bezier(0.16,1,0.3,1)] pointer-events-none"
-                    style={{
-                      left: orderType === 'delivery' ? '4px' : 'calc(50% + 0px)',
-                    }}
-                  />
-
+                {/* 2 Botones Grandes: Delivery y Pickup (sin preselección para ahorrar descargas del mapa) */}
+                <div className="grid grid-cols-2 gap-3 sm:gap-4 select-none" role="group" aria-label="Modalidad de entrega">
                   <button
                     type="button"
+                    data-testid="select-order-type-delivery"
+                    aria-pressed={orderType === 'delivery'}
                     onClick={() => setOrderType('delivery')}
-                    className={`relative z-10 flex-1 flex items-center justify-center gap-1.5 py-2 sm:py-2.5 px-3 rounded-full font-bold text-xs sm:text-sm transition-colors duration-200 cursor-pointer active:scale-95 ${
+                    className={`group relative flex items-center justify-between gap-2.5 sm:gap-3.5 min-h-[88px] sm:min-h-[104px] p-3.5 sm:p-5 rounded-2xl sm:rounded-3xl border-2 text-left transition-all duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] cursor-pointer active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#501122] focus-visible:ring-offset-2 ${
                       orderType === 'delivery'
-                        ? 'text-white'
-                        : 'text-[#6A5357] hover:text-[#501122]'
+                        ? 'bg-gradient-to-br from-[#2A050E] via-[#521122] to-[#8C1D3B] text-white border-[#501122] shadow-[0_10px_24px_rgba(80,17,34,0.28)]'
+                        : 'bg-[#FFFEE8] hover:bg-[#FFF9D6] text-[#501122] border-[#501122]/20 hover:border-[#501122]/50 shadow-xs hover:shadow-md hover:-translate-y-0.5'
                     }`}
                   >
-                    <Truck className={`h-4 w-4 transition-transform duration-300 ${orderType === 'delivery' ? 'scale-110' : 'scale-95 opacity-80'}`} />
-                    <span>Delivery</span>
+                    <div className="flex items-center gap-2.5 sm:gap-3.5 min-w-0">
+                      <div
+                        className={`h-11 w-11 sm:h-12 sm:w-12 rounded-2xl flex items-center justify-center shrink-0 transition-transform duration-200 ${
+                          orderType === 'delivery'
+                            ? 'bg-[#EFE8B8]/20 border border-[#EFE8B8]/30 text-[#FBF6CA] scale-105'
+                            : 'bg-[#EFE8B8] border border-[#501122]/15 text-[#501122] group-hover:scale-105'
+                        }`}
+                      >
+                        <Truck className="h-5 w-5 sm:h-6 sm:w-6 stroke-[2.2]" />
+                      </div>
+                      <div className="min-w-0">
+                        <span className="font-heading font-black text-sm sm:text-lg block leading-tight">
+                          Delivery
+                        </span>
+                        <span
+                          className={`text-[11px] sm:text-xs font-medium block mt-0.5 leading-snug ${
+                            orderType === 'delivery' ? 'text-[#EFE8B8]' : 'text-[#6A5357]'
+                          }`}
+                        >
+                          Te lo llevamos
+                        </span>
+                      </div>
+                    </div>
+
+                    <span
+                      aria-hidden="true"
+                      className={`h-5 w-5 sm:h-6 sm:w-6 rounded-full flex items-center justify-center shrink-0 border-2 transition-all duration-200 ${
+                        orderType === 'delivery'
+                          ? 'bg-[#358E3A] border-[#52B758] text-white scale-105 shadow-sm'
+                          : 'border-[#501122]/25 bg-white/70 group-hover:border-[#501122]/50'
+                      }`}
+                    >
+                      {orderType === 'delivery' && <Check className="h-3 w-3 sm:h-3.5 sm:w-3.5 stroke-[3]" />}
+                    </span>
                   </button>
 
                   <button
                     type="button"
+                    data-testid="select-order-type-pickup"
+                    aria-pressed={orderType === 'pickup'}
                     onClick={() => setOrderType('pickup')}
-                    className={`relative z-10 flex-1 flex items-center justify-center gap-1.5 py-2 sm:py-2.5 px-3 rounded-full font-bold text-xs sm:text-sm transition-colors duration-200 cursor-pointer active:scale-95 ${
+                    className={`group relative flex items-center justify-between gap-2.5 sm:gap-3.5 min-h-[88px] sm:min-h-[104px] p-3.5 sm:p-5 rounded-2xl sm:rounded-3xl border-2 text-left transition-all duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] cursor-pointer active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#501122] focus-visible:ring-offset-2 ${
                       orderType === 'pickup'
-                        ? 'text-white'
-                        : 'text-[#6A5357] hover:text-[#501122]'
+                        ? 'bg-gradient-to-br from-[#2A050E] via-[#521122] to-[#8C1D3B] text-white border-[#501122] shadow-[0_10px_24px_rgba(80,17,34,0.28)]'
+                        : 'bg-[#FFFEE8] hover:bg-[#FFF9D6] text-[#501122] border-[#501122]/20 hover:border-[#501122]/50 shadow-sm hover:shadow-md hover:-translate-y-0.5'
                     }`}
                   >
-                    <Store className={`h-4 w-4 transition-transform duration-300 ${orderType === 'pickup' ? 'scale-110' : 'scale-95 opacity-80'}`} />
-                    <span>Pickup</span>
+                    <div className="flex items-center gap-2.5 sm:gap-3.5 min-w-0">
+                      <div
+                        className={`h-11 w-11 sm:h-12 sm:w-12 rounded-2xl flex items-center justify-center shrink-0 transition-transform duration-200 ${
+                          orderType === 'pickup'
+                            ? 'bg-[#EFE8B8]/20 border border-[#EFE8B8]/30 text-[#FBF6CA] scale-105'
+                            : 'bg-[#EFE8B8] border border-[#501122]/15 text-[#501122] group-hover:scale-105'
+                        }`}
+                      >
+                        <Store className="h-5 w-5 sm:h-6 sm:w-6 stroke-[2.2]" />
+                      </div>
+                      <div className="min-w-0">
+                        <span className="font-heading font-black text-sm sm:text-lg block leading-tight">
+                          Pickup
+                        </span>
+                        <span
+                          className={`text-[11px] sm:text-xs font-medium block mt-0.5 leading-snug ${
+                            orderType === 'pickup' ? 'text-[#EFE8B8]' : 'text-[#6A5357]'
+                          }`}
+                        >
+                          Retiro en tienda
+                        </span>
+                      </div>
+                    </div>
+
+                    <span
+                      aria-hidden="true"
+                      className={`h-5 w-5 sm:h-6 sm:w-6 rounded-full flex items-center justify-center shrink-0 border-2 transition-all duration-200 ${
+                        orderType === 'pickup'
+                          ? 'bg-[#358E3A] border-[#52B758] text-white scale-105 shadow-xs'
+                          : 'border-[#501122]/25 bg-white/70 group-hover:border-[#501122]/50'
+                      }`}
+                    >
+                      {orderType === 'pickup' && <Check className="h-3 w-3 sm:h-3.5 sm:w-3.5 stroke-[3]" />}
+                    </span>
                   </button>
                 </div>
 
-                {/* Contenedor animado para el contenido de Delivery o Pickup */}
-                <div className="relative overflow-hidden pt-1">
+                {/* Contenedor animado: el mapa SOLO se monta cuando el usuario selecciona Delivery */}
+                {orderType === 'delivery' && (
                   <div
-                    key={orderType}
-                    className="animate-in fade-in slide-in-from-bottom-3 duration-300 ease-out space-y-2.5"
+                    key="delivery-panel"
+                    className="animate-delivery-reveal pt-1 space-y-2.5"
                   >
-                    {orderType === 'delivery' ? (
-                      <div className="space-y-2.5 pt-0">
-                        {/* ── UBICACIONES RECURRENTES GUARDADAS (JUSTO ARRIBA DEL MAPA) ── */}
-                        {savedLocations.length > 0 && (
-                          <div className="bg-[#FFFEE8] rounded-2xl p-3 sm:p-3.5 border border-[#501122]/15 space-y-2 shadow-2xs" data-testid="customer-saved-locations">
-                            <span className="text-xs font-bold text-[#501122] flex items-center gap-1.5 select-none">
-                              <MapPin className="h-3.5 w-3.5 text-[#C27A29]" />
-                              <span>Tus ubicaciones frecuentes:</span>
-                            </span>
-                            <div className="flex flex-wrap gap-1.5">
-                              {savedLocations.map((loc, idx) => {
-                                const isSelected = Boolean(
-                                  customerCoords &&
-                                  Math.abs(customerCoords.lat - Number(loc.lat)) < 0.0004 &&
-                                  Math.abs(customerCoords.lng - Number(loc.lng)) < 0.0004
-                                );
-                                const rawLabel = loc.label || loc.short_address || loc.full_address || `Ubicación ${idx + 1}`;
-                                const label = String(rawLabel)
-                                  .replace(/(?:,\s*(?:Avenida|Av\.?|Calle|C\.|Carrera|Autopista|Carretera)\s+[^,]+)+/gi, '')
-                                  .replace(/(?:,\s*(?:Maracay|(?:Estado\s+)?Aragua))+\.?$/gi, '')
-                                  .replace(/\.+$/, '')
-                                  .trim() || `Ubicación ${idx + 1}`;
-                                return (
-                                  <div
-                                    key={loc.id || `${loc.lat}_${loc.lng}_${idx}`}
-                                    onClick={() => handleSelectSavedLocation(loc)}
-                                    title={label}
-                                    className={`group inline-flex items-center gap-1.5 pl-3 pr-2 py-1.5 rounded-full text-xs font-semibold transition-all border text-left max-w-full cursor-pointer active:scale-95 ${
-                                      isSelected
-                                        ? 'bg-[#501122] text-white border-[#501122] shadow-xs'
-                                        : 'bg-[#FBF6CA]/80 hover:bg-[#501122]/10 text-[#501122] border-[#501122]/20 hover:border-[#501122]/35'
-                                    }`}
-                                  >
-                                    <MapPin className={`h-3.5 w-3.5 shrink-0 ${isSelected ? 'text-[#FBF6CA]' : 'text-[#C27A29]'}`} />
-                                    <span className="truncate max-w-[200px] sm:max-w-[280px]">{label}</span>
-                                    <button
-                                      type="button"
-                                      onClick={(e) => handleDeleteSavedLocation(loc.id, e)}
-                                      className={`ml-0.5 p-0.5 rounded-full hover:bg-black/10 transition-colors ${
-                                        isSelected ? 'text-white/70 hover:text-white' : 'text-[#78686C] hover:text-[#501122]'
-                                      }`}
-                                      title="Eliminar de frecuentes"
-                                      aria-label="Eliminar ubicación guardada"
-                                    >
-                                      <X className="h-3 w-3" />
-                                    </button>
-                                  </div>
-                                );
-                              })}
-                            </div>
-                          </div>
-                        )}
-
-                        <DeliveryRoutePreview
-                          origin={storeData?.central_point}
-                          destination={customerCoords}
-                          distanceKm={distanceKm}
-                          deliveryFee={deliveryFee}
-                          bcvRate={bcvRate}
-                          loadingFee={zoneCheckLoading}
-                          zoneExplanation={zoneExplanation}
-                          isZoneBlocked={isZoneBlocked}
-                          blockedZoneReason={blockedZoneReason}
-                          whatsappPhone={storeData?.whatsapp_number || '584221013580'}
-                          onAdjust={() => setMapModalOpen(true)}
-                          onUseGps={handleFetchGpsLocation}
-                          locatingGps={locatingGps}
-                          onChooseOtherLocation={() => setMapModalOpen(true)}
-                          onAddressResolved={(addr) => {
-                            setResolvedGpsAddress((prev) => prev || addr);
-                          }}
-                        />
-
-                        {/* Campo: Punto de referencia (opcional) */}
-                        <div className="pt-0.5">
-                          <label className="text-xs font-bold text-[#501122] block mb-1.5">
-                            Punto de referencia (opcional)
-                          </label>
-                          <input
-                            type="text"
-                            value={deliveryAddress}
-                            onChange={(e) => setDeliveryAddress(e.target.value)}
-                            placeholder="Ej: Urb. Las Delicias, frente al bodegón, portón blanco..."
-                            className="w-full bg-[#FFFEE8] border border-[#501122]/20 rounded-xl px-3.5 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-[#501122]/30 shadow-2xs"
-                          />
+                    {/* ── UBICACIONES RECURRENTES GUARDADAS (JUSTO ARRIBA DEL MAPA) ── */}
+                    {savedLocations.length > 0 && (
+                      <div className="bg-[#FFFEE8] rounded-2xl p-3 sm:p-3.5 border border-[#501122]/15 space-y-2 shadow-2xs" data-testid="customer-saved-locations">
+                        <span className="text-xs font-bold text-[#501122] flex items-center gap-1.5 select-none">
+                          <MapPin className="h-3.5 w-3.5 text-[#C27A29]" />
+                          <span>Tus ubicaciones frecuentes:</span>
+                        </span>
+                        <div className="flex flex-wrap gap-1.5">
+                          {savedLocations.map((loc, idx) => {
+                            const isSelected = Boolean(
+                              customerCoords &&
+                              Math.abs(customerCoords.lat - Number(loc.lat)) < 0.0004 &&
+                              Math.abs(customerCoords.lng - Number(loc.lng)) < 0.0004
+                            );
+                            const rawLabel = loc.label || loc.short_address || loc.full_address || `Ubicación ${idx + 1}`;
+                            const label = String(rawLabel)
+                              .replace(/(?:,\s*(?:Avenida|Av\.?|Calle|C\.|Carrera|Autopista|Carretera)\s+[^,]+)+/gi, '')
+                              .replace(/(?:,\s*(?:Maracay|(?:Estado\s+)?Aragua))+\.?$/gi, '')
+                              .replace(/\.+$/, '')
+                              .trim() || `Ubicación ${idx + 1}`;
+                            return (
+                              <div
+                                key={loc.id || `${loc.lat}_${loc.lng}_${idx}`}
+                                onClick={() => handleSelectSavedLocation(loc)}
+                                title={label}
+                                className={`group inline-flex items-center gap-1.5 pl-3 pr-2 py-1.5 rounded-full text-xs font-semibold transition-all border text-left max-w-full cursor-pointer active:scale-95 ${
+                                  isSelected
+                                    ? 'bg-[#501122] text-white border-[#501122] shadow-xs'
+                                    : 'bg-[#FBF6CA]/80 hover:bg-[#501122]/10 text-[#501122] border-[#501122]/20 hover:border-[#501122]/35'
+                                }`}
+                              >
+                                <MapPin className={`h-3.5 w-3.5 shrink-0 ${isSelected ? 'text-[#FBF6CA]' : 'text-[#C27A29]'}`} />
+                                <span className="truncate max-w-[200px] sm:max-w-[280px]">{label}</span>
+                                <button
+                                  type="button"
+                                  onClick={(e) => handleDeleteSavedLocation(loc.id, e)}
+                                  className={`ml-0.5 p-0.5 rounded-full hover:bg-black/10 transition-colors ${
+                                    isSelected ? 'text-white/70 hover:text-white' : 'text-[#78686C] hover:text-[#501122]'
+                                  }`}
+                                  title="Eliminar de frecuentes"
+                                  aria-label="Eliminar ubicación guardada"
+                                >
+                                  <X className="h-3 w-3" />
+                                </button>
+                              </div>
+                            );
+                          })}
                         </div>
                       </div>
-                    ) : (
-                      /* Pickup info solo con el título */
-                      <div className="bg-[#FFFEE8] p-4 rounded-2xl border border-[#501122]/15 flex items-center gap-3.5 text-xs shadow-2xs">
+                    )}
+
+                    <DeliveryRoutePreview
+                      origin={storeData?.central_point}
+                      destination={customerCoords}
+                      distanceKm={distanceKm}
+                      deliveryFee={deliveryFee}
+                      bcvRate={bcvRate}
+                      loadingFee={zoneCheckLoading}
+                      zoneExplanation={zoneExplanation}
+                      isZoneBlocked={isZoneBlocked}
+                      blockedZoneReason={blockedZoneReason}
+                      whatsappPhone={storeData?.whatsapp_number || '584221013580'}
+                      onAdjust={() => setMapModalOpen(true)}
+                      onUseGps={handleFetchGpsLocation}
+                      locatingGps={locatingGps}
+                      onChooseOtherLocation={() => setMapModalOpen(true)}
+                      onAddressResolved={(addr) => {
+                        setResolvedGpsAddress((prev) => prev || addr);
+                      }}
+                    />
+
+                    {/* Campo: Punto de referencia (opcional) */}
+                    <div className="pt-0.5">
+                      <label className="text-xs font-bold text-[#501122] block mb-1.5">
+                        Punto de referencia (opcional)
+                      </label>
+                      <input
+                        type="text"
+                        value={deliveryAddress}
+                        onChange={(e) => setDeliveryAddress(e.target.value)}
+                        placeholder="Ej: Urb. Las Delicias, frente al bodegón, portón blanco..."
+                        className="w-full bg-[#FFFEE8] border border-[#501122]/20 rounded-xl px-3.5 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-[#501122]/30 shadow-2xs"
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {orderType === 'pickup' && (
+                  <div
+                    key="pickup-panel"
+                    className="animate-delivery-reveal pt-1"
+                  >
+                    <div className="bg-[#FFFEE8] p-4 rounded-2xl border border-[#501122]/15 flex items-center justify-between gap-3.5 text-xs shadow-2xs">
+                      <div className="flex items-center gap-3.5 min-w-0">
                         <div className="h-10 w-10 rounded-xl bg-gradient-to-br from-[#2A050E] to-[#501122] text-white flex items-center justify-center shrink-0 shadow-xs">
                           <Store className="h-5 w-5 text-[#EFE8B8]" />
                         </div>
-                        <span className="font-bold text-[#501122] text-sm block">Retiro en Tienda (Pickup)</span>
+                        <div className="min-w-0">
+                          <span className="font-bold text-[#501122] text-sm block">Retiro en Tienda (Pickup)</span>
+                          <span className="text-[#6A5357] text-xs block">Sin costo de delivery · Si prefieres envío, selecciona Delivery arriba</span>
+                        </div>
                       </div>
-                    )}
+                    </div>
                   </div>
-                </div>
+                )}
               </div>
             </div>
           </div>
@@ -3990,8 +4074,10 @@ export default function OnlineOrderPage() {
                   ) : (
                     '$0.00'
                   )
-                ) : (
+                ) : orderType === 'pickup' ? (
                   'Gratis'
+                ) : (
+                  'Por elegir'
                 )}
               </strong>
             </div>
