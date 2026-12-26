@@ -2011,10 +2011,10 @@ export default function OnlineOrderPage() {
       orderType === 'pickup' ||
       (orderType === 'delivery' &&
         !isZoneBlocked &&
-        (Boolean(customerCoords) || Boolean(deliveryAddress && deliveryAddress.trim().length > 0)));
+        Boolean(customerCoords?.lat && customerCoords?.lng));
 
     return hasProducts && hasLocation;
-  }, [totalItemsCount, orderType, customerCoords, isZoneBlocked, deliveryAddress]);
+  }, [totalItemsCount, orderType, customerCoords, isZoneBlocked]);
 
   // GPS fetcher
   const handleFetchGpsLocation = () => {
@@ -2183,8 +2183,8 @@ export default function OnlineOrderPage() {
       failStep1('entrega', 'No llegamos hasta esa zona. Escríbanos al WhatsApp para consultar o cambia tu ubicación.');
       return;
     }
-    if (orderType === 'delivery' && !customerCoords && !deliveryAddress.trim()) {
-      failStep1('entrega', 'Indica tu ubicación de entrega');
+    if (orderType === 'delivery' && (!customerCoords?.lat || !customerCoords?.lng)) {
+      failStep1('entrega', 'Selecciona tu ubicación en el mapa para continuar');
       return;
     }
 
@@ -2251,10 +2251,8 @@ export default function OnlineOrderPage() {
   const isStep2DeliveryDone =
     orderType === 'pickup' ||
     (orderType === 'delivery' &&
-      !isZoneBlocked && (
-        Boolean(customerCoords?.lat && customerCoords?.lng) ||
-        Boolean(deliveryAddress && deliveryAddress.trim().length > 0)
-      ));
+      !isZoneBlocked &&
+      Boolean(customerCoords?.lat && customerCoords?.lng));
 
   // Paso 3: Colocar datos de cliente y opciones
   const isStep3CustomerDone = isStep2DetailsValid;
@@ -2307,6 +2305,8 @@ export default function OnlineOrderPage() {
         triggerErrorVibration();
         if (orderType === 'delivery' && isZoneBlocked) {
           toast.error('No llegamos hasta esa zona. Escríbanos al WhatsApp o cambia tu ubicación.');
+        } else if (orderType === 'delivery') {
+          toast.info('Paso 2: Selecciona tu ubicación en el mapa');
         } else {
           toast.info('Paso 2: Define si tu pedido es por delivery o pickup');
         }
@@ -2355,6 +2355,12 @@ export default function OnlineOrderPage() {
       triggerErrorVibration();
       triggerStepTransition(1, () => scrollToSection('entrega'));
       toast.error('Selecciona si prefieres Delivery o Pickup para continuar');
+      return;
+    }
+    if (orderType === 'delivery' && (!customerCoords?.lat || !customerCoords?.lng)) {
+      triggerErrorVibration();
+      triggerStepTransition(1, () => scrollToSection('entrega'));
+      toast.error('Selecciona tu ubicación en el mapa para continuar');
       return;
     }
     if (!customerName.trim()) {
