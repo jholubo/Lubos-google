@@ -40,6 +40,7 @@ import DeliveryRoutePreview from '@/components/DeliveryRoutePreview';
 import SalesBannerSlider from '@/components/SalesBannerSlider';
 import LubosIntroCurtain from '@/components/LubosIntroCurtain';
 import BankLogo from '@/components/BankLogo';
+import CartPortionsDock from '@/components/CartPortionsDock';
 import { toast } from 'sonner';
 import { formatUSD } from '@/lib/api';
 import { setBankLogosFromRemote } from '@/lib/bankLogos';
@@ -1648,6 +1649,26 @@ export default function OnlineOrderPage() {
   const totalItemsCount = useMemo(() => {
     return Object.values(cart).reduce((sum, qty) => sum + qty, 0);
   }, [cart]);
+
+  const resolveFlavorImage = useCallback((flavor) => {
+    if (!flavor) return FLAVOR_IMAGES['Clásico'];
+    if (Array.isArray(flavor.images) && flavor.images.length > 0 && flavor.images[0]) {
+      return flavor.images[0];
+    }
+    return flavor.image || FLAVOR_IMAGES[flavor.name] || FLAVOR_IMAGES['Clásico'];
+  }, []);
+
+  const removeFlavorFromCart = (flavorId, e = null) => {
+    if (e) {
+      triggerSmokeEffect(e, 'remove');
+    }
+    setCart((prev) => {
+      if (!(flavorId in prev)) return prev;
+      const copy = { ...prev };
+      delete copy[flavorId];
+      return copy;
+    });
+  };
 
   const itemsSubtotalUsd = useMemo(() => {
     return Object.entries(cart).reduce((sum, [fId, qty]) => {
@@ -4060,6 +4081,17 @@ export default function OnlineOrderPage() {
           showBottomBar ? 'pointer-events-auto' : 'pointer-events-none'
         }`}
       >
+        {/* ── CUADRO VERTICAL FLOTANTE DE PORCIONES (PEGADO A LA IZQUIERDA, MISMA DISTANCIA AL COSTADO Y A LA BARRA) ── */}
+        <div className="absolute bottom-full left-2.5 mb-2.5 sm:left-3 sm:mb-3 pointer-events-none">
+          <CartPortionsDock
+            cart={cart}
+            flavors={flavors}
+            resolveFlavorImage={resolveFlavorImage}
+            onRemoveFlavor={removeFlavorFromCart}
+            visible={showBottomBar}
+          />
+        </div>
+
         <div className="max-w-7xl 2xl:max-w-[1440px] mx-auto flex items-center justify-between gap-4 px-4 sm:px-6 md:px-8 lg:px-10 xl:px-12">
           {/* Montos a la izquierda en columna (uno abajo del otro) */}
           <div className="flex flex-col justify-center min-w-0">
