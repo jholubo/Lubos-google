@@ -12,7 +12,7 @@ import { Textarea } from '@/components/ui/textarea';
 import { Command, CommandInput, CommandList, CommandEmpty, CommandGroup, CommandItem } from '@/components/ui/command';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { useBackButtonClose } from '@/hooks/useBackButtonClose';
-import { playNotificationSound } from '@/hooks/useNotifications';
+import { playNotificationSound, isOrderScheduledForFutureVeDay } from '@/hooks/useNotifications';
 import { ShoppingBag, Phone, Minus, Plus, Check, ChevronsUpDown, ChevronDown, Truck, Store, Link2, MapPin, FileText, CalendarClock, Copy, Cake, UserRoundPlus, Hourglass, X, AlertTriangle, AlertCircle, Loader2, Search } from 'lucide-react';
 import SchedulePicker from './SchedulePicker';
 import { MapBody } from './DeliveryMap';
@@ -932,7 +932,7 @@ export default function OrderForm({ onSuccess, initialQuote, onCancelQuote, init
         }
         if (onSuccess) onSuccess(savedResult, quoteToDeleteId);
         notifyLocalChange('orders_changed', { order: savedResult, action: 'create', self: true });
-        if (!wasQuote) {
+        if (!wasQuote && !isOrderScheduledForFutureVeDay(savedResult || payload)) {
           try { playNotificationSound('new_sale', savedResult?.id); } catch { /* ignore */ }
         }
         toast.success(

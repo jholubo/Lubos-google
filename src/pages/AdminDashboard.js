@@ -6,7 +6,7 @@ import { getLocalCache, setLocalCache } from '@/lib/cache';
 import { getStoredCentralPoint, syncCentralPointWithBackend } from '@/lib/centralPoint';
 import { notifyLocalChange } from '@/lib/dataSync';
 import { setBankLogosFromRemote } from '@/lib/bankLogos';
-import { useNotifications, playNotificationSound } from '@/hooks/useNotifications';
+import { useNotifications, playNotificationSound, isOrderScheduledForFutureVeDay } from '@/hooks/useNotifications';
 import usePushSubscription from '@/hooks/usePushSubscription';
 import { fuzzyMatch, fuzzyCommandFilter } from '@/lib/searchUtils';
 import { fileToCompressedDataUrl } from '@/lib/imageUtils';
@@ -1506,7 +1506,7 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
       ...(status === 'entregado' ? { route_polyline: null } : {}),
     };
     applyOptimisticOrderUpdate(orderId, patch);
-    if (prevStatus === 'sin_pagar' && status === 'pendiente') {
+    if (prevStatus === 'sin_pagar' && status === 'pendiente' && !isOrderScheduledForFutureVeDay(prev)) {
       playNotificationSound('new_sale', orderId); // caja registradora instantanea
     }
     notifyLocalChange('orders_changed', {
@@ -1514,6 +1514,8 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
       action: 'status_change',
       previous_status: prevStatus,
       status,
+      scheduled_for: prev?.scheduled_for || null,
+      quote_description: prev?.quote_description || null,
       delivered_at: patch.delivered_at,
       ...(status === 'entregado' ? { route_polyline: null } : {}),
       self: true,
@@ -1614,7 +1616,9 @@ export default function AdminDashboard({ role = 'admin' } = {}) {
     };
 
     applyOptimisticOrderUpdate(uo.id, optimisticPatch);
-    playNotificationSound('new_sale', uo.id);
+    if (!isOrderScheduledForFutureVeDay(uo)) {
+      playNotificationSound('new_sale', uo.id);
+    }
     notifyLocalChange('orders_changed', {
       order_id: uo.id,
       action: 'status_change',

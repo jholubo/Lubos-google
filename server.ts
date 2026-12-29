@@ -173,14 +173,65 @@ function isScheduledForFutureVeDay(
   referenceDate?: Date | string | null
 ): boolean {
   if (!scheduledFor) return false;
-  const trimmed = typeof scheduledFor === 'string' ? scheduledFor.trim() : '';
-  const schedStr =
-    trimmed && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(trimmed)
-      ? trimmed.slice(0, 10)
-      : getVeDateTimeParts(scheduledFor).dateStr;
+  let schedStr = '';
+  if (typeof scheduledFor === 'string') {
+    const trimmed = scheduledFor.trim();
+    if (!trimmed) return false;
+    // Date-only "YYYY-MM-DD" or local Caracas datetime "YYYY-MM-DDTHH:mm(:ss)" without timezone offset
+    if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+      schedStr = trimmed;
+    } else if (/^\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}(:\d{2})?(\.\d+)?$/.test(trimmed)) {
+      schedStr = trimmed.slice(0, 10);
+    } else {
+      schedStr = getVeDateTimeParts(trimmed).dateStr;
+    }
+  } else {
+    schedStr = getVeDateTimeParts(scheduledFor).dateStr;
+  }
   const refStr = referenceDate ? getVeDateTimeParts(referenceDate).dateStr : getVeTodayStr();
   if (!schedStr || !refStr) return false;
   return schedStr > refStr;
+}
+
+async function attachOrderScheduleMetaToNotifications(
+  notifs: any[],
+  knownOrders?: Array<{ id: string; scheduled_for?: string | null }>
+) {
+  const formatted = notifs.map(formatNotification);
+  const scheduleMap = new Map<string, string | null>();
+  if (Array.isArray(knownOrders)) {
+    for (const o of knownOrders) {
+      if (o?.id) scheduleMap.set(o.id, o.scheduled_for || null);
+    }
+  }
+  const missingOrderIds = Array.from(
+    new Set(
+      formatted
+        .map((n: any) => n?.order_id)
+        .filter((id: any): id is string => typeof id === 'string' && id.length > 0 && !scheduleMap.has(id))
+    )
+  );
+  if (missingOrderIds.length > 0) {
+    try {
+      const orders = await prisma.order.findMany({
+        where: { id: { in: missingOrderIds } },
+        select: { id: true, scheduled_for: true },
+      });
+      for (const o of orders) {
+        scheduleMap.set(o.id, o.scheduled_for || null);
+      }
+    } catch (err) {
+      console.warn('Non-fatal error attaching order schedule meta to notifications:', err);
+    }
+  }
+  return formatted.map((n: any) => {
+    const sched = n.order_id ? (scheduleMap.get(n.order_id) ?? null) : null;
+    return {
+      ...n,
+      order_scheduled_for: sched,
+      is_future_scheduled: isScheduledForFutureVeDay(sched),
+    };
+  });
 }
 
 function isRecentVeDate(dateStr?: string, maxDays = 3): boolean {
@@ -4533,11 +4584,18 @@ app.post('/api/quotes/:quote_id/convert', requireRoles('admin', 'vendedor'), asy
       });
     }
 
-    broadcastEvent('orders_changed', { order_id: quote_id, action: 'convert_quote' });
+    const formattedConverted = formatOrder(updatedQuote);
+    broadcastEvent('orders_changed', {
+      order_id: quote_id,
+      order: formattedConverted,
+      scheduled_for: updatedQuote.scheduled_for || null,
+      is_future_scheduled: isScheduledForFutureVeDay(updatedQuote.scheduled_for),
+      action: 'convert_quote',
+    });
     broadcastEvent('notifications_changed');
     broadcastEvent('flavors_changed');
 
-    res.json(formatOrder(updatedQuote));
+    res.json(formattedConverted);
   } catch (err: any) {
     console.error('Error converting quote:', err);
     res.status(500).json({ detail: 'Error al convertir cotización' });
@@ -4721,7 +4779,12 @@ app.post('/api/orders', requireRoles('admin', 'vendedor'), async (req: AuthReque
     }
 
     const formattedOrder = formatOrder(newOrder);
-    broadcastEvent('orders_changed', { order_id: orderId, order: formattedOrder, action: 'create' });
+    broadcastEvent('orders_changed', {
+      order_id: orderId,
+      order: formattedOrder,
+      is_future_scheduled: isScheduledForFutureVeDay(newOrder.scheduled_for),
+      action: 'create',
+    });
     broadcastEvent('notifications_changed');
     if (!data.is_quote) broadcastEvent('flavors_changed');
 
@@ -5450,6 +5513,7 @@ app.patch('/api/orders/:order_id/status', authMiddleware, async (req: AuthReques
       action: 'status_change',
       previous_status: oldStatus,
       status: newStatus,
+      is_future_scheduled: isScheduledForFutureVeDay(updatedOrder.scheduled_for),
       order: {
         ...formattedUpdatedOrder,
         viewer_locations: ['pendiente', 'en_camino'].includes(newStatus)
@@ -7796,10 +7860,12 @@ app.post('/api/public/online-order', async (req: Request, res: Response) => {
 
     // Broadcast SSE to all open dashboards
     broadcastEvent('flavors_changed');
+    const isOnlineOrderFuture = isScheduledForFutureVeDay(scheduledForIso);
     broadcastEvent('orders_changed', {
       order_id: newOrder.id,
       action: 'create',
       is_online: true,
+      is_future_scheduled: isOnlineOrderFuture,
       order: formattedNewOrder,
     });
     broadcastEvent('new_online_order', {
@@ -7813,6 +7879,7 @@ app.post('/api/public/online-order', async (req: Request, res: Response) => {
       is_new_customer: isNewCustomer,
       is_scheduled: Boolean(is_scheduled),
       scheduled_for: scheduledForIso,
+      is_future_scheduled: isOnlineOrderFuture,
     });
 
     // Build WhatsApp message text (preserve customer-facing web title for the customer's WhatsApp summary)
@@ -9889,6 +9956,8 @@ app.get('/api/dashboard/bootstrap', authMiddleware, async (req: AuthRequest, res
     const bank_logos =
       settings?.bank_logos && typeof settings.bank_logos === 'object' ? settings.bank_logos : {};
 
+    const enrichedNotifications = await attachOrderScheduleMetaToNotifications(notificationsList, rawOrders);
+
     res.json({
       orders,
       delivery_locations,
@@ -9896,7 +9965,7 @@ app.get('/api/dashboard/bootstrap', authMiddleware, async (req: AuthRequest, res
       users: visibleUsers,
       settings: formattedSettings,
       records: isAdmin ? records : null,
-      notifications: notificationsList.map(formatNotification),
+      notifications: enrichedNotifications,
       pagomovil: {
         notifications: pmNotifications,
         unverified_count: pmUnverifiedCount,
@@ -12772,7 +12841,8 @@ app.get('/api/notifications', authMiddleware, async (req: AuthRequest, res: Resp
       orderBy: { created_at: 'desc' },
       take: 40,
     });
-    res.json(notifs.map(formatNotification));
+    const enriched = await attachOrderScheduleMetaToNotifications(notifs);
+    res.json(enriched);
   } catch (err: any) {
     console.error('Error getting notifications:', err);
     res.status(500).json({ detail: 'Error al obtener notificaciones' });
@@ -13705,6 +13775,7 @@ app.post('/api/orders/sync-event', async (req: Request, res: Response) => {
       action: resolvedAction,
       order: formattedOrder,
       order_id: resolvedOrderId,
+      is_future_scheduled: isScheduledForFutureVeDay(formattedOrder?.scheduled_for),
       ...(resolvedOrderNumber ? { order_number: resolvedOrderNumber } : {}),
       is_quote: resolvedIsQuote,
       ...(body.previous_quote_code ? { previous_quote_code: body.previous_quote_code } : {}),

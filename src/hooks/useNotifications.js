@@ -1,6 +1,7 @@
 import React, { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
 import { toast } from 'sonner';
 import api from '@/lib/api';
+import { getCaracasDateParts } from '@/lib/scheduleUtils';
 
 const SOUND_URLS = {
   // Cash register for admin, vendor, operator (new sales & approved online orders)
@@ -12,8 +13,6 @@ const SOUND_URLS = {
   online_order: '/lanza.mp3',
   // PagoMovil sound for incoming payment notifications (admins, vendors & operators)
   pagomovil: '/pagomovil.mp3',
-  // Himno de record cuando se rompe el record de ventas (admin, vendedor, operador, delivery)
-  record_broken: '/himnoderecord.mp3',
 };
 
 // Pre-loaded Audio elements (singletons) — survive component re-mounts
@@ -136,6 +135,62 @@ export function isCustomerFacingRoute() {
     path === '/pedido' ||
     path.startsWith('/pedido/')
   );
+}
+
+/**
+ * Returns true if an order or notification refers to an order scheduled for
+ * tomorrow or any later calendar day in Venezuela time (America/Caracas, UTC-4).
+ * Orders for today or without a future scheduled date return false.
+ */
+export function isOrderScheduledForFutureVeDay(target, referenceDate = new Date()) {
+  if (!target) return false;
+  if (typeof target === 'object' && target.is_future_scheduled === true) {
+    return true;
+  }
+
+  let rawSchedule = null;
+  if (typeof target === 'string' || target instanceof Date) {
+    rawSchedule = target;
+  } else if (typeof target === 'object') {
+    rawSchedule =
+      target.order_scheduled_for ||
+      target.scheduled_for ||
+      target.order?.scheduled_for ||
+      target.scheduled_date ||
+      null;
+
+    if (!rawSchedule) {
+      const qd = String(target.quote_description || target.order?.quote_description || '');
+      const notes = String(target.notes || target.order?.notes || '');
+      const msg = String(target.message || '');
+      const combined = `${qd}\n${notes}\n${msg}`;
+      const match = combined.match(/(?:PROGRAMADO|Programado)\s*:\s*(\d{4}-\d{2}-\d{2})/);
+      if (match && match[1]) {
+        rawSchedule = match[1];
+      }
+    }
+  }
+
+  if (!rawSchedule) return false;
+
+  let schedDateStr = '';
+  if (typeof rawSchedule === 'string') {
+    const trimmed = rawSchedule.trim();
+    if (!trimmed) return false;
+    if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+      schedDateStr = trimmed;
+    } else if (/^\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}(:\d{2})?(\.\d+)?$/.test(trimmed)) {
+      schedDateStr = trimmed.slice(0, 10);
+    } else {
+      schedDateStr = getCaracasDateParts(trimmed)?.dateStr || '';
+    }
+  } else {
+    schedDateStr = getCaracasDateParts(rawSchedule)?.dateStr || '';
+  }
+
+  const todayVeStr = getCaracasDateParts(referenceDate)?.dateStr || '';
+  if (!schedDateStr || !todayVeStr) return false;
+  return schedDateStr > todayVeStr;
 }
 
 // Simplify internal notification texts to be concise and minimal
@@ -480,33 +535,6 @@ export function playNotificationSound(type, orderId) {
   playSound(type);
 }
 
-export function playRecordHymn() {
-  try {
-    const audio = getAudio('record_broken');
-    audio.muted = false;
-    audio.volume = 1.0;
-    audio.currentTime = 0;
-    const p = audio.play();
-    if (p && typeof p.catch === 'function') {
-      p.catch((err) => console.warn('[useNotifications] record hymn play error:', err));
-    }
-    return audio;
-  } catch (e) {
-    console.warn('[useNotifications] playRecordHymn exception:', e);
-    return null;
-  }
-}
-
-export function stopRecordHymn() {
-  try {
-    const audio = getAudio('record_broken');
-    if (audio) {
-      audio.pause();
-      audio.currentTime = 0;
-    }
-  } catch (_) {}
-}
-
 const NotificationContext = createContext({
   notifications: [],
   unreadCount: 0,
@@ -566,19 +594,23 @@ export function NotificationProvider({ children }) {
 
       const types = new Set(newOnes.map(n => n.type));
 
-      // Sonido lanza.mp3 para pedidos online que entran en esperando por revisión (admin, vendedores y operadores)
+      // Sonido lanza.mp3 para pedidos online que entran en esperando por revisión (solo si salen HOY o sin fecha futura)
       const role = getCurrentRole();
       const isAdminOrVendor = isStaffRole(role);
       if (types.has('online_order') && isAdminOrVendor) {
-        const onlineNotifs = newOnes.filter(n => n.type === 'online_order');
+        const onlineNotifs = newOnes.filter(
+          n => n.type === 'online_order' && !isOrderScheduledForFutureVeDay(n)
+        );
         onlineNotifs.forEach(n => {
           playOnlineOrderMarioSound(n.order_id || n.id);
         });
       }
 
-      // Caja registradora cuando se crea un pedido o se aprueba un pedido de la web de ventas (admin, vendedores y operadores)
+      // Caja registradora cuando se crea un pedido o se aprueba un pedido de la web de ventas (solo si salen HOY o sin fecha futura)
       if ((types.has('order_paid') || types.has('new_sale')) && isAdminOrVendor) {
-        const saleNotifs = newOnes.filter(n => n.type === 'order_paid' || n.type === 'new_sale');
+        const saleNotifs = newOnes.filter(
+          n => (n.type === 'order_paid' || n.type === 'new_sale') && !isOrderScheduledForFutureVeDay(n)
+        );
         saleNotifs.forEach(n => {
           playCashRegisterSound(n.order_id || n.id);
         });
@@ -590,9 +622,13 @@ export function NotificationProvider({ children }) {
           playOrderDeliveredSound(n.order_id || n.id);
         });
       }
-      // Campanita (piin) cuando un pedido entra a "Disponibles" — solo para repartidores.
+      // Campanita (piin) cuando un pedido entra a "Disponibles" — solo para repartidores (silenciada para fechas futuras).
       if (role === 'delivery') {
-        const bellNotifs = newOnes.filter(n => n.type === 'order_available_for_delivery' || n.type === 'order_released');
+        const bellNotifs = newOnes.filter(
+          n =>
+            (n.type === 'order_available_for_delivery' || n.type === 'order_released') &&
+            !isOrderScheduledForFutureVeDay(n)
+        );
         if (bellNotifs.length > 0 && shouldPlay(bellNotifs.map(n => n.id), 'bell')) {
           const freeFlag = typeof window !== 'undefined' && window.__lubosDeliveryFree;
           if (freeFlag) {
@@ -647,7 +683,9 @@ export function NotificationProvider({ children }) {
       const role = getCurrentRole();
       if (!isStaffRole(role)) return;
       const orderId = order.order_id || order.id || 'online_order';
-      playOnlineOrderMarioSound(orderId);
+      if (!isOrderScheduledForFutureVeDay(order)) {
+        playOnlineOrderMarioSound(orderId);
+      }
       if (!isCustomerFacingRoute()) {
         const orderNum = order.order_number || '';
         const custName = order.customer_name ? ` (${order.customer_name})` : '';
@@ -668,18 +706,26 @@ export function NotificationProvider({ children }) {
       const orderId = detail.order_id || order?.id;
       const action = detail.action;
       const isQuote = Boolean(detail.is_quote || order?.is_quote || order?.status === 'cotizacion');
+      const isFutureScheduled =
+        isOrderScheduledForFutureVeDay(detail) || isOrderScheduledForFutureVeDay(order);
 
-      // 1) Pedido creado por vendedor, operador, administrador o desde Lubo's Chats (no cotización y no pedido online esperando revisión)
+      // 1) Pedido creado por vendedor, operador, administrador o desde Lubo's Chats (no cotización, no online sin aprobar, y solo si sale HOY o sin fecha futura)
       if (action === 'create' && !detail.is_online && !isQuote && order?.status !== 'sin_pagar' && (order || orderId)) {
-        playCashRegisterSound(orderId || order?.order_number || 'created');
+        if (!isFutureScheduled) {
+          playCashRegisterSound(orderId || order?.order_number || 'created');
+        }
       }
-      // 2) Cotización convertida en pedido firme
+      // 2) Cotización convertida en pedido firme (solo si sale HOY o sin fecha futura)
       else if (action === 'convert_quote' && !isQuote && (orderId || order?.order_number)) {
-        playCashRegisterSound(orderId || order?.order_number);
+        if (!isFutureScheduled) {
+          playCashRegisterSound(orderId || order?.order_number);
+        }
       }
-      // 3) Pedido creado en la web de ventas que estaba en esperando por revisión ('sin_pagar') y fue aprobado ('pendiente')
+      // 3) Pedido creado en la web de ventas que estaba en esperando por revisión ('sin_pagar') y fue aprobado ('pendiente') (solo si sale HOY o sin fecha futura)
       else if (action === 'status_change' && detail.previous_status === 'sin_pagar' && detail.status === 'pendiente') {
-        playCashRegisterSound(orderId || order?.order_number || 'approved');
+        if (!isFutureScheduled) {
+          playCashRegisterSound(orderId || order?.order_number || 'approved');
+        }
       }
       // 4) Pedido entregado -> bocina de moto
       else if (action === 'status_change' && detail.status === 'entregado' && detail.previous_status && detail.previous_status !== 'entregado') {
